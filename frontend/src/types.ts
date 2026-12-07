@@ -84,6 +84,8 @@ export interface SafetyBanner {
   verified_weight_kg?: number | null;
   verified_scr_mg_dl?: number | null;
   pregnancy_indicator?: boolean;
+  hepatic_impairment_indicator?: boolean;
+  lactation_indicator?: boolean;
   completeness: "complete" | "partial_record_withheld";
 }
 
@@ -100,6 +102,7 @@ export interface CompiledChart {
   contradiction_flags: { code: string; summary: string; references: string[] }[];
   unprocessed_quarantine: { resource_type: string; resource_id: string; detail: string }[];
   safety_readset_sha256: string;
+  terminology_sha256?: string;
 }
 
 export interface SafetyFinding {

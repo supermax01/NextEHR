@@ -108,6 +108,8 @@ pub struct DrugEntry {
     pub pediatric_max_mg_per_kg_day: Option<f64>,
     pub beers_geriatric_avoid: Option<&'static str>,
     pub hepatic_contraindicated: bool,
+    pub lactation_contraindicated: bool,
+    pub mme_conversion_factor: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -582,6 +584,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "723",
@@ -602,6 +606,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: Some(90.0),
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "733",
@@ -622,6 +628,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "8339",
@@ -646,6 +654,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "2231",
@@ -666,6 +676,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "2193",
@@ -683,6 +695,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "18631",
@@ -700,6 +714,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "11289",
@@ -717,6 +733,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "1364430",
@@ -737,6 +755,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "1114195",
@@ -757,6 +777,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "5640",
@@ -779,6 +801,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "Chronic oral NSAID increases GI bleed, AKI, and heart failure risk in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "7258",
@@ -801,6 +825,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "Chronic oral NSAID increases GI bleed, AKI, and heart failure risk in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "35827",
@@ -823,6 +849,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "Ketorolac carries severe GI bleed/AKI risk in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "1191",
@@ -840,6 +868,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "6809",
@@ -860,6 +890,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "29046",
@@ -880,6 +912,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "52175",
@@ -897,6 +931,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "1656340",
@@ -917,6 +953,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "69749",
@@ -937,6 +975,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "9997",
@@ -957,6 +997,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "8591",
@@ -977,6 +1019,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "10831",
@@ -1003,6 +1047,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "36437",
@@ -1020,6 +1066,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "10689",
@@ -1040,6 +1088,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: true,
+        mme_conversion_factor: Some(0.1),
     },
     DrugEntry {
         rxnorm: "8123",
@@ -1057,6 +1107,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "25480",
@@ -1077,6 +1129,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "11124",
@@ -1097,6 +1151,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "1819",
@@ -1114,6 +1170,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "7804",
@@ -1134,6 +1192,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: true,
+        mme_conversion_factor: Some(1.5),
     },
     DrugEntry {
         rxnorm: "476556",
@@ -1154,6 +1214,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "6918",
@@ -1171,6 +1233,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "83367",
@@ -1188,6 +1252,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: true,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "1545653",
@@ -1208,6 +1274,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "2551",
@@ -1228,6 +1296,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "82122",
@@ -1248,6 +1318,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "21212",
@@ -1268,6 +1340,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "4413",
@@ -1288,6 +1362,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "3407",
@@ -1308,6 +1384,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "703",
@@ -1325,6 +1403,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: true,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "6448",
@@ -1345,6 +1425,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: true,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "1037042",
@@ -1365,6 +1447,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "4815",
@@ -1387,6 +1471,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "High risk of severe prolonged hypoglycemia in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "4821",
@@ -1404,6 +1490,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "6470",
@@ -1423,6 +1511,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "Benzodiazepine increases cognitive impairment, delirium, falls, and fractures in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "596",
@@ -1442,6 +1532,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "Benzodiazepine increases cognitive impairment, delirium, falls, and fractures in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "7052",
@@ -1462,6 +1554,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: Some(1.0),
     },
     DrugEntry {
         rxnorm: "3423",
@@ -1482,6 +1576,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: Some(4.0),
     },
     DrugEntry {
         rxnorm: "519",
@@ -1502,6 +1598,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "1256",
@@ -1522,6 +1620,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "6851",
@@ -1542,6 +1642,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: true,
+        lactation_contraindicated: true,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "4603",
@@ -1559,6 +1661,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "5487",
@@ -1579,6 +1683,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "17767",
@@ -1596,6 +1702,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "32968",
@@ -1613,6 +1721,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "7646",
@@ -1630,6 +1740,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "8787",
@@ -1647,6 +1759,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "274783",
@@ -1664,6 +1778,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "6813",
@@ -1681,6 +1797,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: Some(4.0),
     },
     DrugEntry {
         rxnorm: "7243",
@@ -1698,6 +1816,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "51272",
@@ -1715,6 +1835,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "161",
@@ -1732,6 +1854,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: Some(75.0),
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "5093",
@@ -1749,6 +1873,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "26225",
@@ -1766,6 +1892,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "321988",
@@ -1783,6 +1911,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "2556",
@@ -1800,6 +1930,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "11118",
@@ -1817,6 +1949,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: true,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "6064",
@@ -1834,6 +1968,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: true,
+        lactation_contraindicated: true,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "2670",
@@ -1854,6 +1990,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: true,
+        mme_conversion_factor: Some(0.15),
     },
     DrugEntry {
         rxnorm: "5489",
@@ -1871,6 +2009,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: Some(1.0),
     },
     DrugEntry {
         rxnorm: "10829",
@@ -1891,6 +2031,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "48203",
@@ -1908,6 +2050,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         pediatric_max_mg_per_kg_day: None,
         beers_geriatric_avoid: None,
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "3498",
@@ -1927,6 +2071,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "Strong anticholinergic; high delirium and fall risk in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "704",
@@ -1946,6 +2092,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "Strong anticholinergic and orthostatic hypotension risk in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "39993",
@@ -1965,6 +2113,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "Non-benzodiazepine hypnotic increases delirium, falls, and fractures in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: false,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
     DrugEntry {
         rxnorm: "3322",
@@ -1984,6 +2134,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
             "Long-acting benzodiazepine increases sedation, delirium, and fall risk in adults >= 65y (AGS Beers)",
         ),
         hepatic_contraindicated: true,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
     },
 ];
 

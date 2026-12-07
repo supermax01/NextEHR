@@ -5,10 +5,14 @@ use axum::middleware::Next;
 use axum::response::Response;
 use chrono::Utc;
 use nextehr_core::compiler::{CompiledChart, compile_chart};
-use nextehr_core::consent::{ActorRole, ConsentGrant, PolicyMode, authorize_snapshot};
+use nextehr_core::consent::{
+    ActorRole, AuthorizedSnapshot, ConsentGrant, PolicyMode, authorize_snapshot,
+};
 use nextehr_core::fhir::{ClinicalReadStore, StoredResourceEnvelope, sha256_hex};
+use nextehr_core::ips::{CountryPack, generate_ips_bundle};
 use nextehr_core::lexicon::ClinicalLexicon;
 use nextehr_core::trust::TrustTier;
+use nextehr_safety::rules::{DraftOrderCandidate, evaluate_order_proposal};
 use rmcp::handler::server::common::Extension;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -111,6 +115,15 @@ impl PatientMcpServer {
         parts: &http::request::Parts,
         action: &str,
     ) -> Result<(ConsentGrant, CompiledChart), McpError> {
+        let (grant, _snap, compiled) = self.compile_authorized_with_snapshot(parts, action).await?;
+        Ok((grant, compiled))
+    }
+
+    async fn compile_authorized_with_snapshot(
+        &self,
+        parts: &http::request::Parts,
+        action: &str,
+    ) -> Result<(ConsentGrant, AuthorizedSnapshot, CompiledChart), McpError> {
         let grant = parts
             .extensions
             .get::<VerifiedMcpGrant>()
@@ -167,8 +180,26 @@ impl PatientMcpServer {
             )
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-        Ok((live_grant, compiled))
+        Ok((live_grant, snapshot, compiled))
     }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CheckMedicationSafetyInput {
+    /// Medication name (e.g. "Amoxicillin 500 MG", "Percocet 5/325 MG")
+    pub medication_name: String,
+    /// Optional RxNorm concept code
+    pub rxnorm_code: Option<String>,
+    /// Optional single-dose amount in mg
+    pub dose_mg: Option<f64>,
+    /// Optional daily frequency (e.g. 2.0 for BID)
+    pub daily_frequency: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, Default)]
+pub struct IpsSummaryInput {
+    /// Target country profile pack: "us_core" (default), "india_abdm", or "eu_ehds"
+    pub pack: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Default)]
@@ -391,6 +422,52 @@ impl PatientMcpServer {
             "trust_tier": "external_agent_logged"
         }))
         .unwrap_or_default())
+    }
+
+    #[tool(
+        name = "check_medication_safety",
+        description = "Read-only deterministic safety evaluation for a candidate medication against the patient's consent-filtered chart (does not create orders or prescribe). Returns SafetyReport + PartialRecordWithheld notices."
+    )]
+    async fn check_medication_safety(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<CheckMedicationSafetyInput>,
+    ) -> Result<String, McpError> {
+        let (_grant, chart) = self
+            .compile_authorized(&parts, "MCP_CHECK_MEDICATION_SAFETY")
+            .await?;
+        let candidate = DraftOrderCandidate {
+            medication_name: input.medication_name,
+            rxnorm_code: input.rxnorm_code,
+            dose_mg: input.dose_mg,
+            daily_frequency: input.daily_frequency,
+            sig: "Read-only MCP safety check".to_string(),
+        };
+        let report = evaluate_order_proposal(&candidate, &chart, &self.state.lexicon, Utc::now());
+        Ok(serde_json::to_string_pretty(&json!({
+            "disclaimer": "Informational safety check only (non-SaMD). Prescribing requires a verified clinician in NextEHR.",
+            "completeness": chart.completeness,
+            "notices": chart.notices,
+            "safety_report": report
+        }))
+        .unwrap_or_default())
+    }
+
+    #[tool(
+        name = "get_ips_summary",
+        description = "Generate a consent-filtered HL7 International Patient Summary (ISO 27269) FHIR Document Bundle for portable care transitions."
+    )]
+    async fn get_ips_summary(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<IpsSummaryInput>,
+    ) -> Result<String, McpError> {
+        let (_grant, snapshot, chart) = self
+            .compile_authorized_with_snapshot(&parts, "MCP_EXPORT_IPS_SUMMARY")
+            .await?;
+        let pack = CountryPack::from_str_param(input.pack.as_deref().unwrap_or("us_core"));
+        let bundle = generate_ips_bundle(&snapshot, &chart, pack);
+        Ok(serde_json::to_string_pretty(&bundle).unwrap_or_default())
     }
 }
 

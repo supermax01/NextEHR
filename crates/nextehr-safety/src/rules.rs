@@ -411,15 +411,25 @@ fn evaluate_candidate_internal(
         }
     }
 
-    // 3. Renal, Hepatic, Condition, Pregnancy, Pediatric & AGS Beers Geriatric Guards
+    // 3. Renal, Hepatic, Drug-Lab, Condition, Pregnancy, Lactation, Pediatric, Beers & Opioid MME
     for &cand_comp in &cand_components {
         check_renal_rule(cand_comp, chart, as_of, &mut findings);
         check_hepatic_guards(cand_comp, chart, &mut findings);
+        check_drug_lab_rules(cand_comp, chart, as_of, &mut findings);
+        check_lactation_guard(cand_comp, chart, &mut findings);
         check_geriatric_beers(cand_comp, chart, &mut findings);
         check_drug_condition_contraindications(cand_comp, chart, &mut findings);
     }
     check_pediatric_guards(cand_drug, candidate, chart, &mut findings);
     check_cumulative_acetaminophen(
+        candidate,
+        &cand_components,
+        chart,
+        lexicon,
+        is_existing_active,
+        &mut findings,
+    );
+    check_opioid_mme(
         candidate,
         &cand_components,
         chart,
@@ -890,6 +900,220 @@ fn check_drug_condition_contraindications(
                 cand.generic_name
             ),
             evidence_refs: Vec::new(),
+        });
+    }
+}
+
+fn check_lactation_guard(
+    cand: &DrugEntry,
+    chart: &CompiledChart,
+    findings: &mut Vec<SafetyFinding>,
+) {
+    if chart.safety_banner.lactation_indicator && cand.lactation_contraindicated {
+        findings.push(SafetyFinding {
+            rule_id: "COND-LACTATION-CONTRAINDICATED".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!("Contraindicated in Lactation ({})", cand.generic_name),
+            rationale: format!(
+                "Active breastfeeding/lactation documented; {} poses infant toxicity or respiratory depression risk.",
+                cand.generic_name
+            ),
+            evidence_refs: Vec::new(),
+        });
+    }
+}
+
+fn check_drug_lab_rules(
+    cand: &DrugEntry,
+    chart: &CompiledChart,
+    as_of: DateTime<Utc>,
+    findings: &mut Vec<SafetyFinding>,
+) {
+    let freshness_days = 180;
+    let is_fresh = |pt: &&nextehr_core::compiler::LabPoint| -> bool {
+        pt.provenance.effective_time.is_some()
+            && pt.effective_time <= as_of + chrono::Duration::days(1)
+            && (as_of - pt.effective_time).num_days() <= freshness_days
+    };
+
+    let fresh_val = |kind: AnalyteKind| -> Option<(f64, String)> {
+        chart
+            .lab_trends
+            .iter()
+            .find(|t| t.kind == kind)
+            .and_then(|t| {
+                t.points
+                    .iter()
+                    .rev()
+                    .find(|p| p.trust_tier.is_clinician_verified() && is_fresh(p))
+            })
+            .map(|p| (p.value, p.provenance.citation_tag()))
+    };
+
+    if let Some((k_val, k_ref)) = fresh_val(AnalyteKind::Potassium) {
+        if k_val > 5.2
+            && cand.classes.iter().any(|c| {
+                matches!(
+                    c,
+                    DrugClass::PotassiumSupplement
+                        | DrugClass::PotassiumSparingDiuretic
+                        | DrugClass::AceInhibitor
+                        | DrugClass::Arb
+                        | DrugClass::Arni
+                )
+            })
+        {
+            findings.push(SafetyFinding {
+                rule_id: "LAB-HYPERKALEMIA-BLOCK".to_string(),
+                severity: SafetySeverity::Block,
+                title: format!(
+                    "Hyperkalemia Risk: {} (K+ {:.1} mmol/L > 5.2)",
+                    cand.generic_name, k_val
+                ),
+                rationale: format!(
+                    "Verified serum potassium is elevated ({:.1} mmol/L); {} worsens life-threatening hyperkalemia.",
+                    k_val, cand.generic_name
+                ),
+                evidence_refs: vec![k_ref],
+            });
+        } else if k_val < 3.5 && cand.qtc_risk == QtcRisk::KnownHighRisk {
+            findings.push(SafetyFinding {
+                rule_id: "LAB-HYPOKALEMIA-QTC-TORSADES".to_string(),
+                severity: SafetySeverity::Block,
+                title: format!(
+                    "Hypokalemia + QTc Torsades Risk: {} (K+ {:.1} mmol/L < 3.5)",
+                    cand.generic_name, k_val
+                ),
+                rationale: format!(
+                    "Verified serum potassium is low ({:.1} mmol/L); prescribing QTc-prolonging {} risks Torsades de Pointes.",
+                    k_val, cand.generic_name
+                ),
+                evidence_refs: vec![k_ref],
+            });
+        }
+    }
+
+    if let Some((inr_val, inr_ref)) = fresh_val(AnalyteKind::Inr)
+        && inr_val > 3.5
+        && cand.classes.iter().any(|c| {
+            matches!(
+                c,
+                DrugClass::VitaminKAntagonist
+                    | DrugClass::Doac
+                    | DrugClass::Nsaid
+                    | DrugClass::Antiplatelet
+            )
+        })
+    {
+        findings.push(SafetyFinding {
+            rule_id: "LAB-HIGH-INR-BLEED-RISK".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "Supratherapeutic INR Bleed Risk: {} (INR {:.1} > 3.5)",
+                cand.generic_name, inr_val
+            ),
+            rationale: format!(
+                "Verified INR is supratherapeutic ({:.1}); {} increases major hemorrhage risk.",
+                inr_val, cand.generic_name
+            ),
+            evidence_refs: vec![inr_ref],
+        });
+    }
+
+    if let Some((glu_val, glu_ref)) = fresh_val(AnalyteKind::Glucose)
+        && glu_val < 70.0
+        && cand
+            .classes
+            .iter()
+            .any(|c| matches!(c, DrugClass::Insulin | DrugClass::Sulfonylurea))
+    {
+        findings.push(SafetyFinding {
+            rule_id: "LAB-HYPOGLYCEMIA-RISK".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "Hypoglycemia Risk: {} (Glucose {:.0} mg/dL < 70)",
+                cand.generic_name, glu_val
+            ),
+            rationale: format!(
+                "Verified blood glucose is low ({:.0} mg/dL); administering {} risks severe hypoglycemia.",
+                glu_val, cand.generic_name
+            ),
+            evidence_refs: vec![glu_ref],
+        });
+    }
+}
+
+fn check_opioid_mme(
+    candidate: &DraftOrderCandidate,
+    cand_components: &[&'static DrugEntry],
+    chart: &CompiledChart,
+    lexicon: &ClinicalLexicon,
+    is_existing_active: bool,
+    findings: &mut Vec<SafetyFinding>,
+) {
+    let Some(dose) = candidate.dose_mg else {
+        return;
+    };
+    if dose <= 0.0 || candidate.daily_frequency.is_some_and(|f| f <= 0.0) {
+        return;
+    }
+    let freq = candidate.daily_frequency.unwrap_or(1.0).max(1.0);
+    let cand_mme: f64 = cand_components
+        .iter()
+        .filter_map(|d| d.mme_conversion_factor.map(|factor| dose * freq * factor))
+        .sum();
+    if cand_mme <= 0.0 {
+        return;
+    }
+
+    let mut active_mme = 0.0f64;
+    let mut refs = Vec::new();
+    for active in &chart.active_medications {
+        if is_existing_active && active.medication_name == candidate.medication_name {
+            continue;
+        }
+        let comps =
+            lexicon.lookup_drug_components(active.rxnorm_code.as_deref(), &active.medication_name);
+        if let Some(a_dose) = active.dose_mg
+            && a_dose > 0.0
+        {
+            let a_freq = active.daily_frequency.unwrap_or(1.0).max(1.0);
+            let mme: f64 = comps
+                .iter()
+                .filter_map(|d| d.mme_conversion_factor.map(|f| a_dose * a_freq * f))
+                .sum();
+            if mme > 0.0 {
+                active_mme += mme;
+                refs.extend(active.provenances.iter().map(|p| p.citation_tag()));
+            }
+        }
+    }
+
+    let total_mme = ((cand_mme + active_mme) * 100.0).round() / 100.0;
+    if total_mme >= 90.0 {
+        findings.push(SafetyFinding {
+            rule_id: "OPIOID-MME-HIGH-RISK".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "High-Dose Opioid Regimen ({:.1} MME/day >= 90 MME)",
+                total_mme
+            ),
+            rationale: format!(
+                "Cumulative morphine milligram equivalents ({:.1} MME/day) reach >= 90 MME/day threshold (CDC 2022 high-risk respiratory depression / overdose ceiling).",
+                total_mme
+            ),
+            evidence_refs: refs,
+        });
+    } else if total_mme >= 50.0 {
+        findings.push(SafetyFinding {
+            rule_id: "OPIOID-MME-WARN".to_string(),
+            severity: SafetySeverity::Warn,
+            title: format!("Elevated Opioid Dose ({:.1} MME/day >= 50 MME)", total_mme),
+            rationale: format!(
+                "Cumulative morphine milligram equivalents ({:.1} MME/day) reach >= 50 MME/day (CDC 2022 caution; offer naloxone co-prescribing and reassess benefit vs overdose risk).",
+                total_mme
+            ),
+            evidence_refs: refs,
         });
     }
 }

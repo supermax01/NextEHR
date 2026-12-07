@@ -134,7 +134,8 @@ export const api = {
       override_rationale: string | null;
       override_comment: string | null;
     },
-    clinicianJwt?: string
+    clinicianJwt?: string,
+    stepUpToken?: string
   ) =>
     jsonReq<CommitOutcome>(
       `/api/v1/clinician/proposals/${encodeURIComponent(proposalId)}/sign`,
@@ -144,7 +145,9 @@ export const api = {
           "Content-Type": "application/json",
           ...authHeaders(clinicianJwt),
         },
-        body: JSON.stringify({ sign_off }),
+        body: JSON.stringify(
+          stepUpToken ? { step_up_token: stepUpToken, sign_off } : { sign_off }
+        ),
       }
     ),
 
@@ -470,4 +473,54 @@ export const api = {
       },
       body: JSON.stringify(body),
     }),
+
+  securityPosture: (clinicianJwt: string) =>
+    jsonReq<{
+      version: string;
+      data_class: string;
+      active_kek_id: string;
+      audit_chain_valid: boolean;
+      audit_chain_length: number;
+    }>("/api/v1/system/security-posture", {
+      headers: authHeaders(clinicianJwt),
+    }),
+
+  stepUpChallenge: (proposalId: string, clinicianJwt: string) =>
+    jsonReq<{
+      challenge_id: string;
+      nonce: string;
+      proposal_id: string;
+      payload_sha256: string;
+      expires_at: string;
+    }>("/api/v1/auth/step-up/challenge", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify({ proposal_id: proposalId }),
+    }),
+
+  stepUpVerify: (challengeId: string, nonce: string, passcode: string, clinicianJwt: string) =>
+    jsonReq<{ step_up_token: string; expires_at: string }>("/api/v1/auth/step-up/verify", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify({ challenge_id: challengeId, nonce, passcode }),
+    }),
+
+  bulkImportNdjson: (ndjson: string, clinicianJwt: string) =>
+    jsonReq<{ imported_count: number; patient_count: number; patient_ids: string[] }>(
+      "/api/v1/fhir/bulk/import-ndjson",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify({ ndjson }),
+      }
+    ),
 };

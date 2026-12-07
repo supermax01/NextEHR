@@ -91,7 +91,13 @@ export function SafetyStrip({ chart }: { chart: CompiledChart }) {
       <div className="mono" style={{ color: "#cbd5e1" }}>
         eGFR: {b.verified_egfr ?? "—"} | CrCl: {b.verified_crcl ?? "—"} | SCr:{" "}
         {b.verified_scr_mg_dl ? `${b.verified_scr_mg_dl} mg/dL` : "—"}
+        {chart.terminology_sha256 ? ` • Term: ${chart.terminology_sha256.slice(0, 8)}` : ""}
       </div>
+      {b.pregnancy_indicator && <span className="badge badge-warn">Pregnancy Active</span>}
+      {b.lactation_indicator && <span className="badge badge-warn">Lactation Active</span>}
+      {b.hepatic_impairment_indicator && (
+        <span className="badge badge-block">Hepatic Impairment</span>
+      )}
       {b.completeness === "partial_record_withheld" && (
         <span className="badge badge-indeterminate">
           Partial Record — Privacy Segments Withheld

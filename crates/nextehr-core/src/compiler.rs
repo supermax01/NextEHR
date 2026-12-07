@@ -128,6 +128,8 @@ pub struct SafetyBanner {
     pub pregnancy_indicator: bool,
     #[serde(default)]
     pub hepatic_impairment_indicator: bool,
+    #[serde(default)]
+    pub lactation_indicator: bool,
     pub completeness: ChartCompleteness,
 }
 
@@ -947,6 +949,21 @@ pub fn compile_chart(
             .is_some_and(|p| p.value > threshold)
     });
     let hepatic_impairment_indicator = active_hepatic_condition || elevated_hepatic_lab;
+    let lactation_indicator = conditions.iter().any(|c| {
+        if c.clinical_status != "active" {
+            return false;
+        }
+        let low = c.display.to_lowercase();
+        let code_match = c
+            .code
+            .as_deref()
+            .is_some_and(|code| matches!(code.trim(), "169750002" | "69840006"));
+        code_match
+            || low.contains("lactat")
+            || low.contains("breastfeed")
+            || low.contains("breast-feed")
+            || low.contains("nursing mother")
+    });
     let terminology_sha256 = lexicon.manifest().dataset_sha256;
     encounters.sort_by(|a, b| a.period_start.cmp(&b.period_start).then(a.id.cmp(&b.id)));
     documents.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
@@ -979,6 +996,7 @@ pub fn compile_chart(
             verified_scr_mg_dl,
             pregnancy_indicator,
             hepatic_impairment_indicator,
+            lactation_indicator,
             completeness,
         },
         active_medications,

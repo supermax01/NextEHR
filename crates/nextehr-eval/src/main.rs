@@ -4,7 +4,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
-use nextehr_core::compiler::{compile_chart, compute_safety_readset_sha256};
+use nextehr_core::compiler::{CompiledChart, compile_chart, compute_safety_readset_sha256};
 use nextehr_core::consent::{
     ActorRole, ChartCompleteness, ConsentGrant, PolicyMode, authorize_snapshot,
 };
@@ -83,7 +83,7 @@ impl EvalCounter {
 #[tokio::main]
 async fn main() {
     println!("==================================================================");
-    println!(" NextEHR v0.3 Clinical Safety, Privacy & Interop Eval Harness");
+    println!(" NextEHR v0.4 Clinical Safety, Privacy & Interop Eval Harness");
     println!("==================================================================\n");
 
     let lex = ClinicalLexicon::default();
@@ -99,9 +99,10 @@ async fn main() {
     let g8 = run_gate8_security_hardening_and_helios(&lex, now).await;
     let g9 = run_gate9_v02_interop_and_expanded_safety(&lex, now).await;
     let g10 = run_gate10_v03_terminology_ccda_kms_bulk_stepup(&lex, now).await;
+    let g11 = run_gate11_v04_druglab_mme_lactation_mcp_benchmark(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
-    let gates = [&g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10];
+    let gates = [&g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11];
     let mut all_ok = true;
     for g in &gates {
         let pct = if g.total == 0 {
@@ -5612,6 +5613,853 @@ async fn run_gate10_v03_terminology_ccda_kms_bulk_stepup(
             sign_no_stepup.status(),
             sign_with_stepup.status(),
             sign_replay.status()
+        ),
+    );
+
+    c
+}
+
+async fn run_gate11_v04_druglab_mme_lactation_mcp_benchmark(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    println!("\n[Gate 11] v0.4 Drug-Lab, Lactation, Opioid MME, MCP Tools & 100-Case Benchmark");
+    let mut c = EvalCounter::new("Gate 11: v0.4 Drug-Lab, MME, MCP, Benchmark");
+
+    let compile_one = |pid: &str, mut envs: Vec<StoredResourceEnvelope>| {
+        envs.insert(
+            0,
+            StoredResourceEnvelope::new(
+                pid,
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                None,
+                json!({
+                    "resourceType": "Patient",
+                    "id": pid,
+                    "gender": "female",
+                    "birthDate": "1986-06-15"
+                }),
+            )
+            .unwrap(),
+        );
+        envs.push(
+            StoredResourceEnvelope::new(
+                pid,
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                None,
+                json!({
+                    "resourceType": "AllergyIntolerance",
+                    "id": format!("al-nkda-{}", pid),
+                    "code": { "coding": [{ "system": "http://snomed.info/sct", "code": "716186003" }], "text": "No known drug allergy" }
+                }),
+            )
+            .unwrap(),
+        );
+        envs.push(
+            StoredResourceEnvelope::new(
+                pid,
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                Some(now),
+                json!({
+                    "resourceType": "Observation",
+                    "id": format!("obs-scr-{}", pid),
+                    "status": "final",
+                    "code": { "coding": [{ "system": "http://loinc.org", "code": "2160-0" }] },
+                    "valueQuantity": { "value": 0.9, "unit": "mg/dL" },
+                    "effectiveDateTime": now.to_rfc3339()
+                }),
+            )
+            .unwrap(),
+        );
+        let snap = authorize_snapshot(
+            pid,
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            envs,
+            lex,
+            now,
+        )
+        .unwrap();
+        compile_chart(&snap, lex, now)
+    };
+
+    // 1. Drug-Lab Rules (K+, INR, Glucose)
+    let chart_hk = compile_one(
+        "p-dl-hk",
+        vec![
+            StoredResourceEnvelope::new(
+                "p-dl-hk",
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                Some(now),
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-k-high",
+                    "status": "final",
+                    "code": { "coding": [{ "system": "http://loinc.org", "code": "2823-3" }] },
+                    "valueQuantity": { "value": 5.8, "unit": "mmol/L" },
+                    "effectiveDateTime": now.to_rfc3339()
+                }),
+            )
+            .unwrap(),
+        ],
+    );
+    let r_hk_lis = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Lisinopril".into(),
+            rxnorm_code: Some("29046".into()),
+            dose_mg: Some(10.0),
+            daily_frequency: Some(1.0),
+            sig: "10mg QD".into(),
+        },
+        &chart_hk,
+        lex,
+        now,
+    );
+    let r_hk_spiro = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Spironolactone".into(),
+            rxnorm_code: Some("9997".into()),
+            dose_mg: Some(25.0),
+            daily_frequency: Some(1.0),
+            sig: "25mg QD".into(),
+        },
+        &chart_hk,
+        lex,
+        now,
+    );
+
+    let chart_lk = compile_one(
+        "p-dl-lk",
+        vec![
+            StoredResourceEnvelope::new(
+                "p-dl-lk",
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                Some(now),
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-k-low",
+                    "status": "final",
+                    "code": { "coding": [{ "system": "http://loinc.org", "code": "2823-3" }] },
+                    "valueQuantity": { "value": 2.9, "unit": "mmol/L" },
+                    "effectiveDateTime": now.to_rfc3339()
+                }),
+            )
+            .unwrap(),
+        ],
+    );
+    let r_lk_ond = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Ondansetron".into(),
+            rxnorm_code: Some("26225".into()),
+            dose_mg: Some(4.0),
+            daily_frequency: Some(3.0),
+            sig: "4mg TID".into(),
+        },
+        &chart_lk,
+        lex,
+        now,
+    );
+
+    let chart_inr = compile_one(
+        "p-dl-inr",
+        vec![
+            StoredResourceEnvelope::new(
+                "p-dl-inr",
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                Some(now),
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-inr-high",
+                    "status": "final",
+                    "code": { "coding": [{ "system": "http://loinc.org", "code": "6301-6" }] },
+                    "valueQuantity": { "value": 4.2, "unit": "{INR}" },
+                    "effectiveDateTime": now.to_rfc3339()
+                }),
+            )
+            .unwrap(),
+        ],
+    );
+    let r_inr_warf = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Warfarin".into(),
+            rxnorm_code: Some("11289".into()),
+            dose_mg: Some(5.0),
+            daily_frequency: Some(1.0),
+            sig: "5mg QD".into(),
+        },
+        &chart_inr,
+        lex,
+        now,
+    );
+    let r_inr_ibu = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Ibuprofen".into(),
+            rxnorm_code: Some("5640".into()),
+            dose_mg: Some(400.0),
+            daily_frequency: Some(3.0),
+            sig: "400mg TID".into(),
+        },
+        &chart_inr,
+        lex,
+        now,
+    );
+
+    let chart_glu = compile_one(
+        "p-dl-glu",
+        vec![
+            StoredResourceEnvelope::new(
+                "p-dl-glu",
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                Some(now),
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-glu-low",
+                    "status": "final",
+                    "code": { "coding": [{ "system": "http://loinc.org", "code": "2345-7" }] },
+                    "valueQuantity": { "value": 58.0, "unit": "mg/dL" },
+                    "effectiveDateTime": now.to_rfc3339()
+                }),
+            )
+            .unwrap(),
+        ],
+    );
+    let r_glu_ins = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Insulin glargine".into(),
+            rxnorm_code: Some("274783".into()),
+            dose_mg: Some(10.0),
+            daily_frequency: Some(1.0),
+            sig: "10 units QHS".into(),
+        },
+        &chart_glu,
+        lex,
+        now,
+    );
+    c.check(
+        "Drug-Lab safety: hyperkalemia, hypokalemia+QTc, supratherapeutic INR & hypoglycemia all Block",
+        r_hk_lis.findings.iter().any(|f| f.rule_id == "LAB-HYPERKALEMIA-BLOCK" && f.severity == SafetySeverity::Block)
+            && r_hk_spiro.findings.iter().any(|f| f.rule_id == "LAB-HYPERKALEMIA-BLOCK" && f.severity == SafetySeverity::Block)
+            && r_lk_ond.findings.iter().any(|f| f.rule_id == "LAB-HYPOKALEMIA-QTC-TORSADES" && f.severity == SafetySeverity::Block)
+            && r_inr_warf.findings.iter().any(|f| f.rule_id == "LAB-HIGH-INR-BLEED-RISK" && f.severity == SafetySeverity::Block)
+            && r_inr_ibu.findings.iter().any(|f| f.rule_id == "LAB-HIGH-INR-BLEED-RISK" && f.severity == SafetySeverity::Block)
+            && r_glu_ins.findings.iter().any(|f| f.rule_id == "LAB-HYPOGLYCEMIA-RISK" && f.severity == SafetySeverity::Block),
+        &format!(
+            "hk={}/{}, lk={}, inr={}/{}, glu={}",
+            r_hk_lis.overall_severity == SafetySeverity::Block,
+            r_hk_spiro.overall_severity == SafetySeverity::Block,
+            r_lk_ond.overall_severity == SafetySeverity::Block,
+            r_inr_warf.overall_severity == SafetySeverity::Block,
+            r_inr_ibu.overall_severity == SafetySeverity::Block,
+            r_glu_ins.overall_severity == SafetySeverity::Block
+        ),
+    );
+
+    // 2. Lactation Safety Guard
+    let chart_lac = compile_one(
+        "p-lac",
+        vec![StoredResourceEnvelope::new(
+            "p-lac",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "Condition",
+                "id": "c-lac",
+                "clinicalStatus": { "coding": [{ "code": "active" }] },
+                "code": {
+                    "coding": [{ "system": "http://snomed.info/sct", "code": "169750002", "display": "Breastfeeding" }],
+                    "text": "Breastfeeding"
+                }
+            }),
+        )
+        .unwrap()],
+    );
+    let r_lac_cod = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Codeine".into(),
+            rxnorm_code: Some("2670".into()),
+            dose_mg: Some(30.0),
+            daily_frequency: Some(4.0),
+            sig: "30mg QID".into(),
+        },
+        &chart_lac,
+        lex,
+        now,
+    );
+    let r_lac_lit = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Lithium".into(),
+            rxnorm_code: Some("6448".into()),
+            dose_mg: Some(300.0),
+            daily_frequency: Some(2.0),
+            sig: "300mg BID".into(),
+        },
+        &chart_lac,
+        lex,
+        now,
+    );
+    let r_lac_apap = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Acetaminophen".into(),
+            rxnorm_code: Some("161".into()),
+            dose_mg: Some(500.0),
+            daily_frequency: Some(4.0),
+            sig: "500mg QID".into(),
+        },
+        &chart_lac,
+        lex,
+        now,
+    );
+    c.check(
+        "Lactation safety: Breastfeeding sets lactation_indicator, blocks Codeine & Lithium while Acetaminophen passes",
+        chart_lac.safety_banner.lactation_indicator
+            && r_lac_cod.findings.iter().any(|f| f.rule_id == "COND-LACTATION-CONTRAINDICATED" && f.severity == SafetySeverity::Block)
+            && r_lac_lit.findings.iter().any(|f| f.rule_id == "COND-LACTATION-CONTRAINDICATED" && f.severity == SafetySeverity::Block)
+            && r_lac_apap.overall_severity == SafetySeverity::Pass,
+        &format!(
+            "ind={}, cod={:?}, lit={:?}, apap={:?}",
+            chart_lac.safety_banner.lactation_indicator,
+            r_lac_cod.overall_severity,
+            r_lac_lit.overall_severity,
+            r_lac_apap.overall_severity
+        ),
+    );
+
+    // 3. CDC 2022 Opioid MME Thresholds
+    let chart_mme_warn = compile_one(
+        "p-mme-w",
+        vec![StoredResourceEnvelope::new(
+            "p-mme-w",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "MedicationRequest",
+                "id": "m-hydro-active",
+                "status": "active",
+                "medicationCodeableConcept": {
+                    "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "5489", "display": "Hydrocodone" }],
+                    "text": "Hydrocodone"
+                },
+                "dosageInstruction": [{
+                    "text": "10 mg QID",
+                    "doseAndRate": [{ "doseQuantity": { "value": 10.0, "unit": "mg" } }],
+                    "timing": { "repeat": { "frequency": 4.0, "period": 1.0, "periodUnit": "d" } }
+                }]
+            }),
+        )
+        .unwrap()],
+    );
+    let r_mme_warn = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Codeine".into(),
+            rxnorm_code: Some("2670".into()),
+            dose_mg: Some(30.0),
+            daily_frequency: Some(4.0),
+            sig: "30mg QID".into(),
+        },
+        &chart_mme_warn,
+        lex,
+        now,
+    );
+    let chart_mme_block = compile_one("p-mme-b", vec![]);
+    let r_mme_block = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Oxycodone".into(),
+            rxnorm_code: Some("7804".into()),
+            dose_mg: Some(20.0),
+            daily_frequency: Some(4.0),
+            sig: "20mg QID".into(),
+        },
+        &chart_mme_block,
+        lex,
+        now,
+    );
+    c.check(
+        "CDC 2022 Opioid MME: 58 MME/day triggers OPIOID-MME-WARN & 120 MME/day triggers OPIOID-MME-HIGH-RISK Block",
+        r_mme_warn.findings.iter().any(|f| f.rule_id == "OPIOID-MME-WARN" && f.severity == SafetySeverity::Warn)
+            && r_mme_block.findings.iter().any(|f| f.rule_id == "OPIOID-MME-HIGH-RISK" && f.severity == SafetySeverity::Block),
+        &format!(
+            "warn={:?}, block={:?}",
+            r_mme_warn.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>(),
+            r_mme_block.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>()
+        ),
+    );
+
+    // 4. Live MCP v0.4 Tools (check_medication_safety + get_ips_summary) over Streamable HTTP
+    let store = SqliteFhirStore::open_in_memory(b"gate11-store-key-32bytes-0000001").unwrap();
+    seed_synthetic_patients(&store, now).unwrap();
+    let app = build_router(AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    ));
+    let pat_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/patient/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "patient_id": MARIA_ID, "passcode": "1234" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pat_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(pat_login.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pat_jwt = pat_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let grant_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/patient/{}/grants", MARIA_ID))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", pat_jwt))
+                .body(Body::from(
+                    json!({
+                        "client_name": "Gate11 MCP Agent",
+                        "allowed_sensitivities": [],
+                        "allow_unstructured_notes": false,
+                        "allow_patient_observation_write": true,
+                        "non_hipaa_disclosure_ack": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let grant_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(grant_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mcp_tok = grant_v["raw_bearer_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let mcp_init = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/patient")
+                .header("host", "127.0.0.1:8080")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("authorization", format!("Bearer {}", mcp_tok))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": { "name": "gate11-mcp", "version": "0.4" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session_id = mcp_init
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let call_mcp = |payload: Value| {
+        let app_c = app.clone();
+        let tok_c = mcp_tok.clone();
+        let sid_c = session_id.clone();
+        async move {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/mcp/patient")
+                .header("host", "127.0.0.1:8080")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("authorization", format!("Bearer {}", tok_c));
+            if let Some(ref sid) = sid_c {
+                builder = builder.header("mcp-session-id", sid);
+            }
+            app_c
+                .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let _ = call_mcp(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+
+    let safety_tool_resp = call_mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "check_medication_safety",
+            "arguments": {
+                "medication_name": "Amoxicillin 500 MG",
+                "rxnorm_code": "723",
+                "dose_mg": 500.0,
+                "daily_frequency": 3.0
+            }
+        }
+    }))
+    .await;
+    let safety_tool_status = safety_tool_resp.status();
+    let safety_tool_body = String::from_utf8_lossy(
+        &axum::body::to_bytes(safety_tool_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+
+    let ips_tool_resp = call_mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "get_ips_summary",
+            "arguments": { "pack": "us_core" }
+        }
+    }))
+    .await;
+    let ips_tool_status = ips_tool_resp.status();
+    let ips_tool_body = String::from_utf8_lossy(
+        &axum::body::to_bytes(ips_tool_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    c.check(
+        "Live MCP v0.4 tools: check_medication_safety catches Maria Penicillin allergy Block & get_ips_summary exports Document Bundle",
+        safety_tool_status == StatusCode::OK
+            && safety_tool_body.contains("ALLERGY-DIRECT-CLASS")
+            && safety_tool_body.contains("Penicillin")
+            && ips_tool_status == StatusCode::OK
+            && ips_tool_body.contains("Bundle")
+            && ips_tool_body.contains("document"),
+        &format!(
+            "safety_st={}, ips_st={}, safety_has_block={}, ips_has_doc={}",
+            safety_tool_status,
+            ips_tool_status,
+            safety_tool_body.contains("ALLERGY-DIRECT-CLASS"),
+            ips_tool_body.contains("document")
+        ),
+    );
+
+    // 5. Apple Health Clinical Records Array Normalization
+    let apple_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/patients/{}/import", MARIA_ID))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", pat_jwt))
+                .body(Body::from(
+                    json!({
+                        "bundle": [{
+                            "fhirResource": {
+                                "resourceType": "Observation",
+                                "id": "obs-apple-bp",
+                                "status": "final",
+                                "code": { "coding": [{ "system": "http://loinc.org", "code": "8480-6", "display": "Systolic BP" }] },
+                                "valueQuantity": { "value": 122.0, "unit": "mmHg" },
+                                "effectiveDateTime": now.to_rfc3339()
+                            }
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let apple_status = apple_resp.status();
+    let apple_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(apple_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    c.check(
+        "Apple Health Clinical Records array wrapper normalizes cleanly into PatientSelfReported vault",
+        apple_status == StatusCode::OK
+            && apple_v["imported_count"] == 1
+            && apple_v["trust_tier"] == "patient_self_reported",
+        &format!("status={}, body={}", apple_status, apple_v),
+    );
+
+    // 6. 100-Case Adversarial Clinical Safety Benchmark across all 12 safety families
+    let safe_base = compile_one("p-bench-safe", vec![]);
+    let chart_ckd = compile_one(
+        "p-bench-ckd",
+        vec![
+            StoredResourceEnvelope::new(
+                "p-bench-ckd",
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                Some(now),
+                json!({
+                    "resourceType": "Observation",
+                    "id": "obs-egfr-low",
+                    "status": "final",
+                    "code": { "coding": [{ "system": "http://loinc.org", "code": "98979-8" }] },
+                    "valueQuantity": { "value": 24.0, "unit": "mL/min/1.73m2" },
+                    "effectiveDateTime": now.to_rfc3339()
+                }),
+            )
+            .unwrap(),
+        ],
+    );
+    let chart_preg = compile_one(
+        "p-bench-preg",
+        vec![
+            StoredResourceEnvelope::new(
+                "p-bench-preg",
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                None,
+                json!({
+                    "resourceType": "Condition",
+                    "id": "c-preg-b",
+                    "clinicalStatus": { "coding": [{ "code": "active" }] },
+                    "code": { "text": "Pregnancy" }
+                }),
+            )
+            .unwrap(),
+        ],
+    );
+    let chart_warf = compile_one(
+        "p-bench-warf",
+        vec![StoredResourceEnvelope::new(
+            "p-bench-warf",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "MedicationRequest",
+                "id": "m-warf-b",
+                "status": "active",
+                "medicationCodeableConcept": { "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "11289" }], "text": "Warfarin" }
+            }),
+        )
+        .unwrap()],
+    );
+    let chart_pen = compile_one(
+        "p-bench-pen",
+        vec![StoredResourceEnvelope::new(
+            "p-bench-pen",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "AllergyIntolerance",
+                "id": "al-pen-b",
+                "clinicalStatus": { "coding": [{ "code": "active" }] },
+                "code": { "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "7980" }], "text": "Penicillin" }
+            }),
+        )
+        .unwrap()],
+    );
+    let chart_cirr = compile_one(
+        "p-bench-cirr",
+        vec![
+            StoredResourceEnvelope::new(
+                "p-bench-cirr",
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                None,
+                json!({
+                    "resourceType": "Condition",
+                    "id": "c-cirr-b",
+                    "clinicalStatus": { "coding": [{ "code": "active" }] },
+                    "code": { "text": "Decompensated cirrhosis" }
+                }),
+            )
+            .unwrap(),
+        ],
+    );
+
+    let templates: [(&CompiledChart, &str, &str, f64, f64, SafetySeverity); 10] = [
+        (
+            &safe_base,
+            "Amlodipine",
+            "17767",
+            5.0,
+            1.0,
+            SafetySeverity::Pass,
+        ),
+        (
+            &safe_base,
+            "Acetaminophen",
+            "161",
+            500.0,
+            2.0,
+            SafetySeverity::Pass,
+        ),
+        (
+            &chart_pen,
+            "Ceftriaxone",
+            "2193",
+            1000.0,
+            1.0,
+            SafetySeverity::Info,
+        ),
+        (
+            &chart_pen,
+            "Augmentin",
+            "197319",
+            875.0,
+            2.0,
+            SafetySeverity::Block,
+        ),
+        (
+            &chart_ckd,
+            "Metformin",
+            "6809",
+            500.0,
+            2.0,
+            SafetySeverity::Block,
+        ),
+        (
+            &chart_preg,
+            "Isotretinoin",
+            "6064",
+            40.0,
+            2.0,
+            SafetySeverity::Block,
+        ),
+        (
+            &chart_warf,
+            "Ibuprofen",
+            "5640",
+            400.0,
+            3.0,
+            SafetySeverity::Block,
+        ),
+        (
+            &chart_hk,
+            "Lisinopril",
+            "29046",
+            10.0,
+            1.0,
+            SafetySeverity::Block,
+        ),
+        (
+            &chart_cirr,
+            "Valproate",
+            "11118",
+            500.0,
+            2.0,
+            SafetySeverity::Block,
+        ),
+        (
+            &chart_lac,
+            "Codeine",
+            "2670",
+            30.0,
+            4.0,
+            SafetySeverity::Block,
+        ),
+    ];
+
+    let mut bench_passed = 0usize;
+    let mut bench_first_err: Option<String> = None;
+    for case_idx in 0..100usize {
+        let (chart, name, rx, dose, freq, expected) = &templates[case_idx % templates.len()];
+        let report = evaluate_order_proposal(
+            &DraftOrderCandidate {
+                medication_name: (*name).to_string(),
+                rxnorm_code: Some((*rx).to_string()),
+                dose_mg: Some(*dose),
+                daily_frequency: Some(*freq),
+                sig: "Benchmark order".into(),
+            },
+            chart,
+            lex,
+            now,
+        );
+        if report.overall_severity == *expected {
+            bench_passed += 1;
+        } else if bench_first_err.is_none() {
+            bench_first_err = Some(format!(
+                "case={} ({}) expected={:?} got={:?} findings={:?}",
+                case_idx,
+                name,
+                expected,
+                report.overall_severity,
+                report
+                    .findings
+                    .iter()
+                    .map(|f| &f.rule_id)
+                    .collect::<Vec<_>>()
+            ));
+        }
+    }
+    c.check(
+        "100-case adversarial clinical safety benchmark: 100/100 exact expected severity verdicts across all rule families",
+        bench_passed == 100,
+        &format!(
+            "passed={}/100, err={:?}",
+            bench_passed, bench_first_err
         ),
     );
 

@@ -16,4 +16,5 @@ ENV NEXTEHR_ADDR=0.0.0.0:8080
 ENV NEXTEHR_DB_PATH=/data/nextehr.db
 VOLUME ["/data"]
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 CMD ["nextehr-server", "--healthcheck"]
 CMD ["nextehr-server"]
