@@ -12,6 +12,8 @@ import {
   ProposalKind,
   RemoteFhirStatus,
   SafetyReport,
+  SafetySimulationRequest,
+  SafetySimulationResponse,
   SecurityPosture,
   ValidationResult,
   VerifiedOAuthClient,
@@ -313,6 +315,17 @@ export const api = {
         ...authHeaders(clinicianJwt),
       },
       body: JSON.stringify({ patient_id, transcript }),
+      signal,
+    }),
+
+  simulateSafety: (body: SafetySimulationRequest, clinicianJwt: string, signal?: AbortSignal) =>
+    jsonReq<SafetySimulationResponse>("/api/v1/clinician/safety/simulate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify(body),
       signal,
     }),
 

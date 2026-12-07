@@ -472,7 +472,7 @@ export function PilotPage() {
             <KeyRound size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
             Bulk FHIR R4 NDJSON Interop &amp; Runtime KEK Rotation
           </h3>
-          <span className="badge badge-info">v0.6.0 Interop &amp; Crypto</span>
+          <span className="badge badge-info">v0.7.0 Visual Cockpit &amp; Interop</span>
         </div>
 
         <div className="grid-2">

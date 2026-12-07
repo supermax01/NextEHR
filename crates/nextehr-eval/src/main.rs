@@ -83,7 +83,7 @@ impl EvalCounter {
 #[tokio::main]
 async fn main() {
     println!("==================================================================");
-    println!(" NextEHR v0.6 Clinical Safety, Privacy & Interop Eval Harness");
+    println!(" NextEHR v0.7 Clinical Safety, Privacy & Interop Eval Harness");
     println!("==================================================================\n");
 
     let lex = ClinicalLexicon::default();
@@ -102,10 +102,11 @@ async fn main() {
     let g11 = run_gate11_v04_druglab_mme_lactation_mcp_benchmark(&lex, now).await;
     let g12 = run_gate12_v05_pgx_acb_ccda_bulk_security_headers(&lex, now).await;
     let g13 = run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(&lex, now).await;
+    let g14 = run_gate14_v07_cockpit_safety_simulator(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
     let gates = [
-        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13,
+        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14,
     ];
     let mut all_ok = true;
     for g in &gates {
@@ -122,6 +123,23 @@ async fn main() {
             }
         }
     }
+    let gates_ok = gates.iter().filter(|g| g.is_perfect()).count();
+    let checks_passed: usize = gates.iter().map(|g| g.passed).sum();
+    let checks_total: usize = gates.iter().map(|g| g.total).sum();
+    let total_pct = if checks_total == 0 {
+        0.0
+    } else {
+        (checks_passed as f64 / checks_total as f64) * 100.0
+    };
+    println!("---------------------------------------------------------------");
+    println!(
+        "TOTAL: {}/{} gates, {}/{} checks ({:.1}%)",
+        gates_ok,
+        gates.len(),
+        checks_passed,
+        checks_total,
+        total_pct
+    );
     println!("===============================================================");
 
     if !all_ok {
@@ -7873,7 +7891,7 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
         ),
     );
 
-    // 6. v0.6.0 Version & Audit Chain Integrity
+    // 6. Version (tracks CARGO_PKG_VERSION) & Audit Chain Integrity
     let health_resp = app
         .clone()
         .oneshot(
@@ -7893,15 +7911,504 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
     .unwrap();
     let audit_ok = store.verify_audit_chain();
     c.check(
-        "POLICY_ENGINE_VERSION == nextehr-safety-v0.6.0, /api/v1/health & security-posture report 0.6.0 & audit chain is valid",
-        POLICY_ENGINE_VERSION == "nextehr-safety-v0.6.0"
-            && health_v["version"] == "0.6.0"
-            && post_rot_posture["version"] == "0.6.0"
+        "POLICY_ENGINE_VERSION == nextehr-safety-v{CARGO_PKG_VERSION}, /api/v1/health & security-posture report CARGO_PKG_VERSION & audit chain is valid",
+        POLICY_ENGINE_VERSION == concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"))
+            && health_v["version"] == env!("CARGO_PKG_VERSION")
+            && post_rot_posture["version"] == env!("CARGO_PKG_VERSION")
             && post_rot_posture["audit_chain_valid"] == true
             && audit_ok.is_ok(),
         &format!(
             "policy={}, health={}, posture={}, audit={:?}",
             POLICY_ENGINE_VERSION, health_v, post_rot_posture, audit_ok
+        ),
+    );
+
+    c
+}
+
+/// Gate 14 helper: one in-process HTTP round-trip against the live router.
+/// Non-JSON (plain-text error) bodies are returned as `Value::Null`.
+async fn g14_http(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    extra_header: Option<(&str, &str)>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {}", tok));
+    }
+    if let Some((k, v)) = extra_header {
+        builder = builder.header(k, v);
+    }
+    let req = match body {
+        Some(b) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let v = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+async fn run_gate14_v07_cockpit_safety_simulator(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    use nextehr_safety::rules::POLICY_ENGINE_VERSION;
+
+    println!(
+        "\n[Gate 14] v0.7 Visual Cockpit: Read-Only Safety Simulator, Zero-Mutation, Zero-PHI Audit & Version Alignment"
+    );
+    let mut c = EvalCounter::new("Gate 14: v0.7 Cockpit Safety Simulator");
+
+    // Setup live in-process NextEHR router
+    let store = SqliteFhirStore::open_in_memory(b"gate14-store-key-32bytes-0000001").unwrap();
+    seed_synthetic_patients(&store, now).unwrap();
+    let app_state = AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    );
+    let app = build_router(app_state);
+
+    let (_, pat_login) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        None,
+        Some(json!({ "patient_id": MARIA_ID, "passcode": "1234" })),
+    )
+    .await;
+    let pat_jwt = pat_login["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (_, clin_login) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/auth/clinician/login",
+        None,
+        None,
+        Some(json!({ "clinician_id": "clinician-demo-1", "passcode": "4829" })),
+    )
+    .await;
+    let clin_jwt = clin_login["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Baseline snapshot BEFORE any simulate call
+    let maria_rc = |s: &SqliteFhirStore| {
+        s.list_patients()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.patient_id == MARIA_ID)
+            .map(|p| p.resource_count)
+    };
+    let proposals0 = store
+        .list_proposals_for_patient(MARIA_ID)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    let rc0 = maria_rc(&store);
+    let dash0 = store.get_pilot_dashboard().ok();
+
+    const SIM_URI: &str = "/api/v1/clinician/safety/simulate";
+    let mut ok_bodies: Vec<Value> = Vec::new();
+
+    // 1. Fail-closed authn + input validation (none of these may audit)
+    let amox_body = json!({
+        "patient_id": MARIA_ID,
+        "medication_name": "Amoxicillin 500 MG",
+        "rxnorm_code": "723",
+        "dose_mg": 500.0,
+        "daily_frequency": 3.0,
+        "sig": "Take 500 mg by mouth three times daily"
+    });
+    let (s_none, _) = g14_http(&app, "POST", SIM_URI, None, None, Some(amox_body.clone())).await;
+    let (s_pat, _) = g14_http(
+        &app,
+        "POST",
+        SIM_URI,
+        Some(&pat_jwt),
+        None,
+        Some(amox_body.clone()),
+    )
+    .await;
+    let (s_share, _) = g14_http(
+        &app,
+        "POST",
+        SIM_URI,
+        None,
+        Some(("x-share-session", "bogus")),
+        Some(amox_body.clone()),
+    )
+    .await;
+    let mut blank_name = amox_body.clone();
+    blank_name["medication_name"] = json!("   ");
+    let (s_blank, _) = g14_http(
+        &app,
+        "POST",
+        SIM_URI,
+        Some(&clin_jwt),
+        None,
+        Some(blank_name),
+    )
+    .await;
+    let mut bad_rx = amox_body.clone();
+    bad_rx["rxnorm_code"] = json!("RX723");
+    let (s_badrx, _) = g14_http(&app, "POST", SIM_URI, Some(&clin_jwt), None, Some(bad_rx)).await;
+    let mut unknown_pt = amox_body.clone();
+    unknown_pt["patient_id"] = json!("patient-does-not-exist");
+    let (s_unknown, _) = g14_http(
+        &app,
+        "POST",
+        SIM_URI,
+        Some(&clin_jwt),
+        None,
+        Some(unknown_pt),
+    )
+    .await;
+    c.check(
+        "Safety simulate fails closed: 401 unauth / patient JWT / share-session-only, 400 empty name & non-numeric RxCUI, 404 unknown patient",
+        !pat_jwt.is_empty()
+            && !clin_jwt.is_empty()
+            && s_none == StatusCode::UNAUTHORIZED
+            && s_pat == StatusCode::UNAUTHORIZED
+            && s_share == StatusCode::UNAUTHORIZED
+            && s_blank == StatusCode::BAD_REQUEST
+            && s_badrx == StatusCode::BAD_REQUEST
+            && s_unknown == StatusCode::NOT_FOUND,
+        &format!(
+            "pat_jwt_present={}, clin_jwt_present={}, none={}, patient={}, share={}, blank={}, bad_rx={}, unknown={}",
+            !pat_jwt.is_empty(),
+            !clin_jwt.is_empty(),
+            s_none,
+            s_pat,
+            s_share,
+            s_blank,
+            s_badrx,
+            s_unknown
+        ),
+    );
+
+    // 2. Bit-for-bit kernel parity (HTTP vs direct consent -> compile -> evaluate)
+    let (s_amox, amox_v) = g14_http(
+        &app,
+        "POST",
+        SIM_URI,
+        Some(&clin_jwt),
+        None,
+        Some(amox_body.clone()),
+    )
+    .await;
+    if s_amox == StatusCode::OK {
+        ok_bodies.push(amox_v.clone());
+    }
+    let direct_now = Utc::now();
+    let raw_direct = store.fetch_patient_envelopes(MARIA_ID).await.unwrap();
+    let snap_direct = authorize_snapshot(
+        MARIA_ID,
+        ActorRole::Clinician {
+            clinician_id: "clinician-demo-1".into(),
+            display_name: "Eval Clinician".into(),
+        },
+        &PolicyMode::FullClinician,
+        raw_direct,
+        lex,
+        direct_now,
+    )
+    .unwrap();
+    let chart_direct = compile_chart(&snap_direct, lex, direct_now);
+    let rep_direct = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Amoxicillin 500 MG".into(),
+            rxnorm_code: Some("723".into()),
+            dose_mg: Some(500.0),
+            daily_frequency: Some(3.0),
+            sig: "Take 500 mg by mouth three times daily".into(),
+        },
+        &chart_direct,
+        lex,
+        direct_now,
+    );
+    let rule_ids_of = |v: &Value| {
+        let mut ids: Vec<String> = v["safety_report"]["findings"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|f| f["rule_id"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    };
+    let http_rule_ids = rule_ids_of(&amox_v);
+    let mut direct_rule_ids: Vec<String> = rep_direct
+        .findings
+        .iter()
+        .map(|f| f.rule_id.clone())
+        .collect();
+    direct_rule_ids.sort();
+    let direct_sev = serde_json::to_value(rep_direct.overall_severity).unwrap();
+    let manifest_sha = lex.manifest().dataset_sha256;
+    c.check(
+        "HTTP simulate is bit-for-bit kernel parity (severity, rule_ids, readset, terminology, policy version)",
+        s_amox == StatusCode::OK
+            && amox_v["safety_report"]["overall_severity"] == direct_sev
+            && !http_rule_ids.is_empty()
+            && http_rule_ids == direct_rule_ids
+            && amox_v["safety_readset_sha256"] == json!(chart_direct.safety_readset_sha256)
+            && amox_v["terminology_sha256"] == json!(manifest_sha)
+            && amox_v["safety_report"]["policy_engine_version"] == POLICY_ENGINE_VERSION
+            && amox_v["simulation_only"] == true
+            && amox_v["completeness"] == "complete",
+        &format!(
+            "status={}, http_sev={}, direct_sev={}, http_rules={:?}, direct_rules={:?}, readset_eq={}, term_eq={}, policy={}, sim_only={}, completeness={}",
+            s_amox,
+            amox_v["safety_report"]["overall_severity"],
+            direct_sev,
+            http_rule_ids,
+            direct_rule_ids,
+            amox_v["safety_readset_sha256"] == json!(chart_direct.safety_readset_sha256),
+            amox_v["terminology_sha256"] == json!(manifest_sha),
+            amox_v["safety_report"]["policy_engine_version"],
+            amox_v["simulation_only"],
+            amox_v["completeness"]
+        ),
+    );
+
+    // 3. Cockpit presets on Maria (reuse the check-2 Amoxicillin response)
+    let preset = |name: &'static str, rx: &'static str, dose: f64, freq: f64, sig: &'static str| {
+        json!({
+            "patient_id": MARIA_ID,
+            "medication_name": name,
+            "rxnorm_code": rx,
+            "dose_mg": dose,
+            "daily_frequency": freq,
+            "sig": sig
+        })
+    };
+    let ibu_body = preset(
+        "Ibuprofen 600 MG",
+        "5640",
+        600.0,
+        3.0,
+        "Take 600 mg by mouth three times daily",
+    );
+    let met_body = preset(
+        "Metformin 500 MG",
+        "6809",
+        500.0,
+        2.0,
+        "Take 500 mg by mouth twice daily",
+    );
+    let cef_body = preset(
+        "Ceftriaxone 1000 MG",
+        "2193",
+        1000.0,
+        1.0,
+        "1 g IV once daily",
+    );
+    let (s_ibu, ibu_v) =
+        g14_http(&app, "POST", SIM_URI, Some(&clin_jwt), None, Some(ibu_body)).await;
+    let (s_met, met_v) =
+        g14_http(&app, "POST", SIM_URI, Some(&clin_jwt), None, Some(met_body)).await;
+    let (s_cef, cef_v) =
+        g14_http(&app, "POST", SIM_URI, Some(&clin_jwt), None, Some(cef_body)).await;
+    for (s, v) in [(s_ibu, &ibu_v), (s_met, &met_v), (s_cef, &cef_v)] {
+        if s == StatusCode::OK {
+            ok_bodies.push(v.clone());
+        }
+    }
+    let ibu_ckd = rule_ids_of(&ibu_v).iter().any(|r| r == "COND-NSAID-CKD");
+    c.check(
+        "Cockpit presets on Maria: Amoxicillin/Ibuprofen(COND-NSAID-CKD)/Metformin Block, Ceftriaxone not Block",
+        amox_v["safety_report"]["overall_severity"] == "block"
+            && s_ibu == StatusCode::OK
+            && ibu_v["safety_report"]["overall_severity"] == "block"
+            && ibu_ckd
+            && s_met == StatusCode::OK
+            && met_v["safety_report"]["overall_severity"] == "block"
+            && s_cef == StatusCode::OK
+            && cef_v["safety_report"]["overall_severity"] != "block",
+        &format!(
+            "amox={}, ibu={}({}) ckd={}, met={}({}), cef={}({})",
+            amox_v["safety_report"]["overall_severity"],
+            ibu_v["safety_report"]["overall_severity"],
+            s_ibu,
+            ibu_ckd,
+            met_v["safety_report"]["overall_severity"],
+            s_met,
+            cef_v["safety_report"]["overall_severity"],
+            s_cef
+        ),
+    );
+
+    // 4. Zero mutation: proposals, envelopes & pilot metrics unchanged
+    let proposals1 = store
+        .list_proposals_for_patient(MARIA_ID)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    let rc1 = maria_rc(&store);
+    let dash1 = store.get_pilot_dashboard().ok();
+    let dash_same = match (&dash0, &dash1) {
+        (Some(a), Some(b)) => {
+            a.total_queries == b.total_queries && a.total_proposals == b.total_proposals
+        }
+        _ => false,
+    };
+    let (s_list, list_v) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/proposals/{}", MARIA_ID),
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let no_proposal_id = ok_bodies.iter().all(|b| b.get("proposal_id").is_none());
+    c.check(
+        "Simulation mutates zero state: proposals, envelopes & pilot metrics unchanged; response carries no proposal_id",
+        proposals0 == 0
+            && proposals1 == proposals0
+            && rc0.is_some()
+            && rc1 == rc0
+            && dash_same
+            && s_list == StatusCode::OK
+            && list_v == json!([])
+            && ok_bodies.len() == 4
+            && no_proposal_id,
+        &format!(
+            "proposals0={}, proposals1={}, rc0={:?}, rc1={:?}, dash_same={}, list={}/{}, ok_bodies={}, no_proposal_id={}",
+            proposals0,
+            proposals1,
+            rc0,
+            rc1,
+            dash_same,
+            s_list,
+            list_v,
+            ok_bodies.len(),
+            no_proposal_id
+        ),
+    );
+
+    // 5. Zero-PHI CLINICIAN_SAFETY_SIMULATION audit
+    let sim_events: Vec<_> = store
+        .list_audit_events(MARIA_ID)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.action == "CLINICIAN_SAFETY_SIMULATION")
+        .collect();
+    let expected_ref = vec![format!("Patient/{}", MARIA_ID)];
+    let rows_ok = sim_events.iter().all(|e| {
+        e.actor_kind == "clinician"
+            && e.actor_id == "clinician-demo-1"
+            && e.resource_refs == expected_ref
+            && e.payload_sha256.len() == 64
+    });
+    let events_json = serde_json::to_string(&sim_events)
+        .unwrap_or_default()
+        .to_lowercase();
+    let leaked: Vec<&str> = ["amoxicillin", "ibuprofen", "metformin", "ceftriaxone"]
+        .into_iter()
+        .filter(|d| events_json.contains(d))
+        .collect();
+    let chain = store.verify_audit_chain();
+    c.check(
+        "Zero-PHI CLINICIAN_SAFETY_SIMULATION audit: exact count, clinician actor, Patient-only refs, no drug names, chain valid",
+        sim_events.len() == 4 && rows_ok && leaked.is_empty() && chain.is_ok(),
+        &format!(
+            "count={}, rows_ok={}, leaked={:?}, chain={:?}",
+            sim_events.len(),
+            rows_ok,
+            leaked,
+            chain
+        ),
+    );
+
+    // 6. v0.7.0 alignment & two-phase gate intact for a staged simulated Block order
+    let (s_health, health_v) = g14_http(&app, "GET", "/api/v1/health", None, None, None).await;
+    let (s_stage, stage_v) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/proposals",
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "patient_id": MARIA_ID,
+            "kind": {
+                "kind": "pended_draft_order",
+                "medication_name": "Amoxicillin 500 MG",
+                "rxnorm_code": "723",
+                "dose_mg": 500.0,
+                "daily_frequency": 3.0,
+                "sig": "Take 500 mg by mouth three times daily",
+                "fhir_status": "draft",
+                "transmitted_to_pharmacy": false
+            }
+        })),
+    )
+    .await;
+    let staged_id = stage_v["proposal_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let staged_sha = stage_v["payload_sha256"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (s_sign, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/proposals/{}/sign", staged_id),
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "sign_off": {
+                "confirmed_payload_sha256": staged_sha,
+                "ack_warnings_or_indeterminate": true,
+                "override_rationale": null,
+                "override_comment": null
+            }
+        })),
+    )
+    .await;
+    c.check(
+        "v0.7.0 alignment & two-phase gate intact: staged simulated Block order is pending_review and 422 without override",
+        env!("CARGO_PKG_VERSION") == "0.7.0"
+            && POLICY_ENGINE_VERSION == concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"))
+            && s_health == StatusCode::OK
+            && health_v["version"] == "0.7.0"
+            && s_stage == StatusCode::OK
+            && !staged_id.is_empty()
+            && stage_v["status"] == "pending_review"
+            && stage_v["safety_report"]["overall_severity"]
+                == amox_v["safety_report"]["overall_severity"]
+            && stage_v["safety_report"]["overall_severity"] == "block"
+            && s_sign == StatusCode::UNPROCESSABLE_ENTITY,
+        &format!(
+            "pkg={}, policy={}, health={}/{}, stage={} status={} sev={} (sim={}), sign={}",
+            env!("CARGO_PKG_VERSION"),
+            POLICY_ENGINE_VERSION,
+            s_health,
+            health_v["version"],
+            s_stage,
+            stage_v["status"],
+            stage_v["safety_report"]["overall_severity"],
+            amox_v["safety_report"]["overall_severity"],
+            s_sign
         ),
     );
 

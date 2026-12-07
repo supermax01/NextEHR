@@ -24,7 +24,7 @@ function TopBar() {
           to="/clinician"
           className={`pill ${loc.pathname.startsWith("/clinician") ? "active" : ""}`}
         >
-          Clinician Sidecar
+          Clinician Cockpit
         </Link>
         <Link to="/pilot" className={`pill ${loc.pathname.startsWith("/pilot") ? "active" : ""}`}>
           Pilot & Validator

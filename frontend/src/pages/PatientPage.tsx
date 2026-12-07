@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ApiError, api } from "../api";
-import { CitedText, LabTrendCard, MedicationTimelineCard } from "../components/ClinicalCards";
+import { CitedText, MedicationTimelineCard } from "../components/ClinicalCards";
+import { LongitudinalClinicalChart } from "../components/ClinicalCharts";
+import { ConsentMatrix } from "../components/ConsentMatrix";
 import { AuditEventRecord, CompiledChart, ConsentGrant, DemoAccountsInfo } from "../types";
 import {
   DownloadCloud,
@@ -591,6 +593,16 @@ export function PatientPage() {
                 </div>
               </div>
             )}
+
+            {chart && (
+              <LongitudinalClinicalChart
+                chart={chart}
+                compact
+                audience="patient"
+                title="Your Labs & Vitals Over Time"
+                onCiteClick={inspectCite}
+              />
+            )}
           </div>
         )}
 
@@ -766,7 +778,12 @@ export function PatientPage() {
 
             {chart && (
               <>
-                <LabTrendCard chart={chart} focusCodes={[]} onCiteClick={inspectCite} />
+                <LongitudinalClinicalChart
+                  chart={chart}
+                  audience="patient"
+                  title="My Labs, Vitals & Medication Timeline"
+                  onCiteClick={inspectCite}
+                />
                 <MedicationTimelineCard chart={chart} onCiteClick={inspectCite} />
               </>
             )}
@@ -792,7 +809,7 @@ export function PatientPage() {
               <div className="card-header">
                 <h3 className="card-title">
                   <KeyRound size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                  Connect External AI Agent via Patient MCP (`/mcp/patient`)
+                  Connect External AI Agent via Patient MCP (<code>/mcp/patient</code>)
                 </h3>
                 <span className="badge badge-warn">OAuth 2.1 + PKCE Ready</span>
               </div>
@@ -887,6 +904,14 @@ export function PatientPage() {
                 </div>
               )}
             </div>
+
+            <ConsentMatrix
+              grants={grants}
+              chart={chart}
+              onCiteClick={inspectCite}
+              onRevoke={handleRevoke}
+              busy={busy}
+            />
 
             <div className="card">
               <div className="card-header">

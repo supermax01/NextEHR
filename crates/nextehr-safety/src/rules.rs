@@ -10,7 +10,7 @@ use nextehr_core::lexicon::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.6.0";
+pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.7.0";
 
 /// 4-valued (+ Info) clinical safety lattice.
 /// Missing or uncoded critical clinical data returns `Indeterminate` (never silently `Pass`).
@@ -1870,8 +1870,12 @@ mod tests {
     }
 
     #[test]
-    fn policy_engine_version_is_v0_6_0() {
-        assert_eq!(POLICY_ENGINE_VERSION, "nextehr-safety-v0.6.0");
+    fn policy_engine_version_is_v0_7_0() {
+        assert_eq!(POLICY_ENGINE_VERSION, "nextehr-safety-v0.7.0");
+        assert_eq!(
+            POLICY_ENGINE_VERSION,
+            concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]

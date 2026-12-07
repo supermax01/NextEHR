@@ -33,7 +33,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use nextehr_core::compiler::{CompiledChart, compile_chart};
-use nextehr_core::consent::{ActorRole, ConsentGrant, PolicyMode, authorize_snapshot};
+use nextehr_core::consent::{
+    ActorRole, ChartCompleteness, ConsentGrant, DisclosureNotice, PolicyMode, authorize_snapshot,
+};
 use nextehr_core::fhir::{
     ClinicalReadStore, ResourceCategory, SensitivityTag, StoreError, StoredResourceEnvelope,
     sha256_hex,
@@ -48,7 +50,9 @@ use nextehr_safety::gate::{
     ClinicalProposal, CommitOutcome, GateError, ProposalKind, ProposalStatus, SignOffRequest,
     auth_mint_human_clinician_capability, create_proposal, sign_and_commit_proposal,
 };
-use nextehr_safety::rules::{SafetyReport, evaluate_chart_read_side};
+use nextehr_safety::rules::{
+    DraftOrderCandidate, SafetyReport, evaluate_chart_read_side, evaluate_order_proposal,
+};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -283,6 +287,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/clinician/ambient/extract",
             post(ambient_extract_handler),
+        )
+        .route(
+            "/api/v1/clinician/safety/simulate",
+            post(clinician_safety_simulate_handler),
         )
         .route("/api/v1/clinician/proposals", post(create_proposal_handler))
         .route(
@@ -1464,6 +1472,136 @@ async fn create_proposal_handler(
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(prop))
+}
+
+#[derive(Deserialize)]
+struct SafetySimulateReq {
+    patient_id: String,
+    medication_name: String,
+    rxnorm_code: Option<String>,
+    dose_mg: Option<f64>,
+    daily_frequency: Option<f64>,
+    sig: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SafetySimulateResp {
+    patient_id: String,
+    simulation_only: bool,
+    evaluated_at: DateTime<Utc>,
+    safety_report: SafetyReport,
+    safety_readset_sha256: String,
+    terminology_sha256: String,
+    completeness: ChartCompleteness,
+    notices: Vec<DisclosureNotice>,
+}
+
+/// Read-only pre-draft safety simulation. Writes NOTHING except one zero-PHI audit row:
+/// no proposal, no order, no envelope, no pilot metric.
+async fn clinician_safety_simulate_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SafetySimulateReq>,
+) -> Result<Json<SafetySimulateResp>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+
+    let medication_name = req.medication_name.trim().to_string();
+    if medication_name.is_empty() || medication_name.chars().count() > 200 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "medication_name must be 1-200 characters".to_string(),
+        ));
+    }
+    let rxnorm_code = req
+        .rxnorm_code
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if rxnorm_code
+        .as_ref()
+        .is_some_and(|c| c.len() > 12 || !c.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "rxnorm_code must be a numeric RxCUI (max 12 digits)".to_string(),
+        ));
+    }
+    if req.dose_mg.is_some_and(|d| !d.is_finite())
+        || req.daily_frequency.is_some_and(|f| !f.is_finite())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "dose_mg and daily_frequency must be finite numbers".to_string(),
+        ));
+    }
+    let sig = req
+        .sig
+        .map(|s| s.trim().chars().take(500).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Pre-draft safety simulation (not an order)".to_string());
+
+    let now = Utc::now();
+    let actor = ActorRole::Clinician {
+        clinician_id: claims.sub.clone(),
+        display_name: claims.display_name.clone(),
+    };
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&req.patient_id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(
+        &req.patient_id,
+        actor,
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let candidate = DraftOrderCandidate {
+        medication_name,
+        rxnorm_code,
+        dose_mg: req.dose_mg,
+        daily_frequency: req.daily_frequency,
+        sig,
+    };
+    let safety_report = evaluate_order_proposal(&candidate, &chart, &state.lexicon, now);
+
+    // Zero-PHI audit binding: readset + terminology + verdict shape only (no drug name/code/dose).
+    let payload_sha256 = sha256_hex(
+        format!(
+            "safety-simulate|{}|{}|{:?}|{}",
+            chart.safety_readset_sha256,
+            chart.terminology_sha256,
+            safety_report.overall_severity,
+            safety_report.findings.len()
+        )
+        .as_bytes(),
+    );
+    state
+        .store
+        .append_audit_event(
+            &req.patient_id,
+            "clinician",
+            &claims.sub,
+            "CLINICIAN_SAFETY_SIMULATION",
+            vec![format!("Patient/{}", req.patient_id)],
+            &payload_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(SafetySimulateResp {
+        patient_id: req.patient_id,
+        simulation_only: true,
+        evaluated_at: now,
+        safety_report,
+        safety_readset_sha256: chart.safety_readset_sha256,
+        terminology_sha256: chart.terminology_sha256,
+        completeness: chart.completeness,
+        notices: chart.notices,
+    }))
 }
 
 async fn list_proposals_handler(

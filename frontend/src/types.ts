@@ -319,3 +319,27 @@ export interface SecurityPosture {
   audit_chain_valid: boolean;
   audit_chain_length: number;
 }
+
+export type OrganLens = "all" | "renal" | "anticoag_heme" | "metabolic" | "electrolytes_vitals";
+
+export type PendedDraftOrderKind = Extract<ProposalKind, { kind: "pended_draft_order" }>;
+
+export interface SafetySimulationRequest {
+  patient_id: string;
+  medication_name: string;
+  rxnorm_code?: string | null;
+  dose_mg?: number | null;
+  daily_frequency?: number | null;
+  sig?: string | null;
+}
+
+export interface SafetySimulationResponse {
+  patient_id: string;
+  simulation_only: boolean;
+  evaluated_at: string;
+  safety_report: SafetyReport;
+  safety_readset_sha256: string;
+  terminology_sha256: string;
+  completeness: "complete" | "partial_record_withheld";
+  notices: { code: string; text: string }[];
+}

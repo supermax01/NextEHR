@@ -11,7 +11,7 @@ export function HomePage() {
         </h1>
         <p className="muted" style={{ fontSize: 16, lineHeight: 1.6 }}>
           A patient-owned, consent-firewalled Personal Health Vault (App + Streamable HTTP MCP)
-          bridged into a zero-chrome AI clinician sidecar backed by a deterministic Rust write-gate.
+          bridged into a Visual Clinical Cockpit backed by a deterministic Rust write-gate.
         </p>
       </div>
 
@@ -35,13 +35,14 @@ export function HomePage() {
           <div className="card-header">
             <h2 className="card-title" style={{ fontSize: 18 }}>
               <Stethoscope size={18} style={{ verticalAlign: "text-bottom", marginRight: 8 }} />
-              Zero-Chrome Clinician Sidecar
+              Visual Clinical Cockpit
             </h2>
             <span className="badge badge-info">2-Phase Write Gate</span>
           </div>
           <p className="muted" style={{ lineHeight: 1.55 }}>
-            No 40-tab EHR clutter. A persistent deterministic safety strip, voice/text command bar,
-            ephemeral clinical cards with clickable FHIR provenance, and unforgeable human sign-off.
+            Organ-system KPIs, longitudinal SVG lab, vital, and medication timelines with clickable
+            FHIR provenance, a read-only pre-draft Safety Simulator, and unforgeable two-phase
+            human sign-off.
           </p>
         </Link>
       </div>
@@ -52,12 +53,13 @@ export function HomePage() {
             <Shield size={16} style={{ verticalAlign: "text-bottom", marginRight: 8 }} />
             Rust Kernel Invariants Active
           </h3>
-          <span className="badge badge-pass">13/13 Eval Gates (89/89 Checks)</span>
+          <span className="badge badge-pass">14/14 Eval Gates (95/95 Checks)</span>
         </div>
         <div className="muted" style={{ lineHeight: 1.6 }}>
           Consent precedes compilation (<code>AuthorizedSnapshot</code>) • Asymmetric{" "}
           <code>TrustTier</code> union/clearance • 4-valued safety lattice (<code>Pass</code> /{" "}
-          <code>Warn</code> / <code>Indeterminate</code> / <code>Block</code>) • Chart-wide{" "}
+          <code>Warn</code> / <code>Indeterminate</code> / <code>Block</code>) • Read-only{" "}
+          <code>POST /api/v1/clinician/safety/simulate</code> • Chart-wide{" "}
           <code>safety_readset_sha256</code> TOCTOU lock • HMAC-chained zero-PHI audit ledger •
           Read-only Clinician MCP (<code>/mcp/clinician</code>) &amp; ES256 SMART Backend Services.
         </div>

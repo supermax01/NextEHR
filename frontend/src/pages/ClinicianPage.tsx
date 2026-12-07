@@ -11,31 +11,69 @@ import {
   SafetyStrip,
 } from "../components/ClinicalCards";
 import {
+  LongitudinalClinicalChart,
+  MedicationTimelineStrip,
+  OrganSystemKpiGrid,
+} from "../components/ClinicalCharts";
+import { SafetySimulator } from "../components/SafetySimulator";
+import {
   AmbientExtraction,
   CardRef,
   ClinicalProposal,
   CompiledChart,
   DemoAccountsInfo,
+  OrganLens,
   PatientListEntry,
+  PendedDraftOrderKind,
   RemoteFhirStatus,
   SafetyReport,
   WorkspaceResponse,
 } from "../types";
 import {
+  Activity,
   AudioLines,
+  ChartLine,
   Check,
   Clock,
   Copy,
   FlaskConical,
   KeyRound,
+  LayoutDashboard,
   Lock,
   LogOut,
   Mic,
+  Pill,
   RefreshCw,
   Send,
   ShieldCheck,
+  Sparkles,
   X,
 } from "lucide-react";
+
+type CockpitTab = "overview" | "charts" | "simulator" | "meds" | "copilot";
+
+const COCKPIT_TABS: { id: CockpitTab; label: string }[] = [
+  { id: "overview", label: "Cockpit Overview" },
+  { id: "charts", label: "Lab & Med Charts" },
+  { id: "simulator", label: "Safety Simulator" },
+  { id: "meds", label: "Medications & Problems" },
+  { id: "copilot", label: "AI Copilot" },
+];
+
+function cockpitTabIcon(tab: CockpitTab) {
+  switch (tab) {
+    case "overview":
+      return <LayoutDashboard size={14} />;
+    case "charts":
+      return <ChartLine size={14} />;
+    case "simulator":
+      return <Activity size={14} />;
+    case "meds":
+      return <Pill size={14} />;
+    case "copilot":
+      return <Sparkles size={14} />;
+  }
+}
 
 const QUICK_COMMANDS = [
   "Show renal function, creatinine, and eGFR",
@@ -112,10 +150,14 @@ export function ClinicianPage() {
   const [labBanner, setLabBanner] = useState<string | null>(null);
   const [showClinicianMcp, setShowClinicianMcp] = useState(false);
   const [mcpCopied, setMcpCopied] = useState(false);
+  const [cockpitTab, setCockpitTab] = useState<CockpitTab>("overview");
+  const [organLens, setOrganLens] = useState<OrganLens>("all");
 
   const queryAbortRef = useRef<AbortController | null>(null);
   const ambientAbortRef = useRef<AbortController | null>(null);
   const requestGenRef = useRef(0);
+  const patientIdRef = useRef(patientId);
+  patientIdRef.current = patientId;
 
   const activeShareSession = shareId ? shareSession : undefined;
 
@@ -158,6 +200,8 @@ export function ClinicianPage() {
     setLabBanner(null);
     setActiveAsOf(undefined);
     setAsOfInput("");
+    setCockpitTab("overview");
+    setOrganLens("all");
   }, [shareId]);
 
   useEffect(() => {
@@ -277,6 +321,8 @@ export function ClinicianPage() {
     setChartErr(null);
     setActiveAsOf(undefined);
     setAsOfInput("");
+    setCockpitTab("overview");
+    setOrganLens("all");
   }
 
   async function handleRedeem(e: React.FormEvent) {
@@ -318,6 +364,7 @@ export function ClinicianPage() {
       if (res.created_proposals.length > 0) {
         setProposals((prev) => mergeProposals(res.created_proposals, prev));
       }
+      setCockpitTab("copilot");
       if (!cmdText) setQuery("");
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -432,6 +479,7 @@ export function ClinicianPage() {
       setAmbientResult(null);
       setLabBanner(null);
       setProvenanceJson(null);
+      setOrganLens("all");
       setPatientId(res.patient_id);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -509,6 +557,27 @@ export function ClinicianPage() {
     setChartErr(null);
     setActiveAsOf(undefined);
     setAsOfInput("");
+    setOrganLens("all");
+  }
+
+  async function stageSimulatedOrder(kind: PendedDraftOrderKind): Promise<ClinicalProposal> {
+    if (shareId || !clinicianJwt || activeAsOf) {
+      throw new Error("Live clinician session required to stage simulated orders.");
+    }
+    const targetPid = patientId;
+    setChartErr(null);
+    try {
+      const prop = await api.createProposal(targetPid, kind, clinicianJwt);
+      if (targetPid === patientIdRef.current) {
+        setProposals((prev) => mergeProposals([prop], prev));
+      }
+      return prop;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+      }
+      throw err;
+    }
   }
 
   if (shareId && !activeShareSession) {
@@ -604,6 +673,11 @@ export function ClinicianPage() {
 
   const visibleCards: CardRef[] = workspace?.cards ?? [];
   const replayMode = Boolean(activeAsOf);
+  const visibleTabs = shareId
+    ? COCKPIT_TABS.filter((t) => t.id === "overview" || t.id === "charts" || t.id === "meds")
+    : COCKPIT_TABS;
+  const activeTab: CockpitTab =
+    shareId && (cockpitTab === "simulator" || cockpitTab === "copilot") ? "overview" : cockpitTab;
   const clinicianMcpConfigJson = clinicianJwt
     ? JSON.stringify(
         {
@@ -636,7 +710,7 @@ export function ClinicianPage() {
     <div>
       {chart && <SafetyStrip chart={chart} />}
 
-      <div className="container">
+      <div className="container container-wide">
         {shareId ? (
           <div
             className="badge badge-info"
@@ -820,87 +894,196 @@ export function ClinicianPage() {
           </div>
         ))}
 
-        {!shareId && !replayMode && !workspace && (
-          <div className="card" style={{ textAlign: "center", padding: "36px 24px" }}>
-            <h2 style={{ margin: "0 0 8px", fontSize: 20 }}>Calm Workspace Ready</h2>
-            <p className="muted" style={{ maxWidth: 520, margin: "0 auto 18px" }}>
-              No cluttered tabs. Ask anything below or click a prompt chip to materialize only the
-              clinical cards and safety checks needed right now.
-            </p>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center" }}>
-              {QUICK_COMMANDS.map((cmd) => (
-                <button
-                  key={cmd}
-                  type="button"
-                  className="pill"
-                  disabled={replayMode}
-                  onClick={() => runCommand(cmd)}
-                >
-                  {cmd}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {(shareId || replayMode) && chart && (
-          <>
-            {safetyReport && <SafetyFindingsCard report={safetyReport} />}
-            <ProblemSummaryCard chart={chart} />
-            <MedicationTimelineCard chart={chart} onCiteClick={inspectProvenance} />
-            <LabTrendCard chart={chart} focusCodes={[]} onCiteClick={inspectProvenance} />
-          </>
-        )}
-
-        {!shareId && !replayMode && workspace && (
-          <div className="card" style={{ borderColor: "#cbd5e1" }}>
-            <div className="card-header">
-              <h3 className="card-title">Grounded Clinical Synthesis</h3>
-              {workspace.direct_answer.flagged_unverified_count === 0 ? (
-                <span className="badge badge-pass">100% Provenance Verified</span>
-              ) : (
-                <span className="badge badge-warn">
-                  {workspace.direct_answer.flagged_unverified_count} Unverified Segment(s)
-                </span>
-              )}
-            </div>
-            <div style={{ fontSize: 15, lineHeight: 1.6 }}>
-              <CitedText text={workspace.direct_answer.narrative} onCiteClick={inspectProvenance} />
-            </div>
-          </div>
-        )}
-
-        {!shareId &&
-          !replayMode &&
-          chart &&
-          visibleCards.map((card, idx) => {
-            if (card.card_type === "lab_trend_card") {
-              return (
-                <LabTrendCard
-                  key={idx}
-                  chart={chart}
-                  focusCodes={card.focus_codes}
-                  onCiteClick={inspectProvenance}
-                />
-              );
-            }
-            if (card.card_type === "medication_timeline_card") {
-              return (
-                <MedicationTimelineCard
-                  key={idx}
-                  chart={chart}
-                  onCiteClick={inspectProvenance}
-                />
-              );
-            }
-            if (card.card_type === "problem_summary_card") {
-              return <ProblemSummaryCard key={idx} chart={chart} />;
-            }
-            if (card.card_type === "safety_findings_card" && safetyReport) {
-              return <SafetyFindingsCard key={idx} report={safetyReport} />;
-            }
-            return null;
+        <div className="cockpit-tabs" role="tablist" aria-label="Visual Clinical Cockpit Views">
+          {visibleTabs.map((t) => {
+            const active = activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`cockpit-tab ${active ? "active" : ""}`}
+                onClick={() => setCockpitTab(t.id)}
+              >
+                {cockpitTabIcon(t.id)}
+                <span>{t.label}</span>
+              </button>
+            );
           })}
+        </div>
+
+        <div className="cockpit-panel" role="tabpanel">
+          {!chart ? (
+            !chartErr && (
+              <div className="card muted" style={{ padding: "24px" }}>
+                Loading compiled chart…
+              </div>
+            )
+          ) : (
+            <>
+              {activeTab === "overview" && (
+                <>
+                  <OrganSystemKpiGrid
+                    chart={chart}
+                    safetyReport={safetyReport}
+                    activeLens={organLens}
+                    onFocusLens={(l) => {
+                      setOrganLens(l);
+                      setCockpitTab("charts");
+                    }}
+                    onFocusHazards={() =>
+                      document
+                        .getElementById("cockpit-hazards")
+                        ?.scrollIntoView({ behavior: "smooth" })
+                    }
+                  />
+                  <LongitudinalClinicalChart
+                    chart={chart}
+                    compact
+                    lens={organLens}
+                    onLensChange={setOrganLens}
+                    onCiteClick={inspectProvenance}
+                  />
+                  {safetyReport && (
+                    <div id="cockpit-hazards">
+                      <SafetyFindingsCard report={safetyReport} />
+                    </div>
+                  )}
+                </>
+              )}
+
+              {activeTab === "charts" && (
+                <>
+                  <LongitudinalClinicalChart
+                    chart={chart}
+                    lens={organLens}
+                    onLensChange={setOrganLens}
+                    onCiteClick={inspectProvenance}
+                  />
+                  <LabTrendCard chart={chart} focusCodes={[]} onCiteClick={inspectProvenance} />
+                </>
+              )}
+
+              {activeTab === "simulator" && !shareId && clinicianJwt && (
+                <SafetySimulator
+                  key={patientId}
+                  patientId={patientId}
+                  clinicianJwt={clinicianJwt}
+                  disabled={replayMode}
+                  disabledReason="Historical replay is read-only — return to Live to simulate."
+                  onStageProposal={stageSimulatedOrder}
+                  onCiteClick={inspectProvenance}
+                  onUnauthorized={handleLogout}
+                />
+              )}
+
+              {activeTab === "meds" && (
+                <>
+                  <div className="card">
+                    <div className="card-header">
+                      <h3 className="card-title">Medication Timeline</h3>
+                    </div>
+                    <MedicationTimelineStrip chart={chart} onCiteClick={inspectProvenance} />
+                  </div>
+                  <MedicationTimelineCard chart={chart} onCiteClick={inspectProvenance} />
+                  <ProblemSummaryCard chart={chart} />
+                </>
+              )}
+
+              {activeTab === "copilot" &&
+                !shareId &&
+                (replayMode ? (
+                  <div className="badge badge-warn" style={{ display: "flex" }}>
+                    AI Copilot is disabled during historical replay.
+                  </div>
+                ) : (
+                  <>
+                    {!workspace && (
+                      <div className="card" style={{ textAlign: "center", padding: "36px 24px" }}>
+                        <h2 style={{ margin: "0 0 8px", fontSize: 20 }}>AI Copilot Ready</h2>
+                        <p className="muted" style={{ maxWidth: 520, margin: "0 auto 18px" }}>
+                          No cluttered tabs. Ask anything below or click a prompt chip to
+                          materialize only the clinical cards and safety checks needed right now.
+                        </p>
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            gap: 8,
+                            justifyContent: "center",
+                          }}
+                        >
+                          {QUICK_COMMANDS.map((cmd) => (
+                            <button
+                              key={cmd}
+                              type="button"
+                              className="pill"
+                              disabled={replayMode}
+                              onClick={() => runCommand(cmd)}
+                            >
+                              {cmd}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {workspace && (
+                      <div className="card" style={{ borderColor: "#cbd5e1" }}>
+                        <div className="card-header">
+                          <h3 className="card-title">Grounded Clinical Synthesis</h3>
+                          {workspace.direct_answer.flagged_unverified_count === 0 ? (
+                            <span className="badge badge-pass">100% Provenance Verified</span>
+                          ) : (
+                            <span className="badge badge-warn">
+                              {workspace.direct_answer.flagged_unverified_count} Unverified
+                              Segment(s)
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 15, lineHeight: 1.6 }}>
+                          <CitedText
+                            text={workspace.direct_answer.narrative}
+                            onCiteClick={inspectProvenance}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {visibleCards.map((card, idx) => {
+                      if (card.card_type === "lab_trend_card") {
+                        return (
+                          <LabTrendCard
+                            key={idx}
+                            chart={chart}
+                            focusCodes={card.focus_codes}
+                            onCiteClick={inspectProvenance}
+                          />
+                        );
+                      }
+                      if (card.card_type === "medication_timeline_card") {
+                        return (
+                          <MedicationTimelineCard
+                            key={idx}
+                            chart={chart}
+                            onCiteClick={inspectProvenance}
+                          />
+                        );
+                      }
+                      if (card.card_type === "problem_summary_card") {
+                        return <ProblemSummaryCard key={idx} chart={chart} />;
+                      }
+                      if (card.card_type === "safety_findings_card" && safetyReport) {
+                        return <SafetyFindingsCard key={idx} report={safetyReport} />;
+                      }
+                      return null;
+                    })}
+                  </>
+                ))}
+            </>
+          )}
+        </div>
 
         {!shareId && proposals.length > 0 && (
           <div style={{ marginTop: 18 }}>
@@ -922,7 +1105,7 @@ export function ClinicianPage() {
         )}
       </div>
 
-      {!shareId && (
+      {!shareId && (cockpitTab === "overview" || cockpitTab === "copilot") && (
         <div className="command-dock">
           <div className="command-inner">
             <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
