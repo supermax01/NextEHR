@@ -1,6 +1,8 @@
 # NextEHR
 
-**An open-source, agent-first, headless EHR for the modern era — built with a deterministic Rust FHIR & clinical-safety kernel, OAuth 2.1 Streamable HTTP MCP server, and zero-chrome clinician copilot.**
+**An open-source, agent-first, headless Electronic Health Record for the modern era — powered by a deterministic Rust FHIR & clinical-safety kernel, OAuth 2.1 Streamable HTTP MCP server, and zero-chrome clinician copilot.**
+
+[Problem Statement](#the-problem-statement-why-healthcare-software-is-broken) · [What We Are Building](#what-we-are-building) · [Architecture](#system-architecture) · [Safety Kernel Deep Dive](#deep-dive-how-nextehr-solves-each-hard-problem) · [9-Gate Evaluation](#kernel-invariants--9-gate-evaluation-suite) · [Quickstart](#quickstart-local-development) · [Contributing](#contributing-security--license)
 
 > [!WARNING]
 > **Prototype / Non-Clinical Software Disclaimer**  
@@ -8,26 +10,58 @@
 
 ---
 
-## What We Are Building: An Open-Source, Agent-First Headless EHR
+## The Problem Statement: Why Healthcare Software Is Broken
 
-Legacy EHRs were architected for a pre-agent era: monolithic proprietary databases wrapped in 40-tab click mazes optimized for billing capture rather than clinical reasoning, patient agency, or interoperability.
+Electronic Health Records were designed for the 1990s billing era, not for clinical reasoning, patient agency, or AI-native workflows. Meanwhile, early attempts to fix healthcare with AI ("put an LLM chatbox on top of FHIR") introduce dangerous failure modes that make clinicians and regulators rightly skeptical.
 
-NextEHR flips that architecture inside out. Instead of bolting an LLM chatbot onto a legacy screen, NextEHR treats **AI agents as first-class interfaces** and builds the **headless Rust kernel as the clinical safety, consent, and cryptographic trust boundary**:
+NextEHR targets **three compounding structural failures**:
 
-1. **Patient-Owned Personal Health Vault (Web App + `/mcp/patient`)**
-   - **Bring Your Own Agent via MCP Authorization `2026-07-28`**: Patients authorize personal AI assistants (mobile agents, Claude, ChatGPT, or local agents) over **OAuth 2.1 + PKCE (`S256`)** with **Client ID Metadata Documents (CIMD)**, **RFC 9207** `iss` binding, **RFC 8707** resource audience binding (`Streamable HTTP MCP`), and a dedicated browser consent page (`/oauth/consent`) — revocable with one click.
-   - **Pre-Compilation Consent Firewall (`AuthorizedSnapshot`)**: Consent segmentation runs *before* chart compilation — never as prompt instructions. Sensitive categories (42 CFR Part 2 substance use, behavioral health, HIV/STI, reproductive, genetic) and unstructured notes default to **deny**, with inferred sensitivity checks across single- and multi-ingredient medications (including SCD/SBD RxCUIs), LOINC labs, encounters, allergies, and clinical narratives.
-   - **Apple Health & USCDI FHIR R4 Import + IPS Portability**: Upload Apple Health / USCDI FHIR R4 JSON directly in the Patient Vault (`/patient`), export consent-filtered **HL7 IPS (ISO 27269)** bundles across US Core, India ABDM, and EU EHDS packs, or generate **Passcode-Protected Doctor Share Links** (`POST`-only redemption, zero PHI on `GET`, immediate revocation).
-   - **HL7 SMART App Launch v2.2.0 Discovery & Sync**: Clinicians connect via SSRF-guarded `.well-known/smart-configuration` discovery, strict parsed-URL `iss` allowlisting, atomic single-use PKCE token exchange, and automatic FHIR R4 chart sync without leaking raw OAuth tokens.
-   - **Right to Delete (Crypto-Shredding)**: Destroying a patient's AES-256-GCM Data Encryption Key (`shred_patient_vault`) atomically purges vault records, drafts, shares, and pending PKCE codes while keeping the HMAC-SHA256 audit chain intact and verifiable.
+### 1. Legacy EHRs Optimize for Billing Capture Instead of Clinical Cognition
+Clinicians spend hours clicking through 40-tab charts filled with copy-forwarded notes, duplicate problem lists, unnormalized lab units, and alert-fatigue popups. Interoperability (`FHIR R4`, `IPS`, `SMART on FHIR`) is treated as an external compliance bolt-on rather than the native substrate of the chart.
 
-2. **Zero-Chrome Clinician Copilot (Sidecar & Standalone Workspace)**
-   - **Zero UI Clutter**: Replace static multi-tab charts with a natural-language & voice command bar, persistent sticky safety strip (identity, code status, allergies, verified eGFR/CrCl/SCr, `PartialRecordWithheld`), and ephemeral clinical cards tied to clickable `[cite:Type/id#version]` FHIR provenance.
-   - **Ambient Read-Back**: Extracts structured SOAP notes and draft orders from encounter transcripts with mandatory per-item Drug/Dose Read-Back confirmation before creating a reviewable proposal.
-   - **No Autonomous Agent Prescribing**: LLMs are strictly untrusted read/drafting assistants — external providers have `proposed_draft` stripped, clinical orders pass through a deterministic 4-valued safety lattice (`Pass`, `Warn`, `Indeterminate`, `Block`), and commits require a fresh verified clinician JWT + `safety_readset_sha256` TOCTOU lock.
+### 2. Patients Have No Real Sovereignty Over Their Longitudinal Health Data
+A person's medical history is scattered across hospital portals, specialists, labs, pharmacies, and consumer devices (such as Apple Health). When a patient wants to share records with a new clinician or connect a personal AI assistant, existing tools force an all-or-nothing PDF dump or brittle credential sharing — with **no granular consent boundary**, **no default-deny protection for 42 CFR Part 2 substance use, behavioral health, HIV/STI, reproductive, or genetic records**, **no one-click revocation**, and **no cryptographic proof of deletion**.
 
-3. **Deterministic Rust Kernel as the MOAT**
-   - Every safety rule (beta-lactam R1 side-chain homology, multi-ingredient RxNorm combo expansion across `COMBO_TABLE`, DDIs, QTc prolongation stacking, pregnancy teratogenicity from conditions or qualitative/quantitative hCG, pediatric contraindications and verified `mg/kg/day` caps, cumulative Acetaminophen `> 4000 mg/day` stacking, renal CrCl/eGFR dosing, and unit normalization across `mg`/`g`/`mcg` and period units), UCUM conversion, asymmetric `TrustTier` resolution, citation grounding verification, anti-SSRF DNS pinning, and envelope encryption is enforced deterministically in Rust — never delegated to probabilistic LLM outputs.
+### 3. Naive "LLM-on-FHIR" Agents Are Unsafe for Real Medicine
+Directly wiring a frontier language model to clinical APIs or autonomous order tools fails in predictable, high-consequence ways:
+- **Prompt Injection & Data Poisoning**: Adversarial instructions hidden inside free-text `MedicationRequest.dosageInstruction`, `DocumentReference`, or patient-uploaded records can hijack agent behavior.
+- **Hallucinated Values & Polarity Flips**: An LLM summarizes `"Metformin discontinued"` as active, misreads `"Creatinine 169.7 umol/L"` vs `mg/dL`, or invents citations not present in the chart.
+- **Cross-Tier Trust Confusion**: An unverified patient-app entry claiming `"normal creatinine"` or `"negative pregnancy test"` can trick a naive copilot into clearing a toxic Metformin or teratogenic Methotrexate order.
+- **Hidden Multi-Ingredient & Stacked Hazards**: A copilot sees `"Percocet"` without decomposing it into `Oxycodone` + `Acetaminophen` (`325 mg`), missing cumulative Acetaminophen hepatotoxicity (`> 4000 mg/day`) when combined with OTC Tylenol — or missing QTc stacking across drugs like `Amiodarone` + `Azithromycin`.
+- **TOCTOU Race Conditions on Prescribing**: A chart looks clear when a draft is generated, a new creatinine lab or allergy arrives 20 seconds later, and the stale draft gets signed anyway.
+
+### Architectural Comparison
+
+| Dimension | Legacy Monolithic EHRs | Naive LLM + FHIR Wrappers | NextEHR (Deterministic Kernel + Agent UI) |
+|---|---|---|---|
+| **Primary Interface** | Static multi-tab billing forms | Unconstrained chat over raw JSON | **Agent-first UI + Zero-Chrome Sidecar** anchored to FHIR provenance |
+| **Patient AI Access** | Portal logins or manual PDF exports | Full chart dumped into LLM prompt | **OAuth 2.1 + MCP (`2026-07-28` CIMD, PKCE `S256`, RFC 8707/9207)** scoped tokens |
+| **Consent Segmentation** | Coarse or prompt-based | Prompt instruction (`"please hide X"`) | **Compile-time Rust boundary (`AuthorizedSnapshot`)** before compilation |
+| **Drug / Dose / Lab Safety** | Rule silos with high alert fatigue | Probabilistic LLM guesswork | **Deterministic 4-valued Rust lattice** (`Pass` / `Warn` / `Indeterminate` / `Block`) |
+| **Untrusted / Self-Reported Data** | Discarded or mixed blindly | Trusted equally in context window | **Asymmetric `TrustTier` union**: can raise hazards, never clear clinician-verified risks |
+| **Write Authorization** | Click-through overrides | Agent tool calls directly to EHR | **Two-phase human write gate** + `safety_readset_sha256` TOCTOU lock (`409` on drift) |
+| **Storage & Audit** | Plaintext relational tables | Standard SaaS DB logs | **Per-patient AES-256-GCM envelopes** + crypto-shredding + **HMAC zero-PHI ledger** |
+
+---
+
+## What We Are Building
+
+NextEHR flips the legacy EHR architecture inside out: **AI agents and ambient copilots act strictly as untrusted reading and drafting interfaces, while a deterministic headless Rust kernel enforces every clinical safety, consent, and cryptographic trust invariant.**
+
+1. **Patient-Owned Personal Health Vault (`/patient` + `/mcp/patient`)**
+   - **Bring Your Own Agent via MCP Authorization `2026-07-28`**: Patients authorize personal AI assistants over **OAuth 2.1 + PKCE (`S256`)** with **Client ID Metadata Documents (CIMD)**, **RFC 9207** `iss` binding, **RFC 8707** resource audience binding (`Streamable HTTP MCP`), and a browser consent page (`/oauth/consent`) with one-click grant revocation.
+   - **Pre-Compilation Consent Firewall (`AuthorizedSnapshot`)**: Consent segmentation runs in Rust *before* chart compilation. Sensitive categories (`42CFRPART2`, behavioral health, HIV/STI, reproductive, genetic) and unstructured notes default to **deny**, with lexicon-inferred checks across single- and multi-ingredient medications (including SCD/SBD RxCUIs), LOINC labs, encounters, allergies, and clinical text.
+   - **Apple Health & USCDI FHIR R4 Upload + HL7 IPS Portability**: Patients can import Apple Health / USCDI FHIR R4 JSON bundles directly in `/patient`, export consent-filtered **HL7 IPS (ISO 27269)** documents across **US Core**, **India ABDM**, and **EU EHDS** packs, or issue **Passcode-Protected Doctor Share Links** (`POST`-only redemption, zero PHI on `GET`, immediate revocation).
+   - **Right to Delete (Crypto-Shredding)**: Destroying a patient's AES-256-GCM Data Encryption Key (`shred_patient_vault`) atomically purges encrypted vault rows, drafts, shares, and pending PKCE authorization codes while keeping the zero-PHI HMAC-SHA256 audit chain intact and verifiable.
+
+2. **Zero-Chrome Clinician Copilot (`/clinician`)**
+   - **Sticky Safety Context Without Chart Clutter**: A compact top safety strip displays patient identity, code status, allergy status, fresh verified `eGFR` / `CrCl` / `SCr` / `Weight`, `pregnancy_indicator`, and `PartialRecordWithheld` notices, paired with a natural-language & voice command bar and clickable `[cite:Type/id#version]` FHIR provenance cards.
+   - **Ambient Read-Back**: Extracts structured SOAP notes and pended orders from encounter transcripts with mandatory per-item Drug/Dose Read-Back confirmation before creating a reviewable proposal.
+   - **HL7 SMART App Launch v2.2.0 Discovery & Sync**: Connects clinicians to external FHIR R4 servers via SSRF-guarded `.well-known/smart-configuration` discovery, strict parsed-URL `iss` allowlisting (`NEXTEHR_SMART_ALLOWED_ISSUERS`), single-use atomic PKCE token exchange, and FHIR R4 sync with zero raw token leakage.
+   - **No Autonomous Agent Prescribing**: External LLM providers have `proposed_draft` stripped, every draft order passes through the deterministic Rust safety lattice, and commits require a verified human clinician JWT plus chart-wide `safety_readset_sha256` verification.
+
+3. **Headless Deterministic Rust Kernel (`nextehr-core` + `nextehr-safety`)**
+   - Enforces bi-temporal point-in-time compilation (`as_of`), UCUM molar/mass/frequency normalization, `modifierExtension` quarantine, beta-lactam R1 allergy cross-reactivity, multi-ingredient RxNorm combo expansion (`COMBO_TABLE`), cumulative Acetaminophen stacking, QTc prolongation stacking, pregnancy teratogenicity, pediatric contraindications & `mg/kg/day` dosing caps, citation polarity/numeric entailment checks, anti-SSRF DNS pinning, and BAA gating — deterministically in Rust.
 
 ---
 
@@ -37,14 +71,16 @@ NextEHR flips that architecture inside out. Instead of bolting an LLM chatbot on
 flowchart TB
     subgraph Surfaces["Client & Agent Surfaces"]
         PatientUI["Patient Vault UI (/patient)"]
+        ConsentUI["OAuth 2.1 Consent UI (/oauth/consent)"]
         ClinicianUI["Zero-Chrome Clinician UI (/clinician)"]
         ShareUI["Doctor Share View (/share/:id)"]
         ExtAgent["External AI Agents (Streamable HTTP MCP)"]
     end
 
     subgraph Gateway["Axum API & Live Policy Decision Point (nextehr-server)"]
-        AuthGate["Auth & Consent PDP (JWT iss/aud, OAuth 2.1 PKCE + RFC 8707, PBKDF2 Lockout)"]
-        APIRoutes["REST Clinical, Ambient, IPS, Share & Outbox Routes"]
+        AuthGate["Auth & Consent PDP (JWT iss/aud, CIMD + OAuth 2.1 PKCE, RFC 9207/8707, PBKDF2 Lockout)"]
+        SSRF["Anti-SSRF Guard (DNS IP Pinning, Private/IMDS Block, Bounded Streaming)"]
+        APIRoutes["REST Clinical, Ambient, SMART v2.2, IPS, Share & Outbox Routes"]
         MCPServer["Patient MCP Server (/mcp/patient via rmcp)"]
     end
 
@@ -59,19 +95,22 @@ flowchart TB
     subgraph StorageAndRails["Encrypted Storage, External FHIR & Rails"]
         VaultDB["SQLite + AES-256-GCM Envelopes (HKDF-SHA256, AAD Sensitivity Binding, Crypto-Shred)"]
         AuditChain["Zero-PHI Hash-Chained HMAC-SHA256 Audit Ledger"]
-        RemoteFHIR["HttpFhirStore R4 Adapter (Helios HFS, Medplum, SMART, Anti-SSRF)"]
+        RemoteFHIR["HttpFhirStore R4 Adapter (Helios HFS, Medplum, Epic/Oracle SMART)"]
         IPS["HL7 IPS (ISO 27269) & US Core 6.1 Validator"]
         Rails["US Clinical Rails (eRx Promotion, Lab Orders, HIE Pull)"]
         LLM["BAA-Gated LLM Adapters (OpenAI, Anthropic, Gemini, Mock)"]
     end
 
     PatientUI --> APIRoutes
+    ConsentUI --> AuthGate
     ClinicianUI --> APIRoutes
     ShareUI --> APIRoutes
     ExtAgent --> MCPServer
 
     APIRoutes --> AuthGate
     MCPServer --> AuthGate
+    AuthGate --> SSRF
+    APIRoutes --> SSRF
     AuthGate --> Firewall
 
     Firewall --> Compiler
@@ -90,9 +129,31 @@ flowchart TB
 
 ---
 
-## Two-Phase Human Write Gate & Clinical Safety Flow
+## Deep Dive: How NextEHR Solves Each Hard Problem
 
-AI agents and ambient extractors can propose structured drafts, **never** commit clinical state silently. Every write traverses this deterministic safety pipeline:
+### A. Pre-Compilation Consent Firewall (`AuthorizedSnapshot`)
+In Rust, `compile_chart` accepts **only** `&AuthorizedSnapshot`, never raw `Vec<StoredResourceEnvelope>`. That makes bypassing consent segmentation a compile-time type error:
+- Sensitive tags (`42CFRPART2`, `ETH` behavioral health, `HIV`, `SDV`, `GDIS`) and unstructured clinical notes are withheld by default for `ExternalMcpAgent` and `SharePolicy`.
+- Medications and allergies are expanded through `lookup_drug_components` (single-ingredient entries plus `COMBO_TABLE` products such as `Suboxone` -> Buprenorphine) so inferred Part 2 medications are automatically redacted even if an upstream EHR omitted `meta.security` DS4P labels.
+- When any record is filtered, `ChartCompleteness::PartialRecordWithheld` is flagged **without** revealing the suppressed category name (preventing metadata inference attacks).
+
+### B. Asymmetric `TrustTier` Resolution & Bi-Temporal Compilation
+Data enters NextEHR tagged by provenance (`ClinicianVerifiedEhr` / `VerifiedPharmacy` vs. `PatientSelfReported` / `ExternalMcpAgent`):
+- **Clinician-verified precedence on baselines**: Patient-reported observations cannot overwrite clinician-verified allergies, pregnancy indicators, `birthDate`, renal labs (`SCr`, `eGFR`, `CrCl`), or weights — and undated or stale (`> 180d`) renal/weight observations never satisfy safety freshness checks.
+- **Asymmetric hazard union**: Lower-tier entries *do* trigger additive safety warnings/blocks (e.g., an agent-logged OTC NSAID interacts with active Warfarin), while never suppressing clinician-verified risks.
+- **Deterministic & permutation-invariant**: Sorting rules and deduplication ensure shuffling incoming FHIR envelopes produces **byte-identical** `CompiledChart` JSON and `safety_readset_sha256` hashes, supporting exact bi-temporal `as_of` point-in-time replay.
+
+### C. Deterministic 4-Valued Clinical Safety Engine
+All safety evaluations return a structured `SafetyReport` across a strict 4-valued lattice (`Pass` < `Warn` < `Indeterminate` < `Block`):
+- **Drug-Allergy Cross-Reactivity**: Differentiates direct class anaphylaxis (`Penicillin` -> `Amoxicillin`, `Piperacillin-Tazobactam`, `Augmentin`) from beta-lactam R1 side-chain homology (`Ceftriaxone` does not blindly block Penicillin anaphylaxis, curbing alert fatigue) and fails closed on unknown allergy status.
+- **Multi-Ingredient RxNorm Decomposition & Cumulative APAP**: Expands `COMBO_TABLE` products (`Percocet`, `Norco`, `Augmentin`, `Bactrim`, `Suboxone`, `Zosyn`, `Lisinopril-HCTZ`) and sums active + candidate Acetaminophen daily exposure across single and combo products (`DOSE-CUMULATIVE-ACETAMINOPHEN` blocks `> 4000 mg/day`).
+- **Clinical DDIs & QTc Stacking**: Checks Warfarin + NSAID/TMP-SMX, ACEi + ARNI angioedema, dual RAAS, dual anticoagulants, serotonin syndrome, opioid + benzodiazepine FDA black box, opioid + antagonist/partial agonist withdrawal, Methotrexate/Lithium/CYP3A4/Clopidogrel-PPI interactions, and `DDI-QTC-PROLONGATION` (`Block` on synergistic high-risk pairs such as `Amiodarone` + `Azithromycin`; `Warn` on moderate pairs such as `Escitalopram` + `Ondansetron`).
+- **Renal, Pregnancy & Pediatric Guards**:
+  - **Renal**: Derives fresh CKD-EPI 2021 `eGFR` and Cockcroft-Gault `CrCl` (with UCUM `umol/L` -> `mg/dL` conversion) and emits `Indeterminate` or `Block` when renal clearance is missing or contraindicated (e.g., Metformin at `eGFR < 30`).
+  - **Pregnancy**: Combines active pregnancy conditions with clinician-verified positive quantitative or qualitative SNOMED urine hCG observations (`LOINC 2106-3` / `21198-7`) to `Block` teratogens (`Lisinopril`, `Warfarin`, `Methotrexate`, `Valproate`, `Isotretinoin`).
+  - **Pediatric**: Enforces age contraindications (`Aspirin` Reye syndrome risk, `Ciprofloxacin`, `Codeine`), requires fresh clinician-verified weight (`PED-MISSING-VERIFIED-WEIGHT` -> `Indeterminate`), and blocks orders exceeding verified `mg/kg/day` caps (`PED-WEIGHT-DOSE-EXCEEDED`).
+
+### D. Two-Phase Human Write Gate & TOCTOU Protection
 
 ```mermaid
 sequenceDiagram
@@ -121,9 +182,46 @@ sequenceDiagram
     opt eRx Pharmacy Transmission
         Clinician->>UI: Transmit eRx
         UI->>API: POST /api/v1/rails/erx/transmit
-        API->>Store: Single-use claim → transmit → promote MedicationRequest (draft → active v2)
+        API->>Store: Single-use claim -> transmit -> promote MedicationRequest (draft -> active v2)
     end
 ```
+
+### E. MCP Authorization `2026-07-28` & HL7 SMART App Launch v2.2.0
+
+```mermaid
+sequenceDiagram
+    actor Patient
+    participant Agent as "External AI Agent (MCP Client)"
+    participant Server as "nextehr-server (OAuth AS + /mcp/patient)"
+    participant ConsentUI as "Browser Consent UI (/oauth/consent)"
+
+    Agent->>Server: GET /.well-known/oauth-authorization-server
+    Server-->>Agent: client_id_metadata_document_supported + iss metadata
+    Agent->>Server: GET /oauth/authorize (client_id=CIMD_URL, redirect_uri, S256, resource)
+    Server->>Server: ssrf::fetch_json_bounded(CIMD_URL) & validate exact redirect_uri
+    Server-->>ConsentUI: 302 Redirect -> /oauth/consent?... (no-store, no-referrer)
+    Patient->>ConsentUI: Sign in & choose allowed sensitivities + non-HIPAA ack
+    ConsentUI->>Server: POST /oauth/authorize (Patient JWT + decision=allow)
+    Server-->>Agent: Redirect with single-use code + state + RFC 9207 iss
+    Agent->>Server: POST /oauth/token (form-urlencoded code_verifier + client_id + redirect_uri + resource)
+    Server-->>Agent: Scoped Bearer token bound to ConsentGrant
+    Agent->>Server: POST /mcp/patient (initialize / tools/call with Bearer)
+```
+
+- **HL7 SMART App Launch v2.2.0**: `GET /auth/smart/launch` checks `iss` against a parsed-URL origin+path allowlist (`NEXTEHR_SMART_ALLOWED_ISSUERS`), discovers `.well-known/smart-configuration` over `ssrf.rs` (`Policy::none()`, DNS-rebinding IP pinning, private/IMDS CIDR block), enforces `S256` PKCE, saves single-use `smart_launch_states`, and exchanges + syncs FHIR R4 patient data in `GET /auth/smart/callback` without ever returning or logging the upstream `access_token`.
+
+---
+
+## Frontend Surfaces & Core API Routes
+
+| Surface / Route | Purpose |
+|---|---|
+| `/` ([HomePage](frontend/src/pages/HomePage.tsx)) | Overview of Patient Vault, Clinician Copilot, and live eval status |
+| `/patient` ([PatientPage](frontend/src/pages/PatientPage.tsx)) | Grounded AI health chat, consent grants & MCP token minting, Apple Health / USCDI FHIR R4 JSON upload, IPS export, Doctor Share Links, audit log, and crypto-shredding |
+| `/oauth/consent` ([OAuthConsentPage](frontend/src/pages/OAuthConsentPage.tsx)) | MCP `2026-07-28` OAuth 2.1 consent UI showing verified CIMD client identity, localhost redirect warning, sensitivity scopes, and Approve/Deny |
+| `/clinician` ([ClinicianPage](frontend/src/pages/ClinicianPage.tsx)) | Zero-chrome copilot with sticky safety banner, ambient read-back, two-phase order signing, eRx transmission, and live FHIR R4 sync |
+| `/share/:id` ([SharePage](frontend/src/pages/SharePage.tsx)) | `POST`-only passcode-redeemed doctor share view with consent-filtered chart |
+| `/pilot` ([PilotPage](frontend/src/pages/PilotPage.tsx)) | Evaluation telemetry, workflow timing metrics, and clinician feedback capture |
 
 ---
 
@@ -188,6 +286,11 @@ npm run dev
 ```
 Open `http://localhost:5173/` in your browser.
 
+### 3. Docker Compose (Optional)
+```bash
+docker compose up --build
+```
+
 ---
 
 ## Running Tests & the 9-Gate Safety Evaluation
@@ -235,6 +338,16 @@ NEXTEHR_FHIR_BASE_URL=http://127.0.0.1:8085 NEXTEHR_FHIR_VENDOR=helios_hfs cargo
 | `NEXTEHR_LLM_BAA_ELIGIBLE` | `false` | Must be `true` to permit remote LLM calls when `NEXTEHR_DATA_CLASS=live_phi`. |
 | `NEXTEHR_FHIR_BASE_URL` | unset | Optional remote FHIR R4 base URL (e.g., `http://127.0.0.1:8085`). |
 | `NEXTEHR_FHIR_VENDOR` | `helios_hfs` | `helios_hfs`, `medplum`, `epic_smart`, `oracle_smart`, or `generic_fhir_r4`. |
+
+---
+
+## Roadmap & Open Research Areas
+
+NextEHR is under active open-source development. Key areas where contributions and design reviews are especially welcome:
+- **Full Terminology Graph Scaling**: Expanding the bundled curated lexicon into pluggable RxNorm, SNOMED CT, LOINC, and NLM interaction/renal dosing tables.
+- **SMART Backend Services & Asymmetric Auth**: Supporting `private_key_jwt` / JWKS for headless health-system Bulk FHIR (`$export`) synchronization.
+- **Production Storage & KMS Adapters**: Postgres/SQLCipher storage backends and hardware KMS / cloud envelope key-wrapping providers.
+- **Regulatory & Interoperability Profiles**: Progressing toward full ONC USCDI / HTI-1 alignment and C-CDA / Apple Health Clinical Records fixture test suites.
 
 ---
 
