@@ -543,4 +543,40 @@ export const api = {
         body: JSON.stringify({ ndjson }),
       }
     ),
+
+  bulkPullExport: (
+    body: {
+      client_id: string;
+      token_endpoint: string;
+      fhir_base_url: string;
+      group_id?: string;
+    },
+    clinicianJwt: string
+  ) =>
+    jsonReq<{ imported_count: number; patient_count: number; patient_ids: string[] }>(
+      "/api/v1/fhir/bulk/pull-export",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  rotateKek: (new_kek_id: string, new_kek_secret: string, clinicianJwt: string) =>
+    jsonReq<{
+      previous_kek_id: string;
+      active_kek_id: string;
+      rotated_patients: number;
+      audit_chain_valid: boolean;
+    }>("/api/v1/system/rotate-kek", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify({ new_kek_id, new_kek_secret }),
+    }),
 };

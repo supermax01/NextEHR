@@ -7,15 +7,19 @@ use crate::auth::{
     oauth_protected_resource_metadata, resolve_oauth_client, verify_clinician_token,
     verify_patient_token,
 };
+use crate::crypto::VersionedLocalKeyProvider;
 use crate::fhir_http::HttpFhirStore;
 use crate::llm::{LlmProvider, PatientCompanionResponse, build_patient_companion_response};
-use crate::mcp::{PatientMcpServer, PatientMcpState, mcp_pdp_middleware};
+use crate::mcp::{
+    ClinicianMcpServer, ClinicianMcpState, PatientMcpServer, PatientMcpState,
+    clinician_mcp_pdp_middleware, mcp_pdp_middleware,
+};
 use crate::pilot::{self, SubmitPilotFeedbackReq};
 use crate::rails::{
     ErxRail, HiePullRail, LabOrderRail, RailError, SandboxErxRail, SandboxHiePullRail,
     SandboxLabRail,
 };
-use crate::smart_backend;
+use crate::smart_backend::{self, SmartBackendSigner};
 use crate::ssrf::{self, SsrfPolicy};
 use crate::store::{
     AuditEventRecord, PatientListEntry, ShareLinkRecord, SmartLaunchStateRecord, SqliteFhirStore,
@@ -69,6 +73,7 @@ pub struct AppState {
     pub lab_rail: Arc<dyn LabOrderRail>,
     pub hie_rail: Arc<dyn HiePullRail>,
     pub remote_fhir: Option<HttpFhirStore>,
+    pub smart_signer: Arc<SmartBackendSigner>,
 }
 
 impl AppState {
@@ -92,6 +97,10 @@ impl AppState {
             lab_rail: Arc::new(SandboxLabRail),
             hie_rail: Arc::new(SandboxHiePullRail),
             remote_fhir: None,
+            smart_signer: Arc::new(
+                SmartBackendSigner::generate_ephemeral("nextehr-sig-v1")
+                    .expect("ephemeral P-256 SMART signer"),
+            ),
         }
     }
 
@@ -136,6 +145,30 @@ pub fn build_router(state: AppState) -> Router {
             mcp_pdp_middleware,
         ));
 
+    let clinician_mcp_state = ClinicianMcpState {
+        store: state.store.clone(),
+        lexicon: state.lexicon.clone(),
+        jwt_secret: state.jwt_secret.clone(),
+        public_base_url: state.public_base_url.clone(),
+        data_class: state.data_class,
+    };
+    let clinician_mcp_service_state = clinician_mcp_state.clone();
+    let clinician_mcp_config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true);
+    let clinician_mcp_service: StreamableHttpService<ClinicianMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(ClinicianMcpServer::new(clinician_mcp_service_state.clone())),
+            LocalSessionManager::default().into(),
+            clinician_mcp_config,
+        );
+    let protected_clinician_mcp = Router::new()
+        .route_service("/mcp/clinician", clinician_mcp_service)
+        .layer(middleware::from_fn_with_state(
+            clinician_mcp_state,
+            clinician_mcp_pdp_middleware,
+        ));
+
     let mut allowed_origins = vec![
         HeaderValue::from_static("http://localhost:5173"),
         HeaderValue::from_static("http://127.0.0.1:5173"),
@@ -168,6 +201,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/system/security-posture",
             get(security_posture_handler),
         )
+        .route("/api/v1/system/rotate-kek", post(rotate_kek_handler))
         .route("/.well-known/jwks.json", get(well_known_jwks_handler))
         // Auth & OAuth 2.1 PKCE / SMART on FHIR / Step-Up Override
         .route(
@@ -223,6 +257,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/fhir/bulk/export-ndjson",
             get(bulk_export_ndjson_handler),
+        )
+        .route(
+            "/api/v1/fhir/bulk/pull-export",
+            post(bulk_pull_export_handler),
         )
         .route(
             "/api/v1/fhir/remote/status",
@@ -298,6 +336,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(api)
         .merge(protected_mcp)
+        .merge(protected_clinician_mcp)
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(cors)
         .with_state(state)
@@ -360,10 +399,50 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
 }
 
 async fn well_known_jwks_handler(State(state): State<AppState>) -> Json<Value> {
-    Json(smart_backend::public_jwks_document(
-        "nextehr-sig-v1",
-        &state.public_base_url,
-    ))
+    Json(state.smart_signer.public_jwks_document())
+}
+
+#[derive(Deserialize)]
+struct RotateKekReq {
+    new_kek_id: String,
+    new_kek_secret: String,
+}
+
+async fn rotate_kek_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RotateKekReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _claims = require_clinician_jwt(&state, &headers)?;
+    let new_kid = req.new_kek_id.trim();
+    if new_kid.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "new_kek_id must not be empty".to_string(),
+        ));
+    }
+    if req.new_kek_secret.len() < 32 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "new_kek_secret must be at least 32 bytes".to_string(),
+        ));
+    }
+    let previous_kek_id = state.store.active_kek_id();
+    let new_provider = Arc::new(VersionedLocalKeyProvider::new(
+        new_kid,
+        req.new_kek_secret.as_bytes(),
+    ));
+    let rotated_patients = state
+        .store
+        .rotate_master_kek(new_provider, Utc::now())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let audit_chain_valid = state.store.verify_audit_chain().is_ok();
+    Ok(Json(json!({
+        "previous_kek_id": previous_kek_id,
+        "active_kek_id": state.store.active_kek_id(),
+        "rotated_patients": rotated_patients,
+        "audit_chain_valid": audit_chain_valid,
+    })))
 }
 
 async fn security_posture_handler(
@@ -464,6 +543,32 @@ struct BulkImportNdjsonReq {
     source_system: Option<String>,
 }
 
+fn store_bulk_rows(
+    store: &SqliteFhirStore,
+    rows: &[(String, Value)],
+    source_system: &str,
+    now: DateTime<Utc>,
+) -> Result<std::collections::BTreeSet<String>, (StatusCode, String)> {
+    let mut patient_ids = std::collections::BTreeSet::new();
+    for (pid, res) in rows {
+        let env = StoredResourceEnvelope::new(
+            pid,
+            source_system,
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            nextehr_core::fhir::extract_fhir_effective_time(res),
+            res.clone(),
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        store
+            .upsert_envelope(&env)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        patient_ids.insert(pid.clone());
+    }
+    Ok(patient_ids)
+}
+
 async fn bulk_import_ndjson_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -474,24 +579,7 @@ async fn bulk_import_ndjson_handler(
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let now = Utc::now();
     let src = req.source_system.as_deref().unwrap_or("smart-bulk-ndjson");
-    let mut patient_ids = std::collections::BTreeSet::new();
-    for (pid, res) in &rows {
-        let env = StoredResourceEnvelope::new(
-            pid,
-            src,
-            TrustTier::ClinicianVerifiedEhr,
-            "v1",
-            now,
-            nextehr_core::fhir::extract_fhir_effective_time(res),
-            res.clone(),
-        )
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        state
-            .store
-            .upsert_envelope(&env)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        patient_ids.insert(pid.clone());
-    }
+    let patient_ids = store_bulk_rows(&state.store, &rows, src, now)?;
     state
         .store
         .append_audit_event(
@@ -507,6 +595,64 @@ async fn bulk_import_ndjson_handler(
             now,
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "imported_count": rows.len(),
+        "patient_count": patient_ids.len(),
+        "patient_ids": patient_ids,
+    })))
+}
+
+#[derive(Deserialize)]
+struct BulkPullExportReq {
+    client_id: String,
+    token_endpoint: String,
+    fhir_base_url: String,
+    group_id: Option<String>,
+    source_system: Option<String>,
+}
+
+async fn bulk_pull_export_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BulkPullExportReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let rows = smart_backend::execute_smart_backend_bulk_export(
+        &state.smart_signer,
+        &req.client_id,
+        &req.token_endpoint,
+        &req.fhir_base_url,
+        req.group_id.as_deref(),
+        state.ssrf_policy(),
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+
+    let now = Utc::now();
+    let src = req
+        .source_system
+        .as_deref()
+        .unwrap_or("smart-backend-bulk-export");
+    let patient_ids = store_bulk_rows(&state.store, &rows, src, now)?;
+    let refs: Vec<String> = patient_ids
+        .iter()
+        .map(|p| format!("Patient/{}", p))
+        .collect();
+    state
+        .store
+        .append_audit_event(
+            "SYSTEM",
+            "clinician",
+            &claims.sub,
+            "SMART_BULK_EXPORT_PULL",
+            refs.clone(),
+            &sha256_hex(
+                format!("{}|{}|{}", req.fhir_base_url, rows.len(), refs.join(",")).as_bytes(),
+            ),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
     Ok(Json(json!({
         "imported_count": rows.len(),
         "patient_count": patient_ids.len(),

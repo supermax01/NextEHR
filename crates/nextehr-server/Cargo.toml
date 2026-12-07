@@ -30,4 +30,5 @@ schemars.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
 regex.workspace = true
+ring.workspace = true
 http = "1"

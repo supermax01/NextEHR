@@ -10,7 +10,7 @@ use nextehr_core::lexicon::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.5.0";
+pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.6.0";
 
 /// 4-valued (+ Info) clinical safety lattice.
 /// Missing or uncoded critical clinical data returns `Indeterminate` (never silently `Pass`).
@@ -1050,6 +1050,86 @@ fn check_drug_lab_rules(
             evidence_refs: vec![glu_ref],
         });
     }
+
+    if let Some((na_val, na_ref)) = fresh_val(AnalyteKind::Sodium)
+        && na_val < 130.0
+        && (cand.rxnorm == "2002"
+            || cand
+                .classes
+                .iter()
+                .any(|c| matches!(c, DrugClass::Ssri | DrugClass::ThiazideDiuretic)))
+    {
+        findings.push(SafetyFinding {
+            rule_id: "LAB-HYPONATREMIA-SIADH".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "Hyponatremia / SIADH Risk: {} (Na {:.1} mmol/L < 130.0)",
+                cand.generic_name, na_val
+            ),
+            rationale: format!(
+                "Verified serum sodium is low ({:.1} mmol/L); {} risks worsening severe hyponatremia / SIADH.",
+                na_val, cand.generic_name
+            ),
+            evidence_refs: vec![na_ref],
+        });
+    }
+
+    if let Some((plt_val, plt_ref)) = fresh_val(AnalyteKind::Platelets)
+        && plt_val < 50.0
+        && cand.classes.iter().any(|c| {
+            matches!(
+                c,
+                DrugClass::VitaminKAntagonist
+                    | DrugClass::Doac
+                    | DrugClass::Antiplatelet
+                    | DrugClass::Nsaid
+            )
+        })
+    {
+        findings.push(SafetyFinding {
+            rule_id: "LAB-THROMBOCYTOPENIA-BLEED".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "Severe Thrombocytopenia Bleed Risk: {} (Platelets {:.0} 10*3/uL < 50)",
+                cand.generic_name, plt_val
+            ),
+            rationale: format!(
+                "Verified platelet count is critically low ({:.0} 10*3/uL); {} carries high risk of major hemorrhage.",
+                plt_val, cand.generic_name
+            ),
+            evidence_refs: vec![plt_ref],
+        });
+    }
+
+    if let Some((sbp_val, sbp_ref)) = fresh_val(AnalyteKind::SystolicBp)
+        && sbp_val < 90.0
+        && cand.classes.iter().any(|c| {
+            matches!(
+                c,
+                DrugClass::AceInhibitor
+                    | DrugClass::Arb
+                    | DrugClass::Arni
+                    | DrugClass::BetaBlocker
+                    | DrugClass::NonSelectiveBetaBlocker
+                    | DrugClass::CalciumChannelBlocker
+                    | DrugClass::LoopDiuretic
+            )
+        })
+    {
+        findings.push(SafetyFinding {
+            rule_id: "VITAL-HYPOTENSION-BLOCK".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "Hypotension Risk: {} (SBP {:.0} mmHg < 90)",
+                cand.generic_name, sbp_val
+            ),
+            rationale: format!(
+                "Verified systolic blood pressure is hypotensive ({:.0} mmHg); {} risks hemodynamic collapse and end-organ hypoperfusion.",
+                sbp_val, cand.generic_name
+            ),
+            evidence_refs: vec![sbp_ref],
+        });
+    }
 }
 
 fn check_opioid_mme(
@@ -1698,4 +1778,329 @@ fn dedup_findings(findings: Vec<SafetyFinding>) -> SafetyReport {
     }
     out.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.rule_id.cmp(&b.rule_id)));
     SafetyReport::from_findings(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nextehr_core::compiler::{CompiledLabTrend, LabPoint, SafetyBanner};
+    use nextehr_core::trust::{ProvenanceRef, TrustTier};
+
+    fn make_test_chart(as_of: DateTime<Utc>, lab_trends: Vec<CompiledLabTrend>) -> CompiledChart {
+        CompiledChart {
+            patient_id: "pat-test-1".to_string(),
+            as_of,
+            completeness: ChartCompleteness::Complete,
+            notices: Vec::new(),
+            safety_banner: SafetyBanner {
+                patient_id: "pat-test-1".to_string(),
+                patient_name: "Test Patient".to_string(),
+                birth_date: Some("1970-01-01".to_string()),
+                age_years: Some(55.0),
+                biological_sex: Some(nextehr_core::lexicon::BiologicalSex::Female),
+                code_status: "full_code".to_string(),
+                allergy_status: AllergyStatus::NkdaDocumented,
+                allergies: Vec::new(),
+                verified_egfr: None,
+                verified_crcl: None,
+                verified_weight_kg: None,
+                verified_scr_mg_dl: None,
+                pregnancy_indicator: false,
+                hepatic_impairment_indicator: false,
+                lactation_indicator: false,
+                completeness: ChartCompleteness::Complete,
+            },
+            active_medications: Vec::new(),
+            stopped_medications: Vec::new(),
+            conditions: Vec::new(),
+            lab_trends,
+            encounters: Vec::new(),
+            documents: Vec::new(),
+            contradiction_flags: Vec::new(),
+            unprocessed_quarantine: Vec::new(),
+            safety_readset_sha256: "test-readset".to_string(),
+            terminology_sha256: "test-term".to_string(),
+            pgx_markers: Vec::new(),
+        }
+    }
+
+    fn make_trend(
+        loinc: &str,
+        display: &str,
+        kind: AnalyteKind,
+        unit: &str,
+        value: f64,
+        effective_time: DateTime<Utc>,
+        trust_tier: TrustTier,
+    ) -> CompiledLabTrend {
+        let pt = LabPoint {
+            value,
+            unit: unit.to_string(),
+            raw_value: value,
+            raw_unit: unit.to_string(),
+            effective_time,
+            trust_tier,
+            provenance: ProvenanceRef {
+                resource_type: "Observation".to_string(),
+                resource_id: format!("obs-{}", loinc),
+                version_id: "1".to_string(),
+                content_sha256: "abc".to_string(),
+                source_system: "test-ehr".to_string(),
+                fetched_at: effective_time,
+                recorded_at: effective_time,
+                effective_time: Some(effective_time),
+                trust_tier,
+            },
+        };
+        CompiledLabTrend {
+            loinc: loinc.to_string(),
+            display: display.to_string(),
+            kind,
+            canonical_unit: unit.to_string(),
+            latest_verified: if trust_tier.is_clinician_verified() {
+                Some(pt.clone())
+            } else {
+                None
+            },
+            latest_any: Some(pt.clone()),
+            delta_from_previous: None,
+            is_abnormal: true,
+            points: vec![pt],
+        }
+    }
+
+    #[test]
+    fn policy_engine_version_is_v0_6_0() {
+        assert_eq!(POLICY_ENGINE_VERSION, "nextehr-safety-v0.6.0");
+    }
+
+    #[test]
+    fn hyponatremia_blocks_ssri_thiazide_and_carbamazepine() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let low_na = make_trend(
+            "2951-2",
+            "Serum Sodium",
+            AnalyteKind::Sodium,
+            "mmol/L",
+            124.0,
+            now - chrono::Duration::days(2),
+            TrustTier::ClinicianVerifiedEhr,
+        );
+        let chart = make_test_chart(now, vec![low_na]);
+
+        for (name, rxnorm) in [
+            ("sertraline", "36437"),
+            ("hydrochlorothiazide", "5487"),
+            ("carbamazepine", "2002"),
+        ] {
+            let report = evaluate_order_proposal(
+                &DraftOrderCandidate {
+                    medication_name: name.to_string(),
+                    rxnorm_code: Some(rxnorm.to_string()),
+                    dose_mg: Some(50.0),
+                    daily_frequency: Some(1.0),
+                    sig: "PO daily".to_string(),
+                },
+                &chart,
+                &lex,
+                now,
+            );
+            assert_eq!(report.overall_severity, SafetySeverity::Block);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule_id == "LAB-HYPONATREMIA-SIADH"
+                        && f.severity == SafetySeverity::Block),
+                "expected LAB-HYPONATREMIA-SIADH for {}",
+                name
+            );
+        }
+
+        // Unverified patient-reported low Na must not trigger the verified lab rule
+        let unverified_na = make_trend(
+            "2951-2",
+            "Serum Sodium",
+            AnalyteKind::Sodium,
+            "mmol/L",
+            124.0,
+            now - chrono::Duration::days(2),
+            TrustTier::PatientSelfReported,
+        );
+        let unverified_chart = make_test_chart(now, vec![unverified_na]);
+        let report_unverified = evaluate_order_proposal(
+            &DraftOrderCandidate {
+                medication_name: "sertraline".to_string(),
+                rxnorm_code: Some("36437".to_string()),
+                dose_mg: Some(50.0),
+                daily_frequency: Some(1.0),
+                sig: "PO daily".to_string(),
+            },
+            &unverified_chart,
+            &lex,
+            now,
+        );
+        assert!(
+            !report_unverified
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "LAB-HYPONATREMIA-SIADH")
+        );
+    }
+
+    #[test]
+    fn thrombocytopenia_blocks_anticoagulants_antiplatelets_and_nsaids() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let low_plt = make_trend(
+            "777-3",
+            "Platelet Count",
+            AnalyteKind::Platelets,
+            "10*3/uL",
+            32.0,
+            now - chrono::Duration::days(1),
+            TrustTier::ClinicianVerifiedEhr,
+        );
+        let chart = make_test_chart(now, vec![low_plt]);
+
+        for (name, rxnorm) in [
+            ("warfarin", "11289"),
+            ("apixaban", "1364430"),
+            ("clopidogrel", "32968"),
+            ("ibuprofen", "5640"),
+        ] {
+            let report = evaluate_order_proposal(
+                &DraftOrderCandidate {
+                    medication_name: name.to_string(),
+                    rxnorm_code: Some(rxnorm.to_string()),
+                    dose_mg: Some(5.0),
+                    daily_frequency: Some(1.0),
+                    sig: "PO daily".to_string(),
+                },
+                &chart,
+                &lex,
+                now,
+            );
+            assert_eq!(report.overall_severity, SafetySeverity::Block);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule_id == "LAB-THROMBOCYTOPENIA-BLEED"
+                        && f.severity == SafetySeverity::Block),
+                "expected LAB-THROMBOCYTOPENIA-BLEED for {}",
+                name
+            );
+        }
+
+        // Normal platelets (>= 50) should not trigger
+        let ok_plt = make_trend(
+            "777-3",
+            "Platelet Count",
+            AnalyteKind::Platelets,
+            "10*3/uL",
+            180.0,
+            now - chrono::Duration::days(1),
+            TrustTier::ClinicianVerifiedEhr,
+        );
+        let ok_chart = make_test_chart(now, vec![ok_plt]);
+        let ok_report = evaluate_order_proposal(
+            &DraftOrderCandidate {
+                medication_name: "ibuprofen".to_string(),
+                rxnorm_code: Some("5640".to_string()),
+                dose_mg: Some(400.0),
+                daily_frequency: Some(1.0),
+                sig: "PO daily".to_string(),
+            },
+            &ok_chart,
+            &lex,
+            now,
+        );
+        assert!(
+            !ok_report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "LAB-THROMBOCYTOPENIA-BLEED")
+        );
+    }
+
+    #[test]
+    fn hypotension_blocks_antihypertensives_and_loop_diuretics() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let low_sbp = make_trend(
+            "8480-6",
+            "Systolic BP",
+            AnalyteKind::SystolicBp,
+            "mmHg",
+            82.0,
+            now - chrono::Duration::hours(6),
+            TrustTier::ClinicianVerifiedEhr,
+        );
+        let chart = make_test_chart(now, vec![low_sbp]);
+
+        for (name, rxnorm) in [
+            ("lisinopril", "29046"),
+            ("losartan", "52175"),
+            ("sacubitril/valsartan", "1656340"),
+            ("metoprolol", "6918"),
+            ("propranolol", "8787"),
+            ("amlodipine", "17767"),
+            ("furosemide", "4603"),
+        ] {
+            let report = evaluate_order_proposal(
+                &DraftOrderCandidate {
+                    medication_name: name.to_string(),
+                    rxnorm_code: Some(rxnorm.to_string()),
+                    dose_mg: Some(10.0),
+                    daily_frequency: Some(1.0),
+                    sig: "PO daily".to_string(),
+                },
+                &chart,
+                &lex,
+                now,
+            );
+            assert_eq!(report.overall_severity, SafetySeverity::Block);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule_id == "VITAL-HYPOTENSION-BLOCK"
+                        && f.severity == SafetySeverity::Block),
+                "expected VITAL-HYPOTENSION-BLOCK for {}",
+                name
+            );
+        }
+
+        // Normotensive SBP (>= 90) should not trigger
+        let ok_sbp = make_trend(
+            "8480-6",
+            "Systolic BP",
+            AnalyteKind::SystolicBp,
+            "mmHg",
+            118.0,
+            now - chrono::Duration::hours(6),
+            TrustTier::ClinicianVerifiedEhr,
+        );
+        let ok_chart = make_test_chart(now, vec![ok_sbp]);
+        let ok_report = evaluate_order_proposal(
+            &DraftOrderCandidate {
+                medication_name: "lisinopril".to_string(),
+                rxnorm_code: Some("29046".to_string()),
+                dose_mg: Some(10.0),
+                daily_frequency: Some(1.0),
+                sig: "PO daily".to_string(),
+            },
+            &ok_chart,
+            &lex,
+            now,
+        );
+        assert!(
+            !ok_report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "VITAL-HYPOTENSION-BLOCK")
+        );
+    }
 }

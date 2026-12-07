@@ -52,13 +52,14 @@ export function HomePage() {
             <Shield size={16} style={{ verticalAlign: "text-bottom", marginRight: 8 }} />
             Rust Kernel Invariants Active
           </h3>
-          <span className="badge badge-pass">12/12 Eval Gates (83/83 Checks)</span>
+          <span className="badge badge-pass">13/13 Eval Gates (89/89 Checks)</span>
         </div>
         <div className="muted" style={{ lineHeight: 1.6 }}>
           Consent precedes compilation (<code>AuthorizedSnapshot</code>) • Asymmetric{" "}
           <code>TrustTier</code> union/clearance • 4-valued safety lattice (<code>Pass</code> /{" "}
           <code>Warn</code> / <code>Indeterminate</code> / <code>Block</code>) • Chart-wide{" "}
-          <code>safety_readset_sha256</code> TOCTOU lock • HMAC-chained zero-PHI audit ledger.
+          <code>safety_readset_sha256</code> TOCTOU lock • HMAC-chained zero-PHI audit ledger •
+          Read-only Clinician MCP (<code>/mcp/clinician</code>) &amp; ES256 SMART Backend Services.
         </div>
       </div>
     </div>

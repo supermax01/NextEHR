@@ -1,9 +1,11 @@
+use crate::auth::{ClinicianClaims, verify_clinician_token};
+use crate::fhir_http::HttpFhirStore;
 use crate::store::SqliteFhirStore;
 use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nextehr_core::compiler::{CompiledChart, compile_chart};
 use nextehr_core::consent::{
     ActorRole, AuthorizedSnapshot, ConsentGrant, PolicyMode, authorize_snapshot,
@@ -11,8 +13,11 @@ use nextehr_core::consent::{
 use nextehr_core::fhir::{ClinicalReadStore, StoredResourceEnvelope, sha256_hex};
 use nextehr_core::ips::{CountryPack, generate_ips_bundle};
 use nextehr_core::lexicon::ClinicalLexicon;
+use nextehr_core::redacted::DataClass;
 use nextehr_core::trust::TrustTier;
-use nextehr_safety::rules::{DraftOrderCandidate, evaluate_order_proposal};
+use nextehr_safety::rules::{
+    DraftOrderCandidate, evaluate_chart_read_side, evaluate_order_proposal,
+};
 use rmcp::handler::server::common::Extension;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -50,14 +55,9 @@ fn unauthorized_mcp_response() -> Response {
     resp
 }
 
-pub async fn mcp_pdp_middleware(
-    State(state): State<PatientMcpState>,
-    headers: HeaderMap,
-    mut request: Request<axum::body::Body>,
-    next: Next,
-) -> Result<Response, StatusCode> {
+fn validate_mcp_origin(headers: &HeaderMap, public_base_url: &str) -> Result<(), StatusCode> {
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let configured_origin = reqwest::Url::parse(&state.public_base_url)
+        let configured_origin = reqwest::Url::parse(public_base_url)
             .ok()
             .map(|u| u.origin().ascii_serialization());
         let allowed = matches!(
@@ -75,12 +75,25 @@ pub async fn mcp_pdp_middleware(
             return Err(StatusCode::FORBIDDEN);
         }
     }
+    Ok(())
+}
 
-    let Some(token) = headers
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-    else {
+}
+
+pub async fn mcp_pdp_middleware(
+    State(state): State<PatientMcpState>,
+    headers: HeaderMap,
+    mut request: Request<axum::body::Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    validate_mcp_origin(&headers, &state.public_base_url)?;
+
+    let Some(token) = extract_bearer_token(&headers) else {
         return Ok(unauthorized_mcp_response());
     };
 
@@ -476,6 +489,286 @@ impl ServerHandler for PatientMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
             Implementation::new("nextehr-patient-mcp", env!("CARGO_PKG_VERSION")),
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct VerifiedClinicianMcp(pub ClinicianClaims);
+
+#[derive(Clone)]
+pub struct ClinicianMcpState {
+    pub store: SqliteFhirStore,
+    pub lexicon: Arc<ClinicalLexicon>,
+    pub jwt_secret: Vec<u8>,
+    pub public_base_url: String,
+    pub data_class: DataClass,
+}
+
+/// Live Policy Decision Point (PDP) middleware executed on EVERY request to `/mcp/clinician`.
+/// Enforces strict `Origin` checks and verifies a signed clinician JWT (rejecting missing,
+/// invalid, expired, or patient-scoped JWTs with 401).
+pub async fn clinician_mcp_pdp_middleware(
+    State(state): State<ClinicianMcpState>,
+    headers: HeaderMap,
+    mut request: Request<axum::body::Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    validate_mcp_origin(&headers, &state.public_base_url)?;
+
+    let Some(token) = extract_bearer_token(&headers) else {
+        return Ok(unauthorized_mcp_response());
+    };
+
+    let Ok(claims) = verify_clinician_token(token, &state.jwt_secret, Utc::now()) else {
+        return Ok(unauthorized_mcp_response());
+    };
+
+    request
+        .extensions_mut()
+        .insert(VerifiedClinicianMcp(claims));
+    Ok(next.run(request).await)
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetPatientChartInput {
+    /// Target FHIR Patient resource ID
+    pub patient_id: String,
+    /// Optional bi-temporal RFC3339 timestamp for point-in-time chart reconstruction
+    pub as_of: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EvaluateMedicationOrderInput {
+    /// Target FHIR Patient resource ID
+    pub patient_id: String,
+    /// Medication name (e.g. "Amoxicillin 500 MG", "Warfarin 5 MG")
+    pub medication_name: String,
+    /// Optional RxNorm concept code
+    pub rxnorm_code: Option<String>,
+    /// Optional single-dose amount in mg
+    pub dose_mg: Option<f64>,
+    /// Optional daily frequency (e.g. 2.0 for BID)
+    pub daily_frequency: Option<f64>,
+}
+
+/// Strictly read-only Clinician MCP Server (`/mcp/clinician`).
+/// Exposes zero write or sign-off tools; prescribing and signing remain exclusively human-gated in NextEHR.
+#[derive(Clone)]
+pub struct ClinicianMcpServer {
+    pub state: ClinicianMcpState,
+    pub tool_router: ToolRouter<Self>,
+}
+
+impl ClinicianMcpServer {
+    pub fn new(state: ClinicianMcpState) -> Self {
+        Self {
+            state,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    fn require_claims(parts: &http::request::Parts) -> Result<&ClinicianClaims, McpError> {
+        parts
+            .extensions
+            .get::<VerifiedClinicianMcp>()
+            .map(|v| &v.0)
+            .ok_or_else(|| McpError::invalid_request("Missing verified clinician JWT", None))
+    }
+
+    async fn compile_clinician_chart(
+        &self,
+        claims: &ClinicianClaims,
+        patient_id: &str,
+        as_of: Option<&str>,
+        action: &str,
+    ) -> Result<CompiledChart, McpError> {
+        let pid = patient_id.trim();
+        if !HttpFhirStore::is_valid_fhir_id(pid) {
+            return Err(McpError::invalid_request("Invalid patient_id", None));
+        }
+
+        let now = Utc::now();
+        let (raw_envs, compile_time) = if let Some(as_of_s) = as_of {
+            let dt = DateTime::parse_from_rfc3339(as_of_s)
+                .map_err(|e| {
+                    McpError::invalid_request(format!("Invalid as_of timestamp: {}", e), None)
+                })?
+                .with_timezone(&Utc);
+            let envs = self
+                .state
+                .store
+                .fetch_envelopes_as_of(pid, dt)
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            (envs, dt)
+        } else {
+            let envs = self
+                .state
+                .store
+                .fetch_patient_envelopes(pid)
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            (envs, now)
+        };
+
+        let actor = ActorRole::Clinician {
+            clinician_id: claims.sub.clone(),
+            display_name: claims.display_name.clone(),
+        };
+        let snapshot = authorize_snapshot(
+            pid,
+            actor,
+            &PolicyMode::FullClinician,
+            raw_envs,
+            &self.state.lexicon,
+            compile_time,
+        )
+        .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
+
+        let compiled = compile_chart(&snapshot, &self.state.lexicon, compile_time);
+        self.state
+            .store
+            .append_audit_event(
+                pid,
+                "clinician",
+                &claims.sub,
+                action,
+                vec![format!("Patient/{}", pid)],
+                &compiled.safety_readset_sha256,
+                now,
+            )
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        Ok(compiled)
+    }
+}
+
+#[tool_router]
+impl ClinicianMcpServer {
+    #[tool(
+        name = "list_patients",
+        description = "Read-only: list patients accessible in the NextEHR encrypted clinical store."
+    )]
+    async fn list_patients(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<String, McpError> {
+        let claims = Self::require_claims(&parts)?;
+        let patients = self
+            .state
+            .store
+            .list_patients()
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let refs: Vec<String> = patients
+            .iter()
+            .map(|p| format!("Patient/{}", p.patient_id))
+            .collect();
+        self.state
+            .store
+            .append_audit_event(
+                "SYSTEM",
+                "clinician",
+                &claims.sub,
+                "CLINICIAN_MCP_LIST_PATIENTS",
+                refs,
+                &sha256_hex(format!("list_patients:{}", patients.len()).as_bytes()),
+                Utc::now(),
+            )
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        Ok(serde_json::to_string_pretty(&json!({ "patients": patients })).unwrap_or_default())
+    }
+
+    #[tool(
+        name = "get_patient_chart",
+        description = "Read-only: compile and return a patient's deterministic clinical chart (with optional bi-temporal RFC3339 as_of snapshot) and read-side safety findings."
+    )]
+    async fn get_patient_chart(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<GetPatientChartInput>,
+    ) -> Result<String, McpError> {
+        let claims = Self::require_claims(&parts)?;
+        let chart = self
+            .compile_clinician_chart(
+                claims,
+                &input.patient_id,
+                input.as_of.as_deref(),
+                "CLINICIAN_MCP_READ_CHART",
+            )
+            .await?;
+        let safety_findings = evaluate_chart_read_side(&chart, &self.state.lexicon, chart.as_of);
+        Ok(serde_json::to_string_pretty(&json!({
+            "chart": chart,
+            "safety_findings": safety_findings
+        }))
+        .unwrap_or_default())
+    }
+
+    #[tool(
+        name = "evaluate_medication_order",
+        description = "Read-only: evaluate a candidate medication order against the patient's compiled chart using deterministic safety rules. Does NOT propose, write, or prescribe orders."
+    )]
+    async fn evaluate_medication_order(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<EvaluateMedicationOrderInput>,
+    ) -> Result<String, McpError> {
+        let claims = Self::require_claims(&parts)?;
+        let chart = self
+            .compile_clinician_chart(
+                claims,
+                &input.patient_id,
+                None,
+                "CLINICIAN_MCP_EVALUATE_ORDER",
+            )
+            .await?;
+        let candidate = DraftOrderCandidate {
+            medication_name: input.medication_name,
+            rxnorm_code: input.rxnorm_code,
+            dose_mg: input.dose_mg,
+            daily_frequency: input.daily_frequency,
+            sig: "Read-only Clinician MCP order evaluation".to_string(),
+        };
+        let report = evaluate_order_proposal(&candidate, &chart, &self.state.lexicon, Utc::now());
+        Ok(serde_json::to_string_pretty(&json!({
+            "disclaimer": "Informational deterministic safety check only (non-SaMD). No autonomous prescribing — creating, signing, and transmitting orders require verified human clinician sign-off in NextEHR.",
+            "patient_id": input.patient_id,
+            "safety_readset_sha256": chart.safety_readset_sha256,
+            "safety_report": report
+        }))
+        .unwrap_or_default())
+    }
+
+    #[tool(
+        name = "get_security_posture",
+        description = "Read-only: inspect NextEHR security posture (version, data_class, active KEK ID, terminology manifest, and HMAC audit chain verification)."
+    )]
+    async fn get_security_posture(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<String, McpError> {
+        let _claims = Self::require_claims(&parts)?;
+        let (chain_valid, chain_len) = match self.state.store.verify_audit_chain() {
+            Ok(len) => (true, len),
+            Err(_) => (false, 0),
+        };
+        Ok(serde_json::to_string_pretty(&json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "data_class": self.state.data_class,
+            "active_kek_id": self.state.store.active_kek_id(),
+            "terminology_manifest": self.state.lexicon.manifest(),
+            "audit_chain_valid": chain_valid,
+            "audit_chain_length": chain_len,
+        }))
+        .unwrap_or_default())
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for ClinicianMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            Implementation::new("nextehr-clinician-mcp", env!("CARGO_PKG_VERSION")),
         )
     }
 }

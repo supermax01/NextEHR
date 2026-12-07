@@ -7,7 +7,7 @@ import {
   SecurityPosture,
   ValidationResult,
 } from "../types";
-import { Activity, CheckCircle2, Lock, LogOut, ShieldCheck } from "lucide-react";
+import { Activity, CheckCircle2, Download, KeyRound, Lock, LogOut, ShieldCheck, Upload } from "lucide-react";
 
 const SAMPLE_FHIR = JSON.stringify(
   {
@@ -48,6 +48,26 @@ export function PilotPage() {
   const [fhirInput, setFhirInput] = useState(SAMPLE_FHIR);
   const [valResult, setValResult] = useState<ValidationResult | null>(null);
 
+  const [ndjsonPreview, setNdjsonPreview] = useState<string | null>(null);
+  const [exportingNdjson, setExportingNdjson] = useState(false);
+  const [ndjsonImportText, setNdjsonImportText] = useState("");
+  const [importingNdjson, setImportingNdjson] = useState(false);
+  const [ndjsonImportResult, setNdjsonImportResult] = useState<{
+    imported_count: number;
+    patient_count: number;
+    patient_ids: string[];
+  } | null>(null);
+
+  const [newKekId, setNewKekId] = useState("");
+  const [newKekSecret, setNewKekSecret] = useState("");
+  const [rotatingKek, setRotatingKek] = useState(false);
+  const [kekRotateResult, setKekRotateResult] = useState<{
+    previous_kek_id: string;
+    active_kek_id: string;
+    rotated_patients: number;
+    audit_chain_valid: boolean;
+  } | null>(null);
+
   useEffect(() => {
     const controller = new AbortController();
     api.demoAccounts(controller.signal).then(setDemoInfo).catch(() => null);
@@ -75,6 +95,12 @@ export function PilotPage() {
     setAnchor(null);
     setPosture(null);
     setValResult(null);
+    setNdjsonPreview(null);
+    setNdjsonImportText("");
+    setNdjsonImportResult(null);
+    setNewKekId("");
+    setNewKekSecret("");
+    setKekRotateResult(null);
     setActionErr(null);
   }
 
@@ -150,6 +176,76 @@ export function PilotPage() {
         return;
       }
       setActionErr(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function handleBulkExportNdjson() {
+    if (!clinicianJwt || exportingNdjson) return;
+    setExportingNdjson(true);
+    setActionErr(null);
+    try {
+      const ndjson = await api.bulkExportNdjson(clinicianJwt);
+      setNdjsonPreview(ndjson);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setActionErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingNdjson(false);
+    }
+  }
+
+  async function handleBulkImportNdjson() {
+    if (!clinicianJwt || importingNdjson || !ndjsonImportText.trim()) return;
+    setImportingNdjson(true);
+    setNdjsonImportResult(null);
+    setActionErr(null);
+    try {
+      const res = await api.bulkImportNdjson(ndjsonImportText, clinicianJwt);
+      setNdjsonImportResult(res);
+      await load(clinicianJwt);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setActionErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingNdjson(false);
+    }
+  }
+
+  async function handleRotateKek(e: React.FormEvent) {
+    e.preventDefault();
+    if (!clinicianJwt || rotatingKek) return;
+    const trimmedId = newKekId.trim();
+    if (!trimmedId) {
+      setActionErr("New KEK ID is required.");
+      return;
+    }
+    if (newKekSecret.length < 32) {
+      setActionErr("New KEK secret must be at least 32 characters.");
+      return;
+    }
+    setRotatingKek(true);
+    setKekRotateResult(null);
+    setActionErr(null);
+    try {
+      const res = await api.rotateKek(trimmedId, newKekSecret, clinicianJwt);
+      setKekRotateResult(res);
+      setNewKekId("");
+      await load(clinicianJwt);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setActionErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNewKekSecret("");
+      setRotatingKek(false);
     }
   }
 
@@ -367,6 +463,123 @@ export function PilotPage() {
               ))}
             </div>
           )}
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 12 }}>
+        <div className="card-header">
+          <h3 className="card-title">
+            <KeyRound size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
+            Bulk FHIR R4 NDJSON Interop &amp; Runtime KEK Rotation
+          </h3>
+          <span className="badge badge-info">v0.6.0 Interop &amp; Crypto</span>
+        </div>
+
+        <div className="grid-2">
+          <div style={{ display: "grid", gap: 12, alignContent: "start" }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 6 }}>
+                Bulk FHIR R4 NDJSON Export
+              </div>
+              <p className="muted" style={{ marginTop: 0, marginBottom: 8 }}>
+                Export all vault records as Bulk FHIR R4 NDJSON lines.
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={exportingNdjson}
+                onClick={handleBulkExportNdjson}
+              >
+                <Download size={14} /> {exportingNdjson ? "Exporting..." : "Export All NDJSON"}
+              </button>
+              {ndjsonPreview !== null && (
+                <pre className="code-box" style={{ maxHeight: 220, marginTop: 10 }}>
+                  {ndjsonPreview || "(empty NDJSON export)"}
+                </pre>
+              )}
+            </div>
+
+            <div style={{ paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+              <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 6 }}>
+                Import Bulk NDJSON
+              </div>
+              <textarea
+                className="input mono"
+                rows={5}
+                placeholder='Paste Bulk FHIR R4 NDJSON lines (one JSON resource per line)...'
+                value={ndjsonImportText}
+                onChange={(e) => setNdjsonImportText(e.target.value)}
+              />
+              <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={importingNdjson || !ndjsonImportText.trim()}
+                  onClick={handleBulkImportNdjson}
+                >
+                  <Upload size={14} /> {importingNdjson ? "Importing..." : "Import Bulk NDJSON"}
+                </button>
+                {ndjsonImportResult && (
+                  <span className="badge badge-pass">
+                    <CheckCircle2 size={14} /> Imported {ndjsonImportResult.imported_count} resource(s) across{" "}
+                    {ndjsonImportResult.patient_count} patient(s)
+                    {ndjsonImportResult.patient_ids.length > 0
+                      ? ` (${ndjsonImportResult.patient_ids.join(", ")})`
+                      : ""}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ display: "grid", gap: 10, alignContent: "start" }}>
+            <div style={{ fontWeight: 600, fontSize: 14 }}>
+              Rotate Master KEK (Envelope Re-Wrap)
+            </div>
+            <p className="muted" style={{ margin: 0 }}>
+              Re-wrap all per-patient Data Encryption Keys (DEKs) under a new Master Key Encryption Key
+              without downtime. Requires a 32+ character secret.
+            </p>
+            <form onSubmit={handleRotateKek} style={{ display: "grid", gap: 10 }}>
+              <label className="muted">
+                New KEK ID
+                <input
+                  className="input mono"
+                  placeholder="e.g. kek-2026-q4-v2"
+                  value={newKekId}
+                  onChange={(e) => setNewKekId(e.target.value)}
+                  required
+                />
+              </label>
+              <label className="muted">
+                New KEK Secret (32+ characters)
+                <input
+                  className="input mono"
+                  type="password"
+                  minLength={32}
+                  autoComplete="new-password"
+                  placeholder="Enter 32+ character master KEK secret..."
+                  value={newKekSecret}
+                  onChange={(e) => setNewKekSecret(e.target.value)}
+                  required
+                />
+              </label>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={rotatingKek || !newKekId.trim() || newKekSecret.length < 32}
+              >
+                <KeyRound size={14} /> {rotatingKek ? "Rotating Master KEK..." : "Rotate Master KEK"}
+              </button>
+            </form>
+            {kekRotateResult && (
+              <div className="badge badge-pass" style={{ display: "flex", flexWrap: "wrap" }}>
+                <CheckCircle2 size={14} /> Rotated {kekRotateResult.previous_kek_id} →{" "}
+                {kekRotateResult.active_kek_id} ({kekRotateResult.rotated_patients} patient DEK(s),
+                audit chain valid: {String(kekRotateResult.audit_chain_valid)})
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

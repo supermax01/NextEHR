@@ -5,6 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
+use std::collections::BTreeMap;
 
 const ENC_PREFIX: &str = "enc:v1:";
 type HmacSha256 = Hmac<Sha256>;
@@ -191,6 +192,67 @@ impl KeyProvider for VersionedLocalKeyProvider {
     }
 }
 
+/// Multi-version local KEK ring wrapping with the active KEK and unwrapping across active,
+/// previously rotated KEKs, or legacy unversioned `enc:v1:...` wrapped DEKs.
+#[derive(Clone)]
+pub struct MultiVersionKeyRing {
+    active_kek_id: String,
+    active_cipher: EnvelopeCipher,
+    previous_ciphers: BTreeMap<String, EnvelopeCipher>,
+}
+
+impl MultiVersionKeyRing {
+    pub fn new(kek_id: impl Into<String>, secret: &[u8]) -> Self {
+        Self {
+            active_kek_id: kek_id.into(),
+            active_cipher: EnvelopeCipher::from_secret(secret),
+            previous_ciphers: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_previous_key(mut self, prev_kek_id: impl Into<String>, prev_secret: &[u8]) -> Self {
+        self.previous_ciphers
+            .insert(prev_kek_id.into(), EnvelopeCipher::from_secret(prev_secret));
+        self
+    }
+}
+
+impl KeyProvider for MultiVersionKeyRing {
+    fn active_kek_id(&self) -> &str {
+        &self.active_kek_id
+    }
+
+    fn wrap_dek(&self, patient_id: &str, dek: &[u8; 32]) -> Result<String, String> {
+        let inner = self.active_cipher.wrap_dek(patient_id, dek)?;
+        Ok(format!("kek:{}:{}", self.active_kek_id, inner))
+    }
+
+    fn unwrap_dek(&self, patient_id: &str, wrapped: &str) -> Result<[u8; 32], String> {
+        if let Some(rest) = wrapped.strip_prefix("kek:")
+            && let Some((kid, inner)) = rest.split_once(':')
+        {
+            if kid == self.active_kek_id {
+                return self.active_cipher.unwrap_dek(patient_id, inner);
+            }
+            if let Some(prev) = self.previous_ciphers.get(kid) {
+                return prev.unwrap_dek(patient_id, inner);
+            }
+            return Err(format!("Unknown KEK version '{}'", kid));
+        }
+
+        // Legacy unversioned `enc:v1:...` fallback: try active cipher, then previous ciphers.
+        if let Ok(dek) = self.active_cipher.unwrap_dek(patient_id, wrapped) {
+            return Ok(dek);
+        }
+        for prev in self.previous_ciphers.values() {
+            if let Ok(dek) = prev.unwrap_dek(patient_id, wrapped) {
+                return Ok(dek);
+            }
+        }
+        Err("Failed to unwrap legacy DEK across active or previous KEKs".to_string())
+    }
+}
+
 fn encrypt_with_key(key_bytes: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Result<String, String> {
     let key = Key::<Aes256Gcm>::from_slice(key_bytes);
     let cipher = Aes256Gcm::new(key);
@@ -260,5 +322,32 @@ mod tests {
 
         // Wrong AAD must fail
         assert!(EnvelopeCipher::decrypt_resource_json(&dek, "p2|Patient|p1", &enc).is_err());
+    }
+
+    #[test]
+    fn multi_version_keyring_unwraps_active_previous_and_legacy() {
+        let legacy_cipher = EnvelopeCipher::from_secret(b"legacy-secret-key-material-00001");
+        let v1_provider =
+            VersionedLocalKeyProvider::new("kek-v1", b"v1-secret-key-material-000000001");
+        let ring = MultiVersionKeyRing::new("kek-v2", b"v2-secret-key-material-000000001")
+            .with_previous_key("kek-v1", b"v1-secret-key-material-000000001")
+            .with_previous_key("local-kek-v1", b"legacy-secret-key-material-00001");
+
+        let dek = EnvelopeCipher::generate_dek();
+        let wrapped_legacy = legacy_cipher.wrap_dek("p1", &dek).unwrap();
+        let wrapped_v1 = v1_provider.wrap_dek("p1", &dek).unwrap();
+        let wrapped_v2 = ring.wrap_dek("p1", &dek).unwrap();
+
+        assert!(wrapped_v2.starts_with("kek:kek-v2:enc:v1:"));
+        assert_eq!(ring.active_kek_id(), "kek-v2");
+        assert_eq!(ring.unwrap_dek("p1", &wrapped_legacy).unwrap(), dek);
+        assert_eq!(ring.unwrap_dek("p1", &wrapped_v1).unwrap(), dek);
+        assert_eq!(ring.unwrap_dek("p1", &wrapped_v2).unwrap(), dek);
+
+        // Unknown KEK version must fail closed
+        let unknown = VersionedLocalKeyProvider::new("kek-v99", b"unknown-secret")
+            .wrap_dek("p1", &dek)
+            .unwrap();
+        assert!(ring.unwrap_dek("p1", &unknown).is_err());
     }
 }

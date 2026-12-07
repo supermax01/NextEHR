@@ -23,8 +23,11 @@ import {
 } from "../types";
 import {
   AudioLines,
+  Check,
   Clock,
+  Copy,
   FlaskConical,
+  KeyRound,
   Lock,
   LogOut,
   Mic,
@@ -107,6 +110,8 @@ export function ClinicianPage() {
   const [ambientBusy, setAmbientBusy] = useState(false);
   const [confirmedReadBacks, setConfirmedReadBacks] = useState<Record<number, boolean>>({});
   const [labBanner, setLabBanner] = useState<string | null>(null);
+  const [showClinicianMcp, setShowClinicianMcp] = useState(false);
+  const [mcpCopied, setMcpCopied] = useState(false);
 
   const queryAbortRef = useRef<AbortController | null>(null);
   const ambientAbortRef = useRef<AbortController | null>(null);
@@ -144,6 +149,8 @@ export function ClinicianPage() {
     setWorkspace(null);
     setAmbientResult(null);
     setShowAmbient(false);
+    setShowClinicianMcp(false);
+    setMcpCopied(false);
     setProvenanceJson(null);
     setProvenanceTitle("");
     setChartErr(null);
@@ -261,6 +268,8 @@ export function ClinicianPage() {
     setPatients([]);
     setAmbientResult(null);
     setShowAmbient(false);
+    setShowClinicianMcp(false);
+    setMcpCopied(false);
     setProvenanceJson(null);
     setProvenanceTitle("");
     setSyncBanner(null);
@@ -595,6 +604,33 @@ export function ClinicianPage() {
 
   const visibleCards: CardRef[] = workspace?.cards ?? [];
   const replayMode = Boolean(activeAsOf);
+  const clinicianMcpConfigJson = clinicianJwt
+    ? JSON.stringify(
+        {
+          mcpServers: {
+            "nextehr-clinician": {
+              type: "streamable-http",
+              url: `${window.location.origin}/mcp/clinician`,
+              headers: {
+                Authorization: `Bearer ${clinicianJwt}`,
+              },
+            },
+          },
+        },
+        null,
+        2
+      )
+    : "";
+
+  async function handleCopyMcpConfig() {
+    if (!clinicianMcpConfigJson) return;
+    try {
+      await navigator.clipboard.writeText(clinicianMcpConfigJson);
+      setMcpCopied(true);
+    } catch {
+      setMcpCopied(false);
+    }
+  }
 
   return (
     <div>
@@ -659,6 +695,16 @@ export function ClinicianPage() {
                 onClick={handleOrderRenalLabs}
               >
                 <FlaskConical size={14} /> Order BMP+A1c (Health Gorilla)
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setMcpCopied(false);
+                  setShowClinicianMcp(true);
+                }}
+              >
+                <KeyRound size={14} /> Clinician MCP (<code>/mcp/clinician</code>)
               </button>
               <button type="button" className="btn" onClick={handleLogout}>
                 <LogOut size={14} /> Sign Out
@@ -985,6 +1031,74 @@ export function ClinicianPage() {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {showClinicianMcp && !shareId && clinicianJwt && (
+        <div className="drawer-backdrop" onClick={() => setShowClinicianMcp(false)}>
+          <div className="drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="card-header">
+              <h3 className="card-title">
+                <KeyRound size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
+                Clinician MCP (<code>/mcp/clinician</code>)
+              </h3>
+              <button type="button" className="btn" onClick={() => setShowClinicianMcp(false)}>
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="badge badge-info" style={{ display: "flex", marginBottom: 12 }}>
+              Read-Only + Deterministic Safety Check — No Autonomous Prescribing
+            </div>
+
+            <p className="muted" style={{ marginTop: 0, lineHeight: 1.55 }}>
+              Connect Claude Desktop, Cursor, or an internal clinical copilot over Streamable HTTP
+              using your active Clinician JWT. Patient tokens are rejected (<code>401</code>), and
+              no write or order-signing tools are exposed.
+            </p>
+
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: 6,
+              }}
+            >
+              <span style={{ fontWeight: 600, fontSize: 13 }}>Streamable HTTP MCP Config</span>
+              <button type="button" className="btn" onClick={handleCopyMcpConfig}>
+                {mcpCopied ? <Check size={14} /> : <Copy size={14} />}
+                {mcpCopied ? "Copied" : "Copy JSON"}
+              </button>
+            </div>
+            <pre className="code-box">{clinicianMcpConfigJson}</pre>
+
+            <div className="card" style={{ marginTop: 14, marginBottom: 0 }}>
+              <div className="card-header" style={{ marginBottom: 8 }}>
+                <h4 className="card-title">Exposed Read-Only Clinician Tools (4)</h4>
+              </div>
+              <div style={{ display: "grid", gap: 8, fontSize: 13 }}>
+                <div>
+                  <code className="mono">list_patients</code> — List accessible patient vaults and
+                  resource counts.
+                </div>
+                <div>
+                  <code className="mono">get_patient_chart</code> — Compile consent-filtered chart (
+                  <code className="mono">patient_id</code>, optional <code className="mono">as_of</code>{" "}
+                  RFC3339).
+                </div>
+                <div>
+                  <code className="mono">evaluate_medication_order</code> — Run deterministic
+                  safety check returning <code className="mono">SafetyReport</code> +{" "}
+                  <code className="mono">safety_readset_sha256</code> (never prescribes or writes).
+                </div>
+                <div>
+                  <code className="mono">get_security_posture</code> — Inspect active KEK ID,
+                  terminology manifest, and HMAC audit chain verification status.
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       )}

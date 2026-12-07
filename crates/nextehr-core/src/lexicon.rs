@@ -128,6 +128,8 @@ pub enum AnalyteKind {
     Egfr,
     Hba1c,
     Potassium,
+    Sodium,
+    Platelets,
     Inr,
     Glucose,
     Weight,
@@ -285,6 +287,22 @@ impl ClinicalLexicon {
         next.overlay_version = pack.version;
         next.overlay_drugs = pack.drugs;
         Ok(next)
+    }
+
+    pub fn with_verified_overlay_json(
+        &self,
+        pack_json: &str,
+        expected_sha256: &str,
+    ) -> Result<Self, String> {
+        let expected = expected_sha256.trim();
+        let actual = sha256_hex(pack_json.as_bytes());
+        if expected.is_empty() || !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "Terminology overlay SHA-256 mismatch: expected {}, got {}",
+                expected, actual
+            ));
+        }
+        self.with_overlay_json(pack_json)
     }
 
     pub fn lookup_overlay_drug(
@@ -479,10 +497,30 @@ impl ClinicalLexicon {
                     None
                 }
             }
-            // Potassium canonical: mmol/L (equivalent to mEq/L for univalent K+)
-            (AnalyteKind::Potassium, _) => {
+            // Potassium & Sodium canonical: mmol/L (equivalent to mEq/L for univalent K+/Na+)
+            (AnalyteKind::Potassium | AnalyteKind::Sodium, _) => {
                 if u.eq_ignore_ascii_case("mEq/L") || u.eq_ignore_ascii_case("meq/l") {
                     Some((round2(value), "mmol/L".to_string()))
+                } else {
+                    None
+                }
+            }
+            // Platelets canonical: 10*3/uL (numerically equivalent to 10^9/L and K/uL)
+            (AnalyteKind::Platelets, _) => {
+                let norm = u.to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "10^3/ul" | "k/ul" | "x10^3/ul" | "10*9/l" | "10^9/l"
+                ) {
+                    Some((round2(value), "10*3/uL".to_string()))
+                } else {
+                    None
+                }
+            }
+            // Blood pressure UCUM mm[Hg] -> mmHg
+            (AnalyteKind::SystolicBp | AnalyteKind::DiastolicBp, _) => {
+                if u.eq_ignore_ascii_case("mm[Hg]") {
+                    Some((round2(value), "mmHg".to_string()))
                 } else {
                     None
                 }
@@ -2497,6 +2535,26 @@ static LOINC_TABLE: &[LoincAnalyte] = &[
         ref_high: Some(1.2),
         inferred_sensitivity: None,
     },
+    LoincAnalyte {
+        loinc: "2951-2",
+        display: "Serum Sodium",
+        kind: AnalyteKind::Sodium,
+        canonical_unit: "mmol/L",
+        molar_mass_g_per_mol: Some(22.99),
+        ref_low: Some(135.0),
+        ref_high: Some(145.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "777-3",
+        display: "Platelet Count",
+        kind: AnalyteKind::Platelets,
+        canonical_unit: "10*3/uL",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(150.0),
+        ref_high: Some(450.0),
+        inferred_sensitivity: None,
+    },
 ];
 
 #[cfg(test)]
@@ -2536,5 +2594,67 @@ mod tests {
         let ami = lex.lookup_drug(None, "Amitriptyline").unwrap();
         assert_eq!(dph.acb_score, 3);
         assert_eq!(ami.acb_score, 3);
+    }
+
+    #[test]
+    fn includes_sodium_and_platelets_loinc_entries() {
+        let lex = ClinicalLexicon::default();
+
+        let na = lex.lookup_analyte(Some("2951-2"), "").unwrap();
+        assert_eq!(na.kind, AnalyteKind::Sodium);
+        assert_eq!(na.display, "Serum Sodium");
+        assert_eq!(na.canonical_unit, "mmol/L");
+        assert_eq!(na.ref_low, Some(135.0));
+        assert_eq!(na.ref_high, Some(145.0));
+        let (na_val, na_unit) = lex.normalize_quantity(na, 128.0, "mEq/L").unwrap();
+        assert_eq!(na_val, 128.0);
+        assert_eq!(na_unit, "mmol/L");
+
+        let plt = lex.lookup_analyte(Some("777-3"), "").unwrap();
+        assert_eq!(plt.kind, AnalyteKind::Platelets);
+        assert_eq!(plt.display, "Platelet Count");
+        assert_eq!(plt.canonical_unit, "10*3/uL");
+        assert_eq!(plt.ref_low, Some(150.0));
+        assert_eq!(plt.ref_high, Some(450.0));
+        let (plt_val, plt_unit) = lex.normalize_quantity(plt, 42.0, "10*3/uL").unwrap();
+        assert_eq!(plt_val, 42.0);
+        assert_eq!(plt_unit, "10*3/uL");
+        let (plt_ku, plt_ku_unit) = lex.normalize_quantity(plt, 42.0, "K/uL").unwrap();
+        assert_eq!(plt_ku, 42.0);
+        assert_eq!(plt_ku_unit, "10*3/uL");
+    }
+
+    #[test]
+    fn verified_overlay_json_enforces_sha256_fail_closed() {
+        let lex = ClinicalLexicon::default();
+        let pack_json = r#"{
+            "pack_id": "custom-test-pack",
+            "version": "0.6.0",
+            "drugs": [
+                {
+                    "rxnorm": "999999",
+                    "generic_name": "testizumab",
+                    "aliases": ["testimab"],
+                    "classes": []
+                }
+            ]
+        }"#;
+        let digest = sha256_hex(pack_json.as_bytes());
+        let upper_padded = format!("  {}  ", digest.to_ascii_uppercase());
+
+        let loaded = lex
+            .with_verified_overlay_json(pack_json, &upper_padded)
+            .expect("exact SHA-256 should load overlay");
+        assert_eq!(loaded.overlay_pack_id, "custom-test-pack");
+        assert!(loaded.lookup_overlay_drug(Some("999999"), "").is_some());
+
+        let mut tampered = pack_json.to_string();
+        tampered = tampered.replacen("testizumab", "testizumac", 1);
+        let err = lex
+            .with_verified_overlay_json(&tampered, &digest)
+            .expect_err("1-char tamper must fail closed");
+        assert!(err.contains("SHA-256 mismatch"));
+
+        assert!(lex.with_verified_overlay_json(pack_json, "").is_err());
     }
 }

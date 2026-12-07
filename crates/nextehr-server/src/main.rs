@@ -1,3 +1,5 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
 use nextehr_core::lexicon::ClinicalLexicon;
 use nextehr_core::redacted::DataClass;
@@ -11,6 +13,7 @@ use nextehr_server::llm::{
 use nextehr_server::rails::{
     PhotonHealthAdapter, SandboxErxRail, SandboxHiePullRail, SandboxLabRail,
 };
+use nextehr_server::smart_backend::SmartBackendSigner;
 use nextehr_server::store::SqliteFhirStore;
 use std::path::Path;
 use std::sync::Arc;
@@ -224,6 +227,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         });
 
+    let smart_signer = match std::env::var("NEXTEHR_SMART_BACKEND_PKCS8_B64") {
+        Ok(b64) if !b64.trim().is_empty() => {
+            let der = STANDARD
+                .decode(b64.trim())
+                .map_err(|e| format!("Invalid NEXTEHR_SMART_BACKEND_PKCS8_B64 base64: {}", e))?;
+            Arc::new(SmartBackendSigner::from_pkcs8("nextehr-sig-v1", &der)?)
+        }
+        _ => Arc::new(SmartBackendSigner::generate_ephemeral("nextehr-sig-v1")?),
+    };
+
     let state = AppState {
         store,
         lexicon: Arc::new(ClinicalLexicon::default()),
@@ -238,6 +251,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lab_rail: Arc::new(SandboxLabRail),
         hie_rail: Arc::new(SandboxHiePullRail),
         remote_fhir,
+        smart_signer,
     };
 
     let addr = std::env::var("NEXTEHR_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());

@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["NextEHR Contributors"]
@@ -37,3 +37,4 @@ async-trait = "0.1"
 schemars = "1.0"
 aes-gcm = "0.10"
 base64 = "0.22"
+ring = "0.17"
