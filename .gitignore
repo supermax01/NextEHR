@@ -1,0 +1,17 @@
+/target/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite*
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+frontend/node_modules/
+frontend/dist/
+.vscode/
+.idea/
+.DS_Store

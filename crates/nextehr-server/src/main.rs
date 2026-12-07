@@ -1,0 +1,179 @@
+use chrono::Utc;
+use nextehr_core::lexicon::ClinicalLexicon;
+use nextehr_core::redacted::DataClass;
+use nextehr_server::api::{AppState, build_router};
+use nextehr_server::fhir_http::{HttpFhirStore, VendorProfile};
+use nextehr_server::fixtures::seed_synthetic_patients;
+use nextehr_server::llm::{
+    AnthropicProvider, DeterministicMockProvider, GeminiProvider, LlmProvider,
+    OpenAiCompatibleProvider,
+};
+use nextehr_server::rails::{PhotonHealthAdapter, SandboxErxRail, SandboxHiePullRail, SandboxLabRail};
+use nextehr_server::store::SqliteFhirStore;
+use std::path::Path;
+use std::sync::Arc;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let data_class = match std::env::var("NEXTEHR_DATA_CLASS") {
+        Ok(v) if v == "live_phi" => DataClass::LivePhi,
+        Ok(v) if v == "synthetic_only" => DataClass::SyntheticOnly,
+        Err(std::env::VarError::NotPresent) => DataClass::SyntheticOnly,
+        Err(e) => return Err(format!("Invalid NEXTEHR_DATA_CLASS env var: {}", e).into()),
+        Ok(other) => {
+            return Err(format!(
+                "Invalid NEXTEHR_DATA_CLASS='{}'. Expected 'synthetic_only' or 'live_phi'.",
+                other
+            )
+            .into());
+        }
+    };
+
+    let (hmac_key, master_kek, jwt_secret) = if data_class == DataClass::LivePhi {
+        let h = std::env::var("NEXTEHR_AUDIT_HMAC_KEY")
+            .map_err(|_| "NEXTEHR_AUDIT_HMAC_KEY required in live_phi mode")?;
+        let k = std::env::var("NEXTEHR_MASTER_KEK")
+            .map_err(|_| "NEXTEHR_MASTER_KEK required in live_phi mode")?;
+        let j = std::env::var("NEXTEHR_JWT_SECRET")
+            .map_err(|_| "NEXTEHR_JWT_SECRET required in live_phi mode")?;
+        if h.len() < 32 || k.len() < 32 || j.len() < 32 {
+            return Err("NEXTEHR_AUDIT_HMAC_KEY, NEXTEHR_MASTER_KEK, and NEXTEHR_JWT_SECRET must each be >= 32 bytes in live_phi mode".into());
+        }
+        if h == k || h == j || k == j {
+            return Err("NEXTEHR_AUDIT_HMAC_KEY, NEXTEHR_MASTER_KEK, and NEXTEHR_JWT_SECRET must be distinct in live_phi mode".into());
+        }
+        (h, k, j.into_bytes())
+    } else {
+        let h = std::env::var("NEXTEHR_AUDIT_HMAC_KEY")
+            .unwrap_or_else(|_| "nextehr-dev-hmac-key-rotate-in-prod".to_string());
+        let k = std::env::var("NEXTEHR_MASTER_KEK")
+            .unwrap_or_else(|_| "nextehr-dev-master-kek-rotate-in-prod".to_string());
+        let j = std::env::var("NEXTEHR_JWT_SECRET")
+            .unwrap_or_else(|_| "nextehr-dev-jwt-secret-rotate-in-prod".to_string())
+            .into_bytes();
+        (h, k, j)
+    };
+
+    let db_path = std::env::var("NEXTEHR_DB_PATH").unwrap_or_else(|_| "nextehr.db".to_string());
+    let store = if db_path == ":memory:" {
+        SqliteFhirStore::open_with_kek(None, hmac_key.as_bytes(), master_kek.as_bytes())?
+    } else {
+        SqliteFhirStore::open_with_kek(
+            Some(Path::new(&db_path)),
+            hmac_key.as_bytes(),
+            master_kek.as_bytes(),
+        )?
+    };
+
+    if data_class == DataClass::SyntheticOnly && store.list_patients()?.is_empty() {
+        seed_synthetic_patients(&store, Utc::now())?;
+        tracing::info!("Seeded synthetic US patients into NextEHR encrypted store");
+    }
+
+    let baa_eligible = std::env::var("NEXTEHR_LLM_BAA_ELIGIBLE")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+
+    let llm: Arc<dyn LlmProvider> = if let Ok(api_key) = std::env::var("NEXTEHR_LLM_API_KEY") {
+        let provider_kind = std::env::var("NEXTEHR_LLM_PROVIDER")
+            .unwrap_or_else(|_| "openai".to_string())
+            .to_lowercase();
+        match provider_kind.as_str() {
+            "anthropic" => Arc::new(AnthropicProvider {
+                api_key,
+                base_url: std::env::var("NEXTEHR_LLM_BASE_URL")
+                    .unwrap_or_else(|_| "https://api.anthropic.com".to_string()),
+                model: std::env::var("NEXTEHR_LLM_MODEL")
+                    .unwrap_or_else(|_| "claude-sonnet-4-5".to_string()),
+                baa_eligible,
+                client: reqwest::Client::new(),
+            }),
+            "gemini" => Arc::new(GeminiProvider {
+                api_key,
+                base_url: std::env::var("NEXTEHR_LLM_BASE_URL")
+                    .unwrap_or_else(|_| "https://generativelanguage.googleapis.com".to_string()),
+                model: std::env::var("NEXTEHR_LLM_MODEL")
+                    .unwrap_or_else(|_| "gemini-2.5-flash".to_string()),
+                baa_eligible,
+                client: reqwest::Client::new(),
+            }),
+            _ => Arc::new(OpenAiCompatibleProvider {
+                api_key,
+                base_url: std::env::var("NEXTEHR_LLM_BASE_URL")
+                    .unwrap_or_else(|_| "https://api.openai.com/v1".to_string()),
+                model: std::env::var("NEXTEHR_LLM_MODEL")
+                    .unwrap_or_else(|_| "gpt-4o-mini".to_string()),
+                baa_eligible,
+                client: reqwest::Client::new(),
+            }),
+        }
+    } else {
+        Arc::new(DeterministicMockProvider)
+    };
+
+    let erx_rail: Arc<dyn nextehr_server::rails::ErxRail> =
+        if let (Ok(url), Ok(tok)) = (
+            std::env::var("NEXTEHR_PHOTON_URL"),
+            std::env::var("NEXTEHR_PHOTON_TOKEN"),
+        ) {
+            Arc::new(PhotonHealthAdapter {
+                api_url: url,
+                api_token: tok,
+                client: reqwest::Client::new(),
+            })
+        } else {
+            Arc::new(SandboxErxRail)
+        };
+
+    let public_base_url = std::env::var("NEXTEHR_PUBLIC_BASE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+
+    let remote_fhir = std::env::var("NEXTEHR_FHIR_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|base_url| {
+        let vendor = match std::env::var("NEXTEHR_FHIR_VENDOR")
+            .unwrap_or_else(|_| "helios_hfs".to_string())
+            .to_lowercase()
+            .as_str()
+        {
+            "medplum" => VendorProfile::Medplum,
+            "epic_smart" => VendorProfile::EpicSmart,
+            "oracle_smart" => VendorProfile::OracleSmart,
+            "generic_fhir_r4" => VendorProfile::GenericFhirR4,
+            _ => VendorProfile::HeliosHfs,
+        };
+        tracing::info!("Configured live external FHIR store ({}) at {}", vendor.as_str(), base_url);
+        HttpFhirStore::new(
+            base_url,
+            std::env::var("NEXTEHR_FHIR_TOKEN").ok(),
+            vendor,
+            Some(store.clone()),
+        )
+    });
+
+    let state = AppState {
+        store,
+        lexicon: Arc::new(ClinicalLexicon::default()),
+        llm,
+        data_class,
+        jwt_secret,
+        public_base_url,
+        erx_rail,
+        lab_rail: Arc::new(SandboxLabRail),
+        hie_rail: Arc::new(SandboxHiePullRail),
+        remote_fhir,
+    };
+
+    let addr = std::env::var("NEXTEHR_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!("NextEHR backend listening on http://{}", addr);
+    axum::serve(listener, build_router(state)).await?;
+    Ok(())
+}

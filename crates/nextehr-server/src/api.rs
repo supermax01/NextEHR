@@ -1,0 +1,2031 @@
+use crate::ambient::{AmbientExtraction, extract_ambient_encounter};
+use crate::auth::{
+    AuthorizePkceRequest, ClinicianClaims, ExchangePkceTokenRequest, PatientClaims,
+    build_smart_launch_url, compute_pkce_s256, exchange_pkce_token, issue_clinician_token,
+    issue_patient_token, issue_pkce_auth_code, oauth_authorization_server_metadata,
+    oauth_protected_resource_metadata, verify_clinician_token, verify_patient_token,
+};
+use crate::fhir_http::HttpFhirStore;
+use crate::llm::{
+    LlmProvider, PatientCompanionResponse, build_patient_companion_response,
+};
+use crate::mcp::{PatientMcpServer, PatientMcpState, mcp_pdp_middleware};
+use crate::pilot::{self, SubmitPilotFeedbackReq};
+use crate::rails::{
+    ErxRail, HiePullRail, LabOrderRail, RailError, SandboxErxRail, SandboxHiePullRail,
+    SandboxLabRail,
+};
+use crate::store::{AuditEventRecord, PatientListEntry, ShareLinkRecord, SqliteFhirStore};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use nextehr_core::compiler::{CompiledChart, compile_chart};
+use nextehr_core::consent::{ActorRole, ConsentGrant, PolicyMode, authorize_snapshot};
+use nextehr_core::fhir::{
+    ClinicalReadStore, ResourceCategory, SensitivityTag, StoreError, StoredResourceEnvelope,
+    sha256_hex,
+};
+use nextehr_core::grounding::{WorkspaceResponse, verify_grounding};
+use nextehr_core::ips::{CountryPack, extract_ips_entries, generate_ips_bundle};
+use nextehr_core::lexicon::ClinicalLexicon;
+use nextehr_core::redacted::DataClass;
+use nextehr_core::trust::TrustTier;
+use nextehr_core::validator::validate_us_core_resource;
+use nextehr_safety::gate::{
+    ClinicalProposal, CommitOutcome, GateError, ProposalKind, ProposalStatus, SignOffRequest,
+    auth_mint_human_clinician_capability, create_proposal, sign_and_commit_proposal,
+};
+use nextehr_safety::rules::{SafetyReport, evaluate_chart_read_side};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: SqliteFhirStore,
+    pub lexicon: Arc<ClinicalLexicon>,
+    pub llm: Arc<dyn LlmProvider>,
+    pub data_class: DataClass,
+    pub jwt_secret: Vec<u8>,
+    pub public_base_url: String,
+    pub erx_rail: Arc<dyn ErxRail>,
+    pub lab_rail: Arc<dyn LabOrderRail>,
+    pub hie_rail: Arc<dyn HiePullRail>,
+    pub remote_fhir: Option<HttpFhirStore>,
+}
+
+impl AppState {
+    pub fn with_defaults(
+        store: SqliteFhirStore,
+        lexicon: Arc<ClinicalLexicon>,
+        llm: Arc<dyn LlmProvider>,
+        data_class: DataClass,
+    ) -> Self {
+        Self {
+            store,
+            lexicon,
+            llm,
+            data_class,
+            jwt_secret: b"nextehr-dev-jwt-secret-rotate-in-prod".to_vec(),
+            public_base_url: "http://127.0.0.1:8080".to_string(),
+            erx_rail: Arc::new(SandboxErxRail),
+            lab_rail: Arc::new(SandboxLabRail),
+            hie_rail: Arc::new(SandboxHiePullRail),
+            remote_fhir: None,
+        }
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let mcp_state = PatientMcpState {
+        store: state.store.clone(),
+        lexicon: state.lexicon.clone(),
+        public_base_url: state.public_base_url.clone(),
+    };
+    let mcp_service_state = mcp_state.clone();
+    let mcp_config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true);
+    let mcp_service: StreamableHttpService<PatientMcpServer, LocalSessionManager> =
+        StreamableHttpService::new(
+            move || Ok(PatientMcpServer::new(mcp_service_state.clone())),
+            LocalSessionManager::default().into(),
+            mcp_config,
+        );
+
+    let protected_mcp = Router::new()
+        .route_service("/mcp/patient", mcp_service)
+        .layer(middleware::from_fn_with_state(mcp_state, mcp_pdp_middleware));
+
+    let mut allowed_origins = vec![
+        HeaderValue::from_static("http://localhost:5173"),
+        HeaderValue::from_static("http://127.0.0.1:5173"),
+        HeaderValue::from_static("http://localhost:8080"),
+        HeaderValue::from_static("http://127.0.0.1:8080"),
+    ];
+    if let Ok(pub_origin) = HeaderValue::from_str(state.public_base_url.trim_end_matches('/'))
+        && !allowed_origins.contains(&pub_origin)
+    {
+        allowed_origins.push(pub_origin);
+    }
+
+    let cors = CorsLayer::new()
+        .allow_origin(allowed_origins)
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+            HeaderName::from_static("x-share-session"),
+        ]);
+
+    let api = Router::new()
+        .route("/api/v1/health", get(health_handler))
+        // Auth & OAuth 2.1 PKCE / SMART on FHIR
+        .route("/api/v1/auth/clinician/login", post(clinician_login_handler))
+        .route("/api/v1/auth/patient/login", post(patient_login_handler))
+        .route("/api/v1/auth/demo-accounts", get(demo_accounts_handler))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(well_known_protected_resource_handler),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(well_known_auth_server_handler),
+        )
+        .route("/oauth/authorize", post(oauth_authorize_handler))
+        .route("/oauth/token", post(oauth_token_handler))
+        .route("/auth/smart/launch", get(smart_launch_handler))
+        .route("/auth/smart/callback", get(smart_callback_handler))
+        // Patients & Charts (bi-temporal + IPS + US Core validation + Live Remote FHIR R4)
+        .route("/api/v1/patients", get(list_patients_handler))
+        .route("/api/v1/patients/{id}/chart", get(get_chart_handler))
+        .route("/api/v1/patients/{id}/import", post(import_bundle_handler))
+        .route("/api/v1/patients/{id}/export", get(export_bundle_handler))
+        .route("/api/v1/patients/{id}/$summary", get(ips_summary_handler))
+        .route("/api/v1/patients/{id}/$import-ips", post(import_ips_handler))
+        .route("/api/v1/fhir/validate", post(validate_fhir_handler))
+        .route("/api/v1/fhir/remote/status", get(remote_fhir_status_handler))
+        .route("/api/v1/fhir/remote/sync/{id}", post(remote_fhir_sync_handler))
+        .route(
+            "/api/v1/fhir/remote/commit/{proposal_id}",
+            post(remote_fhir_commit_handler),
+        )
+        .route("/api/v1/patients/{id}/raw/{rtype}/{rid}", get(get_raw_resource_handler))
+        // Clinician Copilot, Ambient Read-Back & Two-Phase Write Gate
+        .route("/api/v1/clinician/query", post(clinician_query_handler))
+        .route("/api/v1/clinician/ambient/extract", post(ambient_extract_handler))
+        .route("/api/v1/clinician/proposals", post(create_proposal_handler))
+        .route(
+            "/api/v1/clinician/proposals/{patient_id}",
+            get(list_proposals_handler),
+        )
+        .route(
+            "/api/v1/clinician/proposals/{proposal_id}/sign",
+            post(sign_proposal_handler),
+        )
+        // US Clinical Rails (eRx, Lab Ordering, HIE Record Pull)
+        .route("/api/v1/rails/erx/transmit", post(transmit_erx_handler))
+        .route("/api/v1/rails/labs/order", post(submit_lab_order_handler))
+        .route(
+            "/api/v1/patient/{id}/pull-external-records",
+            post(pull_external_records_handler),
+        )
+        // Patient Companion, Consent Control Plane, Crypto-Shred & Audit Anchor
+        .route("/api/v1/patient/{id}/chat", post(patient_chat_handler))
+        .route(
+            "/api/v1/patient/{id}/vault",
+            delete(shred_patient_vault_handler),
+        )
+        .route(
+            "/api/v1/patient/{id}/grants",
+            get(list_grants_handler).post(create_grant_handler),
+        )
+        .route(
+            "/api/v1/patient/{id}/grants/{grant_id}/revoke",
+            post(revoke_grant_handler),
+        )
+        .route("/api/v1/patient/{id}/audit", get(list_audit_handler))
+        .route("/api/v1/audit/anchor", get(audit_anchor_handler))
+        .route("/api/v1/patient/{id}/shares", post(create_share_handler))
+        .route(
+            "/api/v1/patient/{id}/shares/{share_id}/revoke",
+            post(revoke_share_handler),
+        )
+        .route("/api/v1/shares/{share_id}/meta", get(get_share_meta_handler))
+        .route("/api/v1/shares/{share_id}/redeem", post(redeem_share_handler))
+        // Pilot Telemetry & Feedback
+        .route("/api/v1/pilot/dashboard", get(pilot_dashboard_handler))
+        .route("/api/v1/pilot/feedback", post(pilot_feedback_handler));
+
+    Router::new()
+        .merge(api)
+        .merge(protected_mcp)
+        .layer(cors)
+        .with_state(state)
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    version: &'static str,
+    llm_provider: &'static str,
+    data_class: DataClass,
+    remote_fhir_configured: bool,
+}
+
+async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+        llm_provider: state.llm.name(),
+        data_class: state.data_class,
+        remote_fhir_configured: state.remote_fhir.is_some(),
+    })
+}
+
+async fn list_patients_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PatientListEntry>>, (StatusCode, String)> {
+    let subj = require_authenticated_user(&state, &headers)?;
+    let patients = state
+        .store
+        .list_patients()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match subj {
+        AuthenticatedUser::Clinician(_) => Ok(Json(patients)),
+        AuthenticatedUser::Patient(pclaims) => Ok(Json(
+            patients
+                .into_iter()
+                .filter(|p| p.patient_id == pclaims.sub)
+                .collect(),
+        )),
+    }
+}
+
+#[derive(Serialize)]
+pub struct ChartViewResponse {
+    pub chart: CompiledChart,
+    pub safety_findings: SafetyReport,
+    pub proposals: Vec<ClinicalProposal>,
+}
+
+#[derive(Clone)]
+enum AuthenticatedUser {
+    Clinician(ClinicianClaims),
+    Patient(PatientClaims),
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+}
+
+fn require_clinician_jwt(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<ClinicianClaims, (StatusCode, String)> {
+    let bearer = extract_bearer(headers).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "Signed clinician Bearer token required".to_string(),
+    ))?;
+    verify_clinician_token(bearer, &state.jwt_secret, Utc::now())
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e))
+}
+
+fn require_patient_jwt(
+    state: &AppState,
+    headers: &HeaderMap,
+    expected_patient_id: &str,
+) -> Result<PatientClaims, (StatusCode, String)> {
+    let bearer = extract_bearer(headers).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "Signed patient Bearer token required".to_string(),
+    ))?;
+    let claims = verify_patient_token(bearer, &state.jwt_secret, Utc::now())
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
+    if claims.sub != expected_patient_id {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Patient token subject does not match target patient".to_string(),
+        ));
+    }
+    Ok(claims)
+}
+
+fn require_authenticated_user(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AuthenticatedUser, (StatusCode, String)> {
+    let bearer = extract_bearer(headers).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "Signed clinician or patient Bearer token required".to_string(),
+    ))?;
+    if let Ok(c) = verify_clinician_token(bearer, &state.jwt_secret, Utc::now()) {
+        return Ok(AuthenticatedUser::Clinician(c));
+    }
+    if let Ok(p) = verify_patient_token(bearer, &state.jwt_secret, Utc::now()) {
+        return Ok(AuthenticatedUser::Patient(p));
+    }
+    Err((StatusCode::UNAUTHORIZED, "Invalid or expired token".to_string()))
+}
+
+fn require_patient_or_clinician_jwt(
+    state: &AppState,
+    headers: &HeaderMap,
+    patient_id: &str,
+) -> Result<AuthenticatedUser, (StatusCode, String)> {
+    let user = require_authenticated_user(state, headers)?;
+    if let AuthenticatedUser::Patient(ref p) = user
+        && p.sub != patient_id
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Patient token subject mismatch".to_string(),
+        ));
+    }
+    Ok(user)
+}
+
+async fn resolve_clinician_or_share_policy(
+    state: &AppState,
+    patient_id: &str,
+    headers: &HeaderMap,
+) -> Result<(ActorRole, PolicyMode, bool), (StatusCode, String)> {
+    if let Some(share_tok) = headers
+        .get("x-share-session")
+        .and_then(|v| v.to_str().ok())
+    {
+        let sess = state
+            .store
+            .lookup_share_session(share_tok, Utc::now())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or((
+                StatusCode::UNAUTHORIZED,
+                "Share session expired or invalid".to_string(),
+            ))?;
+        if sess.patient_id != patient_id {
+            return Err((StatusCode::FORBIDDEN, "Share token patient mismatch".to_string()));
+        }
+        return Ok((
+            ActorRole::DoctorShareClinician {
+                share_id: sess.share_id.clone(),
+                clinician_name: sess.clinician_name,
+            },
+            PolicyMode::SharePolicy {
+                share_id: sess.share_id,
+                clinician_name: "Shared Viewer".to_string(),
+                include_sensitive: sess.include_sensitive,
+                include_unstructured_notes: sess.include_unstructured_notes,
+            },
+            true,
+        ));
+    }
+
+    if let Ok(claims) = require_clinician_jwt(state, headers) {
+        return Ok((
+            ActorRole::Clinician {
+                clinician_id: claims.sub,
+                display_name: claims.display_name,
+            },
+            PolicyMode::FullClinician,
+            false,
+        ));
+    }
+
+    let pclaims = require_patient_jwt(state, headers, patient_id).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Signed clinician/patient Bearer token or active share session required".to_string(),
+        )
+    })?;
+    Ok((
+        ActorRole::PatientOwner {
+            patient_id: pclaims.sub,
+        },
+        PolicyMode::FullPatientOwner,
+        true,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ChartQueryParams {
+    as_of: Option<String>,
+}
+
+async fn get_chart_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ChartQueryParams>,
+    headers: HeaderMap,
+) -> Result<Json<ChartViewResponse>, (StatusCode, String)> {
+    let now = Utc::now();
+    let (actor, policy, is_share) =
+        resolve_clinician_or_share_policy(&state, &id, &headers).await?;
+    let (raw, compile_time) = if let Some(as_of_s) = q.as_of {
+        let dt = DateTime::parse_from_rfc3339(&as_of_s)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid as_of timestamp: {}", e)))?
+            .with_timezone(&Utc);
+        let envs = state
+            .store
+            .fetch_envelopes_as_of(&id, dt)
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        (envs, dt)
+    } else {
+        let envs = state
+            .store
+            .fetch_patient_envelopes(&id)
+            .await
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        (envs, now)
+    };
+    let snap = authorize_snapshot(&id, actor.clone(), &policy, raw, &state.lexicon, compile_time)
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, compile_time);
+    let safety_findings = evaluate_chart_read_side(&chart, &state.lexicon, compile_time);
+    let proposals = if is_share {
+        Vec::new()
+    } else {
+        state
+            .store
+            .list_proposals_for_patient(&id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+
+    let (audit_actor_kind, audit_actor_id) = audit_actor_from_role(&actor);
+    state
+        .store
+        .append_audit_event(
+            &id,
+            audit_actor_kind,
+            &audit_actor_id,
+            if is_share {
+                "SHARE_CHART_READ"
+            } else {
+                "CLINICIAN_CHART_READ"
+            },
+            vec![format!("Patient/{}", id)],
+            &chart.safety_readset_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(ChartViewResponse {
+        chart,
+        safety_findings,
+        proposals,
+    }))
+}
+
+fn audit_actor_from_role(actor: &ActorRole) -> (&'static str, String) {
+    match actor {
+        ActorRole::Clinician { clinician_id, .. } => ("clinician", clinician_id.clone()),
+        ActorRole::DoctorShareClinician { share_id, .. } => ("clinician_share", share_id.clone()),
+        ActorRole::PatientOwner { patient_id } => ("patient_owner", patient_id.clone()),
+        ActorRole::ExternalMcpAgent { grant_id, .. } => ("mcp_agent", grant_id.clone()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportBundleReq {
+    bundle: Value,
+    source_system: Option<String>,
+    #[serde(rename = "trust_tier")]
+    _untrusted_trust_tier: Option<TrustTier>,
+}
+
+async fn import_bundle_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ImportBundleReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let user = require_patient_or_clinician_jwt(&state, &headers, &id)?;
+    let (derived_tier, actor_kind, actor_id, default_src) = match &user {
+        AuthenticatedUser::Clinician(c) => (
+            TrustTier::ClinicianVerifiedEhr,
+            "clinician",
+            c.sub.as_str(),
+            "clinician-import",
+        ),
+        AuthenticatedUser::Patient(p) => (
+            TrustTier::PatientSelfReported,
+            "patient_owner",
+            p.sub.as_str(),
+            "patient-import",
+        ),
+    };
+    let now = Utc::now();
+    let count = state
+        .store
+        .import_fhir_bundle(
+            &id,
+            &req.bundle,
+            req.source_system.as_deref().unwrap_or(default_src),
+            derived_tier,
+            now,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    state
+        .store
+        .append_audit_event(
+            &id,
+            actor_kind,
+            actor_id,
+            "FHIR_BUNDLE_IMPORT",
+            vec![format!("Patient/{}", id)],
+            &sha256_hex(req.bundle.to_string().as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "imported_count": count, "trust_tier": derived_tier })))
+}
+
+async fn export_bundle_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let user = require_patient_or_clinician_jwt(&state, &headers, &id)?;
+    let now = Utc::now();
+    let envs = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let refs: Vec<String> = envs
+        .iter()
+        .map(|e| format!("{}/{}", e.resource_type, e.resource_id))
+        .collect();
+    let entries: Vec<Value> = envs
+        .into_iter()
+        .map(|e| json!({ "resource": e.raw_json }))
+        .collect();
+    let bundle = json!({
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": entries
+    });
+    let (actor_kind, actor_id) = match &user {
+        AuthenticatedUser::Clinician(c) => ("clinician", c.sub.as_str()),
+        AuthenticatedUser::Patient(p) => ("patient_owner", p.sub.as_str()),
+    };
+    state
+        .store
+        .append_audit_event(
+            &id,
+            actor_kind,
+            actor_id,
+            "FHIR_BUNDLE_EXPORT",
+            refs,
+            &sha256_hex(bundle.to_string().as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(bundle))
+}
+
+async fn get_raw_resource_handler(
+    State(state): State<AppState>,
+    Path((id, rtype, rid)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<StoredResourceEnvelope>, (StatusCode, String)> {
+    let now = Utc::now();
+    let (actor, policy, _) = resolve_clinician_or_share_policy(&state, &id, &headers).await?;
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(&id, actor.clone(), &policy, raw, &state.lexicon, now)
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let env = snap
+        .envelopes()
+        .iter()
+        .find(|e| e.resource_type == rtype && e.resource_id == rid)
+        .cloned()
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "Resource not found or withheld by consent".to_string(),
+        ))?;
+    let (actor_kind, actor_id) = audit_actor_from_role(&actor);
+    state
+        .store
+        .append_audit_event(
+            &id,
+            actor_kind,
+            &actor_id,
+            "RAW_FHIR_RESOURCE_READ",
+            vec![format!("{}/{}", env.resource_type, env.resource_id)],
+            &env.content_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(env))
+}
+
+#[derive(Deserialize)]
+struct ClinicianQueryReq {
+    patient_id: String,
+    encounter_id: Option<String>,
+    query: String,
+}
+
+#[derive(Serialize)]
+struct ClinicianQueryResp {
+    workspace: WorkspaceResponse,
+    chart: CompiledChart,
+    safety_findings: SafetyReport,
+    created_proposals: Vec<ClinicalProposal>,
+}
+
+async fn clinician_query_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ClinicianQueryReq>,
+) -> Result<Json<ClinicianQueryResp>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let t0 = std::time::Instant::now();
+    let now = Utc::now();
+    let actor = ActorRole::Clinician {
+        clinician_id: claims.sub.clone(),
+        display_name: claims.display_name.clone(),
+    };
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&req.patient_id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(
+        &req.patient_id,
+        actor,
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let safety_findings = evaluate_chart_read_side(&chart, &state.lexicon, now);
+
+    let plan = state
+        .llm
+        .plan_clinician_response(&req.query, &chart, state.data_class)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    let direct_answer = verify_grounding(&plan.raw_narrative, &chart);
+
+    let mut created_proposals = Vec::new();
+    let mut created_ids = Vec::new();
+    if let Some(kind) = plan.proposed_draft {
+        let enc_id = req.encounter_id.unwrap_or_else(|| "enc-current".to_string());
+        let prop = create_proposal(&req.patient_id, &enc_id, kind, &chart, &state.lexicon, now);
+        state
+            .store
+            .save_proposal(&prop)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        created_ids.push(prop.proposal_id.clone());
+        created_proposals.push(prop);
+    }
+
+    let sev_label = created_proposals
+        .first()
+        .map(|p| format!("{:?}", p.safety_report.overall_severity).to_lowercase())
+        .unwrap_or_else(|| format!("{:?}", safety_findings.overall_severity).to_lowercase());
+    let _ = state.store.record_pilot_metric(
+        t0.elapsed().as_secs_f64() * 1000.0,
+        &sev_label,
+        None,
+        0,
+        now,
+    );
+
+    state
+        .store
+        .append_audit_event(
+            &req.patient_id,
+            "clinician",
+            &claims.sub,
+            "CLINICIAN_COPILOT_QUERY",
+            created_ids.clone(),
+            &chart.safety_readset_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(ClinicianQueryResp {
+        workspace: WorkspaceResponse {
+            direct_answer,
+            cards: plan.cards,
+            created_proposal_ids: created_ids,
+        },
+        chart,
+        safety_findings,
+        created_proposals,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateProposalReq {
+    patient_id: String,
+    encounter_id: Option<String>,
+    kind: ProposalKind,
+}
+
+async fn create_proposal_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateProposalReq>,
+) -> Result<Json<ClinicalProposal>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let now = Utc::now();
+    let clinician_id = claims.sub.clone();
+    let actor = ActorRole::Clinician {
+        clinician_id: claims.sub,
+        display_name: claims.display_name,
+    };
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&req.patient_id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(
+        &req.patient_id,
+        actor,
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let prop = create_proposal(
+        &req.patient_id,
+        req.encounter_id.as_deref().unwrap_or("enc-current"),
+        req.kind,
+        &chart,
+        &state.lexicon,
+        now,
+    );
+    state
+        .store
+        .save_proposal(&prop)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .store
+        .append_audit_event(
+            &req.patient_id,
+            "clinician",
+            &clinician_id,
+            "CLINICAL_PROPOSAL_CREATED",
+            vec![format!("Proposal/{}", prop.proposal_id)],
+            &prop.payload_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(prop))
+}
+
+async fn list_proposals_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(patient_id): Path<String>,
+) -> Result<Json<Vec<ClinicalProposal>>, (StatusCode, String)> {
+    let _claims = require_clinician_jwt(&state, &headers)?;
+    state
+        .store
+        .list_proposals_for_patient(&patient_id)
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct SignProposalApiReq {
+    #[serde(default, rename = "clinician_id")]
+    _untrusted_clinician_id: Option<String>,
+    #[serde(default, rename = "clinician_name")]
+    _untrusted_clinician_name: Option<String>,
+    sign_off: SignOffRequest,
+}
+
+async fn sign_proposal_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+    Json(req): Json<SignProposalApiReq>,
+) -> Result<Json<CommitOutcome>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let now = Utc::now();
+    // Critical invariant: human clinician capability is minted strictly from verified JWT claims
+    let clinician =
+        auth_mint_human_clinician_capability(&claims.sub, &claims.display_name, now)
+            .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+
+    let prop = state
+        .store
+        .get_proposal(&proposal_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            format!("Proposal {} not found", proposal_id),
+        ))?;
+
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&prop.patient_id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(
+        &prop.patient_id,
+        ActorRole::Clinician {
+            clinician_id: clinician.clinician_id().to_string(),
+            display_name: clinician.display_name().to_string(),
+        },
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let live_chart = compile_chart(&snap, &state.lexicon, now);
+
+    let outcome = sign_and_commit_proposal(
+        &state.store,
+        &prop,
+        &live_chart,
+        &clinician,
+        &req.sign_off,
+        &state.lexicon,
+        now,
+    )
+    .await
+    .map_err(|e| match e {
+        GateError::StaleReadSet => (StatusCode::CONFLICT, e.to_string()),
+        GateError::ConfirmationRequired | GateError::BlockOverrideRequired => {
+            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
+        GateError::AlreadyFinalized | GateError::ProposalExpired => {
+            (StatusCode::CONFLICT, e.to_string())
+        }
+        other => (StatusCode::BAD_REQUEST, other.to_string()),
+    })?;
+
+    Ok(Json(outcome))
+}
+
+#[derive(Deserialize)]
+struct PatientChatReq {
+    message: String,
+}
+
+async fn patient_chat_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<PatientChatReq>,
+) -> Result<Json<PatientCompanionResponse>, (StatusCode, String)> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    let now = Utc::now();
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(
+        &id,
+        ActorRole::PatientOwner {
+            patient_id: id.clone(),
+        },
+        &PolicyMode::FullPatientOwner,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let raw_reply = state
+        .llm
+        .answer_patient_question(&req.message, &chart, state.data_class)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "patient_owner",
+            &id,
+            "PATIENT_COMPANION_QUERY",
+            vec![format!("Patient/{}", id)],
+            &chart.safety_readset_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(build_patient_companion_response(
+        &req.message,
+        &raw_reply,
+        &chart,
+    )))
+}
+
+async fn list_grants_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ConsentGrant>>, (StatusCode, String)> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    state
+        .store
+        .list_grants_for_patient(&id)
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct CreateGrantReq {
+    client_name: String,
+    allowed_sensitivities: Option<Vec<SensitivityTag>>,
+    allow_unstructured_notes: Option<bool>,
+    allow_patient_observation_write: Option<bool>,
+    non_hipaa_disclosure_ack: bool,
+    ttl_hours: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct CreateGrantResp {
+    grant: ConsentGrant,
+    raw_bearer_token: String,
+}
+
+async fn create_grant_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<CreateGrantReq>,
+) -> Result<Json<CreateGrantResp>, (StatusCode, String)> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    if !req.non_hipaa_disclosure_ack {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Patient must acknowledge external non-HIPAA disclosure notice before minting MCP token.".to_string(),
+        ));
+    }
+    let ttl_hours = req.ttl_hours.unwrap_or(24);
+    if !(1..=720).contains(&ttl_hours) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "ttl_hours must be between 1 and 720".to_string(),
+        ));
+    }
+    let now = Utc::now();
+    let raw_token = format!("nx_pat_{}", Uuid::new_v4().simple());
+    let grant = ConsentGrant {
+        grant_id: format!("grant-{}", Uuid::new_v4()),
+        patient_id: id.clone(),
+        client_name: req.client_name,
+        token_sha256: sha256_hex(raw_token.as_bytes()),
+        allowed_categories: vec![
+            ResourceCategory::Demographics,
+            ResourceCategory::Allergy,
+            ResourceCategory::Medication,
+            ResourceCategory::Condition,
+            ResourceCategory::Observation,
+            ResourceCategory::Encounter,
+            ResourceCategory::Document,
+        ],
+        allowed_sensitivities: req.allowed_sensitivities.unwrap_or_default(),
+        allow_unstructured_notes: req.allow_unstructured_notes.unwrap_or(false),
+        allow_patient_observation_write: req.allow_patient_observation_write.unwrap_or(true),
+        non_hipaa_disclosure_ack_at: Some(now),
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(ttl_hours),
+        revoked_at: None,
+    };
+
+    state
+        .store
+        .save_consent_grant(&grant)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "patient_owner",
+            &id,
+            "CONSENT_GRANT_CREATED",
+            vec![format!("Grant/{}", grant.grant_id)],
+            &grant.token_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(CreateGrantResp {
+        grant,
+        raw_bearer_token: raw_token,
+    }))
+}
+
+async fn revoke_grant_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, grant_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    let now = Utc::now();
+    let revoked = state
+        .store
+        .revoke_grant(&id, &grant_id, now)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !revoked {
+        return Err((StatusCode::NOT_FOUND, "Grant not found".to_string()));
+    }
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "patient_owner",
+            &id,
+            "CONSENT_GRANT_REVOKED",
+            vec![format!("Grant/{}", grant_id)],
+            &sha256_hex(grant_id.as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "revoked": true, "grant_id": grant_id })))
+}
+
+#[derive(Serialize)]
+struct AuditResp {
+    chain_valid: bool,
+    chain_length: usize,
+    chain_error: Option<String>,
+    events: Vec<AuditEventRecord>,
+}
+
+async fn list_audit_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<AuditResp>, (StatusCode, String)> {
+    let _user = require_patient_or_clinician_jwt(&state, &headers, &id)?;
+    let events = state
+        .store
+        .list_audit_events(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (chain_valid, chain_length, chain_error) = match state.store.verify_audit_chain() {
+        Ok(n) => (true, n, None),
+        Err(err) => (false, events.len(), Some(err)),
+    };
+    Ok(Json(AuditResp {
+        chain_valid,
+        chain_length,
+        chain_error,
+        events,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateShareReq {
+    passcode: String,
+    include_sensitive: Option<bool>,
+    include_unstructured_notes: Option<bool>,
+    ttl_hours: Option<i64>,
+}
+
+async fn create_share_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<CreateShareReq>,
+) -> Result<Json<ShareLinkRecord>, (StatusCode, String)> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    let min_pass_len = if state.data_class == DataClass::LivePhi {
+        8
+    } else {
+        4
+    };
+    if req.passcode.trim().len() < min_pass_len {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Passcode must be at least {} characters", min_pass_len),
+        ));
+    }
+    let ttl_hours = req.ttl_hours.unwrap_or(12);
+    if !(1..=720).contains(&ttl_hours) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "ttl_hours must be between 1 and 720".to_string(),
+        ));
+    }
+    let now = Utc::now();
+    let rec = state
+        .store
+        .create_share_link(
+            &id,
+            req.passcode.trim(),
+            req.include_sensitive.unwrap_or(false),
+            req.include_unstructured_notes.unwrap_or(false),
+            now,
+            ttl_hours,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "patient_owner",
+            &id,
+            "DOCTOR_SHARE_CREATED",
+            vec![format!("ShareLink/{}", rec.share_id)],
+            &sha256_hex(rec.share_id.as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(rec))
+}
+
+async fn revoke_share_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, share_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    let now = Utc::now();
+    let revoked = state
+        .store
+        .revoke_share_link(&id, &share_id, now)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !revoked {
+        return Err((StatusCode::NOT_FOUND, "Share link not found".to_string()));
+    }
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "patient_owner",
+            &id,
+            "DOCTOR_SHARE_REVOKED",
+            vec![format!("ShareLink/{}", share_id)],
+            &sha256_hex(share_id.as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "revoked": true, "share_id": share_id })))
+}
+
+/// Inert metadata endpoint for Doctor Share Links — never leaks PHI on GET, sets no-referrer & no-store.
+async fn get_share_meta_handler(
+    State(state): State<AppState>,
+    Path(share_id): Path<String>,
+) -> Response {
+    let exists = state
+        .store
+        .get_share_link_meta(&share_id)
+        .ok()
+        .flatten()
+        .is_some_and(|r| r.revoked_at.is_none() && Utc::now() < r.expires_at);
+
+    let mut resp = Json(json!({
+        "share_id": share_id,
+        "active": exists,
+        "requires_passcode_post": true
+    }))
+    .into_response();
+    resp.headers_mut()
+        .insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    resp.headers_mut()
+        .insert("Cache-Control", HeaderValue::from_static("no-store"));
+    resp
+}
+
+#[derive(Deserialize)]
+struct RedeemShareReq {
+    passcode: String,
+    clinician_name: String,
+}
+
+async fn redeem_share_handler(
+    State(state): State<AppState>,
+    Path(share_id): Path<String>,
+    Json(req): Json<RedeemShareReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let now = Utc::now();
+    let sess = state
+        .store
+        .redeem_share_link(&share_id, req.passcode.trim(), &req.clinician_name, now)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((
+            StatusCode::UNAUTHORIZED,
+            "Invalid passcode or expired share link".to_string(),
+        ))?;
+
+    state
+        .store
+        .append_audit_event(
+            &sess.patient_id,
+            "clinician_share",
+            &sess.clinician_name,
+            "DOCTOR_SHARE_REDEEMED",
+            vec![format!("ShareLink/{}", sess.share_id)],
+            &sha256_hex(sess.share_id.as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(json!(sess)))
+}
+
+// ---- Phase 2-4 Endpoints: Clinician & Patient JWT, OAuth 2.1 PKCE, SMART, IPS, Validator, Ambient, Rails, Crypto-Shred, Pilot ----
+
+#[derive(Deserialize)]
+struct ClinicianLoginReq {
+    clinician_id: String,
+    passcode: String,
+}
+
+async fn clinician_login_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ClinicianLoginReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let cid = req.clinician_id.trim();
+    if cid.is_empty() || req.passcode.trim().is_empty() {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid clinician credentials".to_string()));
+    }
+    let acct = state
+        .store
+        .verify_user_account(cid, "clinician", req.passcode.trim())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid clinician credentials".to_string()))?;
+    let now = Utc::now();
+    let npi = acct.npi.unwrap_or_default();
+    let display_name = acct.display_name;
+    let token = issue_clinician_token(
+        &acct.user_id,
+        &display_name,
+        &npi,
+        "attending_physician",
+        &state.jwt_secret,
+        now,
+        12,
+    );
+    Ok(Json(json!({
+        "access_token": token,
+        "token_type": "Bearer",
+        "clinician_id": acct.user_id,
+        "display_name": display_name,
+        "npi": npi
+    })))
+}
+
+#[derive(Deserialize)]
+struct PatientLoginReq {
+    patient_id: String,
+    passcode: String,
+}
+
+async fn patient_login_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PatientLoginReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let pid = req.patient_id.trim();
+    if pid.is_empty() || req.passcode.trim().is_empty() {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid patient credentials".to_string()));
+    }
+    let acct = state
+        .store
+        .verify_user_account(pid, "patient", req.passcode.trim())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid patient credentials".to_string()))?;
+    let now = Utc::now();
+    let token = issue_patient_token(&acct.user_id, &acct.display_name, &state.jwt_secret, now, 12);
+    Ok(Json(json!({
+        "access_token": token,
+        "token_type": "Bearer",
+        "patient_id": acct.user_id,
+        "display_name": acct.display_name
+    })))
+}
+
+async fn demo_accounts_handler(State(state): State<AppState>) -> Json<Value> {
+    if state.data_class == DataClass::LivePhi {
+        return Json(json!({ "enabled": false, "clinicians": [], "patients": [] }));
+    }
+    let patients = state.store.list_patients().unwrap_or_default();
+    Json(json!({
+        "enabled": true,
+        "clinicians": [
+            { "clinician_id": "clinician-demo-1", "display_name": "Dr. Elena Rostova, MD", "npi": "1234567890" }
+        ],
+        "patients": patients.into_iter().map(|p| json!({
+            "patient_id": p.patient_id,
+            "display_name": p.display_name
+        })).collect::<Vec<_>>()
+    }))
+}
+
+async fn well_known_protected_resource_handler(State(state): State<AppState>) -> Json<Value> {
+    Json(oauth_protected_resource_metadata(&state.public_base_url))
+}
+
+async fn well_known_auth_server_handler(State(state): State<AppState>) -> Json<Value> {
+    Json(oauth_authorization_server_metadata(&state.public_base_url))
+}
+
+async fn oauth_authorize_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut req): Json<AuthorizePkceRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let bearer = extract_bearer(&headers).ok_or((
+        StatusCode::UNAUTHORIZED,
+        "Authenticated patient Bearer token required for /oauth/authorize".to_string(),
+    ))?;
+    let claims = verify_patient_token(bearer, &state.jwt_secret, Utc::now())
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
+    if !req.patient_id.trim().is_empty() && req.patient_id != claims.sub {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Cannot authorize OAuth grant for another patient".to_string(),
+        ));
+    }
+    req.patient_id = claims.sub;
+    let expected_aud = format!("{}/mcp/patient", state.public_base_url.trim_end_matches('/'));
+    let rec = issue_pkce_auth_code(&state.store, req, &expected_aud, Utc::now())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({
+        "code": rec.code,
+        "expires_at": rec.expires_at,
+        "resource": rec.resource_audience
+    })))
+}
+
+async fn oauth_token_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ExchangePkceTokenRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let tok = exchange_pkce_token(&state.store, req, Utc::now())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!(tok)))
+}
+
+#[derive(Deserialize)]
+struct SmartLaunchQuery {
+    iss: Option<String>,
+    launch: Option<String>,
+    client_id: Option<String>,
+}
+
+async fn smart_launch_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SmartLaunchQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let iss = q
+        .iss
+        .as_deref()
+        .unwrap_or("https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4");
+    let iss_allowed = iss.starts_with("https://fhir.epic.com/")
+        || iss.starts_with("https://fhir-myrecord.cerner.com/")
+        || iss.starts_with("https://api.medplum.com/")
+        || iss.starts_with("https://hfs.heliossoftware.com/")
+        || iss.starts_with("http://127.0.0.1")
+        || iss.starts_with("http://localhost")
+        || state
+            .remote_fhir
+            .as_ref()
+            .is_some_and(|rf| iss.starts_with(&rf.base_url));
+    if !iss_allowed {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Untrusted SMART iss issuer rejected".to_string(),
+        ));
+    }
+    let client_id = q.client_id.as_deref().unwrap_or("nextehr-sidecar-client");
+    let random_verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let challenge = compute_pkce_s256(&random_verifier);
+    let random_state = Uuid::new_v4().to_string();
+    let now = Utc::now();
+    state
+        .store
+        .save_smart_launch_state(&random_state, iss, &random_verifier, &claims.sub, now)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let auth_url = build_smart_launch_url(
+        "https://fhir.epic.com/interconnect-fhir-oauth/oauth2/authorize",
+        iss,
+        client_id,
+        &format!("{}/auth/smart/callback", state.public_base_url),
+        q.launch.as_deref(),
+        &challenge,
+        &random_state,
+    );
+    Ok(Json(json!({
+        "smart_launch_url": auth_url,
+        "iss": iss,
+        "client_id": client_id,
+        "state": random_state
+    })))
+}
+
+#[derive(Deserialize)]
+struct SmartCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+}
+
+async fn smart_callback_handler(
+    State(state): State<AppState>,
+    Query(q): Query<SmartCallbackQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let Some(code) = q.code.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Err((StatusCode::BAD_REQUEST, "Missing authorization code".to_string()));
+    };
+    let Some(st) = q.state.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Err((StatusCode::BAD_REQUEST, "Missing state parameter".to_string()));
+    };
+    let Some((iss, _verifier, clinician_id)) = state
+        .store
+        .consume_smart_launch_state(st, Utc::now())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Invalid, expired, or already-used SMART state".to_string(),
+        ));
+    };
+    Ok(Json(json!({
+        "status": "smart_callback_verified",
+        "code_present": !code.is_empty(),
+        "iss": iss,
+        "clinician_id": clinician_id,
+        "state": st
+    })))
+}
+
+#[derive(Deserialize)]
+struct IpsSummaryQuery {
+    pack: Option<String>,
+}
+
+async fn ips_summary_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<IpsSummaryQuery>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let now = Utc::now();
+    let (actor, policy, _) = resolve_clinician_or_share_policy(&state, &id, &headers).await?;
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(&id, actor.clone(), &policy, raw, &state.lexicon, now)
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let pack = CountryPack::from_str_param(q.pack.as_deref().unwrap_or("us_core"));
+    let bundle = generate_ips_bundle(&snap, &chart, pack);
+    let (actor_kind, actor_id) = audit_actor_from_role(&actor);
+    state
+        .store
+        .append_audit_event(
+            &id,
+            actor_kind,
+            &actor_id,
+            "IPS_SUMMARY_EXPORT",
+            vec![format!("Patient/{}", id)],
+            &sha256_hex(bundle.to_string().as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(bundle))
+}
+
+#[derive(Deserialize)]
+struct ImportIpsReq {
+    bundle: Value,
+    source_system: Option<String>,
+}
+
+async fn import_ips_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ImportIpsReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let user = require_patient_or_clinician_jwt(&state, &headers, &id)?;
+    let (derived_tier, actor_kind, actor_id, default_src) = match &user {
+        AuthenticatedUser::Clinician(c) => (
+            TrustTier::ClinicianVerifiedEhr,
+            "clinician",
+            c.sub.as_str(),
+            "clinician-ips-import",
+        ),
+        AuthenticatedUser::Patient(p) => (
+            TrustTier::PatientSelfReported,
+            "patient_owner",
+            p.sub.as_str(),
+            "ips-import",
+        ),
+    };
+    let resources = extract_ips_entries(&req.bundle)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let now = Utc::now();
+    let src = req.source_system.as_deref().unwrap_or(default_src);
+    let wrapped_bundle = json!({
+        "resourceType": "Bundle",
+        "entry": resources
+            .into_iter()
+            .map(|r| json!({ "resource": r }))
+            .collect::<Vec<_>>()
+    });
+    let imported = state
+        .store
+        .import_fhir_bundle(&id, &wrapped_bundle, src, derived_tier, now)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    state
+        .store
+        .append_audit_event(
+            &id,
+            actor_kind,
+            actor_id,
+            "IPS_BUNDLE_IMPORT",
+            vec![format!("Patient/{}", id)],
+            &sha256_hex(req.bundle.to_string().as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({ "imported_ips_resources": imported, "trust_tier": derived_tier })))
+}
+
+async fn validate_fhir_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(raw): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _user = require_authenticated_user(&state, &headers)?;
+    Ok(Json(json!(validate_us_core_resource(&raw))))
+}
+
+async fn remote_fhir_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _claims = require_clinician_jwt(&state, &headers)?;
+    if let Some(rf) = &state.remote_fhir {
+        Ok(Json(json!({
+            "configured": true,
+            "vendor": rf.vendor.as_str(),
+            "base_url": rf.base_url,
+            "capabilities": rf.vendor.capabilities()
+        })))
+    } else {
+        Ok(Json(json!({
+            "configured": false
+        })))
+    }
+}
+
+async fn remote_fhir_sync_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Some(rf) = &state.remote_fhir else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "NEXTEHR_FHIR_BASE_URL not configured".to_string(),
+        ));
+    };
+    let now = Utc::now();
+    let envs = rf
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let mut refs = Vec::new();
+    for env in &envs {
+        state
+            .store
+            .upsert_envelope(env)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        refs.push(format!("{}/{}", env.resource_type, env.resource_id));
+    }
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "clinician",
+            &claims.sub,
+            "REMOTE_FHIR_SYNC",
+            refs.clone(),
+            &sha256_hex(refs.join(",").as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "synced_count": envs.len(),
+        "vendor": rf.vendor.as_str(),
+        "patient_id": id,
+        "resource_refs": refs
+    })))
+}
+
+async fn remote_fhir_commit_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+    Json(req): Json<SignProposalApiReq>,
+) -> Result<Json<CommitOutcome>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Some(rf) = &state.remote_fhir else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "NEXTEHR_FHIR_BASE_URL not configured".to_string(),
+        ));
+    };
+    let now = Utc::now();
+    let clinician =
+        auth_mint_human_clinician_capability(&claims.sub, &claims.display_name, now)
+            .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+    let mut prop = state
+        .store
+        .get_proposal(&proposal_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            format!("Proposal {} not found", proposal_id),
+        ))?;
+
+    let claim_intent_id = format!("claim-{}", Uuid::new_v4());
+    let claimed = state
+        .store
+        .claim_proposal_for_remote_commit(&proposal_id, &claim_intent_id, now)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !claimed {
+        return Err((
+            StatusCode::CONFLICT,
+            "Proposal is already claimed, in-flight, or finalized".to_string(),
+        ));
+    }
+
+    let live_raw = match rf.fetch_patient_envelopes(&prop.patient_id).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = state.store.release_remote_commit_claim(&proposal_id);
+            return Err((StatusCode::BAD_GATEWAY, e.to_string()));
+        }
+    };
+    let snap = match authorize_snapshot(
+        &prop.patient_id,
+        ActorRole::Clinician {
+            clinician_id: clinician.clinician_id().to_string(),
+            display_name: clinician.display_name().to_string(),
+        },
+        &PolicyMode::FullClinician,
+        live_raw,
+        &state.lexicon,
+        now,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = state.store.release_remote_commit_claim(&proposal_id);
+            return Err((StatusCode::FORBIDDEN, e.to_string()));
+        }
+    };
+    let live_chart = compile_chart(&snap, &state.lexicon, now);
+
+    let outcome = match sign_and_commit_proposal(
+        rf,
+        &prop,
+        &live_chart,
+        &clinician,
+        &req.sign_off,
+        &state.lexicon,
+        now,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = state.store.release_remote_commit_claim(&proposal_id);
+            return Err(match e {
+                GateError::StaleReadSet => (StatusCode::CONFLICT, e.to_string()),
+                GateError::ConfirmationRequired | GateError::BlockOverrideRequired => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+                }
+                GateError::AlreadyFinalized | GateError::ProposalExpired => {
+                    (StatusCode::CONFLICT, e.to_string())
+                }
+                other => (StatusCode::BAD_REQUEST, other.to_string()),
+            });
+        }
+    };
+
+    if matches!(
+        outcome,
+        CommitOutcome::CommittedAtomic { .. } | CommitOutcome::PendedEhrDraft { .. }
+    ) {
+        let _ = state
+            .store
+            .finalize_remote_commit_claim(&proposal_id, "COMMITTED");
+        prop.status = ProposalStatus::Committed;
+        prop.commit_outcome = Some(outcome.clone());
+        prop.signed_by_clinician_id = Some(claims.sub.clone());
+        prop.signed_by_name = Some(claims.display_name.clone());
+        prop.override_rationale = req.sign_off.override_rationale.clone();
+        prop.override_comment = req.sign_off.override_comment.clone();
+        state
+            .store
+            .save_proposal(&prop)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    } else {
+        let _ = state
+            .store
+            .finalize_remote_commit_claim(&proposal_id, "UNKNOWN_OUTCOME");
+    }
+
+    state
+        .store
+        .append_audit_event(
+            &prop.patient_id,
+            "clinician",
+            &claims.sub,
+            "REMOTE_FHIR_PROPOSAL_COMMIT",
+            vec![format!("Proposal/{}", prop.proposal_id)],
+            &prop.payload_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(outcome))
+}
+
+#[derive(Deserialize)]
+struct AmbientExtractReq {
+    patient_id: String,
+    transcript: String,
+}
+
+async fn ambient_extract_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AmbientExtractReq>,
+) -> Result<Json<AmbientExtraction>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let now = Utc::now();
+    let clinician_id = claims.sub.clone();
+    let actor = ActorRole::Clinician {
+        clinician_id: claims.sub,
+        display_name: claims.display_name,
+    };
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&req.patient_id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(
+        &req.patient_id,
+        actor,
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    state
+        .store
+        .append_audit_event(
+            &req.patient_id,
+            "clinician",
+            &clinician_id,
+            "AMBIENT_EXTRACTION_RUN",
+            vec![format!("Patient/{}", req.patient_id)],
+            &sha256_hex(req.transcript.as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(extract_ambient_encounter(
+        &req.transcript,
+        &chart.safety_banner.patient_name,
+        &state.lexicon,
+    )))
+}
+
+#[derive(Deserialize)]
+struct TransmitErxReq {
+    proposal_id: String,
+    pharmacy_ncpdp: String,
+}
+
+async fn transmit_erx_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TransmitErxReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    if req.pharmacy_ncpdp.trim().len() < 7 || !req.pharmacy_ncpdp.trim().chars().all(|c| c.is_ascii_digit()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid pharmacy NCPDP identifier (expected 7+ numeric digits)".to_string(),
+        ));
+    }
+    let prop = state
+        .store
+        .get_proposal(&req.proposal_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "Proposal not found".to_string()))?;
+    let now = Utc::now();
+
+    let claimed = state
+        .store
+        .claim_erx_transmission(&req.proposal_id, req.pharmacy_ncpdp.trim(), now)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !claimed {
+        return Err((
+            StatusCode::CONFLICT,
+            "eRx order already transmitted or in flight (replay rejected)".to_string(),
+        ));
+    }
+
+    let res = match state
+        .erx_rail
+        .transmit_signed_order(&prop, req.pharmacy_ncpdp.trim(), now)
+        .await
+    {
+        Ok(r) => {
+            state
+                .store
+                .finalize_erx_transmission(&req.proposal_id, &r.external_rx_id, &r.status, now)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            r
+        }
+        Err(e) => {
+            let _ = state.store.release_erx_transmission(&req.proposal_id);
+            return Err(match e {
+                RailError::UnsignedProposalRejected(_) => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+                }
+                other => (StatusCode::BAD_REQUEST, other.to_string()),
+            });
+        }
+    };
+
+    state
+        .store
+        .append_audit_event(
+            &prop.patient_id,
+            "clinician",
+            &claims.sub,
+            "ERX_ORDER_TRANSMITTED",
+            vec![format!("Proposal/{}", prop.proposal_id)],
+            &prop.payload_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(res)))
+}
+
+#[derive(Deserialize)]
+struct SubmitLabOrderReq {
+    patient_id: String,
+    loinc_panels: Vec<String>,
+    ordering_clinician: Option<String>,
+}
+
+async fn submit_lab_order_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SubmitLabOrderReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let now = Utc::now();
+    let res = state
+        .lab_rail
+        .submit_lab_order(
+            &req.patient_id,
+            req.loinc_panels.clone(),
+            req.ordering_clinician.as_deref().unwrap_or(&claims.display_name),
+            now,
+        )
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    state
+        .store
+        .append_audit_event(
+            &req.patient_id,
+            "clinician",
+            &claims.sub,
+            "LAB_ORDER_SUBMITTED",
+            vec![format!("LabOrder/{}", res.order_id)],
+            &sha256_hex(req.loinc_panels.join(",").as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(res)))
+}
+
+async fn pull_external_records_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let user = require_patient_or_clinician_jwt(&state, &headers, &id)?;
+    let (actor_kind, actor_id) = match &user {
+        AuthenticatedUser::Clinician(c) => ("clinician", c.sub.as_str()),
+        AuthenticatedUser::Patient(p) => ("patient_owner", p.sub.as_str()),
+    };
+    let now = Utc::now();
+    let pulled = if let Some(rf) = &state.remote_fhir {
+        rf.fetch_patient_envelopes(&id)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+    } else if state.data_class == DataClass::LivePhi {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Live HIE/FHIR pull adapter not configured in live_phi mode".to_string(),
+        ));
+    } else {
+        state
+            .hie_rail
+            .pull_external_records(&id, now)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?
+    };
+    let mut refs = Vec::new();
+    for env in &pulled {
+        state
+            .store
+            .upsert_envelope(env)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        refs.push(format!("{}/{}", env.resource_type, env.resource_id));
+    }
+    state
+        .store
+        .append_audit_event(
+            &id,
+            actor_kind,
+            actor_id,
+            "HIE_EXTERNAL_RECORDS_PULLED",
+            refs.clone(),
+            &sha256_hex(refs.join(",").as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "pulled_count": pulled.len(),
+        "resource_refs": refs
+    })))
+}
+
+async fn shred_patient_vault_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    let now = Utc::now();
+    state
+        .store
+        .shred_patient_vault(&id, now)
+        .map_err(|e| match e {
+            StoreError::PatientNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        })?;
+    Ok(Json(json!({
+        "shredded": true,
+        "patient_id": id,
+        "audit_chain_preserved": state.store.verify_audit_chain().is_ok()
+    })))
+}
+
+async fn audit_anchor_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _claims = require_clinician_jwt(&state, &headers)?;
+    state
+        .store
+        .export_audit_anchor(Utc::now())
+        .map(|a| Json(json!(a)))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn pilot_dashboard_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _claims = require_clinician_jwt(&state, &headers)?;
+    pilot::dashboard(&state.store)
+        .map(|d| Json(json!(d)))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn pilot_feedback_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut req): Json<SubmitPilotFeedbackReq>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    req.clinician_id = claims.sub;
+    pilot::save_feedback(&state.store, req)
+        .map(|r| Json(json!(r)))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}

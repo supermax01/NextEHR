@@ -1,0 +1,13 @@
+target/
+frontend/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.pem
+*.key
+.env
+.env.*
+.git/
+docs/
+.DS_Store

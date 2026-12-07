@@ -1,0 +1,1256 @@
+use crate::fhir::SensitivityTag;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrugClass {
+    Penicillin,
+    Cephalosporin,
+    Carbapenem,
+    SulfonamideAntibiotic,
+    Macrolide,
+    VitaminKAntagonist,
+    Doac,
+    Antiplatelet,
+    Nsaid,
+    Biguanide,
+    AceInhibitor,
+    Arb,
+    Arni,
+    PotassiumSparingDiuretic,
+    PotassiumSupplement,
+    Ssri,
+    MaoInhibitor,
+    OpioidAnalgesic,
+    OpioidPartialAgonistSud,
+    OpioidAntagonist,
+    AtypicalAntipsychotic,
+    AntiretroviralPrep,
+    Gabapentinoid,
+    Glycopeptide,
+    BetaBlocker,
+    NonSelectiveBetaBlocker,
+    Statin,
+    LoopDiuretic,
+    Sglt2Inhibitor,
+    Fluoroquinolone,
+    Aminoglycoside,
+    CardiacGlycoside,
+    Antiarrhythmic,
+    MoodStabilizerLithium,
+    Sulfonylurea,
+    Benzodiazepine,
+    XanthineOxidaseInhibitor,
+    Antimetabolite,
+    ThiazideDiuretic,
+    CalciumChannelBlocker,
+    ProtonPumpInhibitor,
+    Insulin,
+}
+
+/// Beta-lactam R1 side-chain homology groups for true clinical cross-reactivity
+/// instead of blanket cephalosporin alert fatigue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BetaLactamR1Group {
+    BenzylPenicillinCore,
+    AminoPenicillinR1, // Amoxicillin, Ampicillin <-> Cephalexin, Cefadroxil
+    UreidoPenicillinR1,
+    CefazolinR1,
+    ThirdGenMethoxyiminoR1, // Ceftriaxone, Cefotaxime (low/negligible penicillin cross-reactivity)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenalClearanceRule {
+    None,
+    MetforminEgfr {
+        block_egfr_lt: u32,
+        warn_egfr_lt: u32,
+    },
+    CrClAdjusted {
+        warn_crcl_lt: u32,
+        block_crcl_lt: u32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DrugEntry {
+    pub rxnorm: &'static str,
+    pub generic_name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub classes: &'static [DrugClass],
+    pub beta_lactam_r1: Option<BetaLactamR1Group>,
+    pub max_daily_dose_mg: Option<f64>,
+    pub renal_rule: RenalClearanceRule,
+    pub high_interaction_risk: bool,
+    pub inferred_sensitivity: Option<SensitivityTag>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalyteKind {
+    Creatinine,
+    Egfr,
+    Hba1c,
+    Potassium,
+    Inr,
+    Glucose,
+    Weight,
+    SystolicBp,
+    DiastolicBp,
+    HivViralLoad,
+    BetaHcg,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LoincAnalyte {
+    pub loinc: &'static str,
+    pub display: &'static str,
+    pub kind: AnalyteKind,
+    pub canonical_unit: &'static str,
+    /// Molar mass in g/mol when converting between mg/dL (or g/dL) and mmol/L (or umol/L).
+    pub molar_mass_g_per_mol: Option<f64>,
+    pub ref_low: Option<f64>,
+    pub ref_high: Option<f64>,
+    pub inferred_sensitivity: Option<SensitivityTag>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClinicalLexicon {
+    pub drugs: &'static [DrugEntry],
+    pub analytes: &'static [LoincAnalyte],
+}
+
+impl Default for ClinicalLexicon {
+    fn default() -> Self {
+        Self {
+            drugs: DRUG_TABLE,
+            analytes: LOINC_TABLE,
+        }
+    }
+}
+
+impl ClinicalLexicon {
+    pub fn matches_term(haystack_lower: &str, needle_lower: &str) -> bool {
+        if needle_lower.is_empty() {
+            return false;
+        }
+        let mut search_from = 0usize;
+        while let Some(rel) = haystack_lower[search_from..].find(needle_lower) {
+            let start = search_from + rel;
+            let end = start + needle_lower.len();
+            let left_ok = start == 0
+                || !haystack_lower[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let right_ok = end == haystack_lower.len()
+                || !haystack_lower[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if left_ok && right_ok {
+                return true;
+            }
+            let step = haystack_lower[start..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+            search_from = start + step;
+        }
+        false
+    }
+
+    pub fn lookup_drug(&self, rxnorm: Option<&str>, text: &str) -> Option<&'static DrugEntry> {
+        if let Some(code) = rxnorm {
+            let trimmed = code.trim();
+            if !trimmed.is_empty()
+                && let Some(entry) = self.drugs.iter().find(|d| d.rxnorm == trimmed)
+            {
+                return Some(entry);
+            }
+        }
+        let lower = text.to_lowercase();
+        self.drugs.iter().find(|d| {
+            Self::matches_term(&lower, d.generic_name)
+                || d.aliases.iter().any(|alias| Self::matches_term(&lower, alias))
+        })
+    }
+
+    /// Returns all inferred sensitivity tags for sensitive medications mentioned in free text.
+    pub fn inferred_sensitivities_in_text(&self, text: &str) -> Vec<crate::fhir::SensitivityTag> {
+        let lower = text.to_lowercase();
+        self.drugs
+            .iter()
+            .filter_map(|d| {
+                let tag = d.inferred_sensitivity?;
+                if Self::matches_term(&lower, d.generic_name)
+                    || d.aliases.iter().any(|alias| Self::matches_term(&lower, alias))
+                {
+                    Some(tag)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn lookup_analyte(&self, loinc: Option<&str>, text: &str) -> Option<&'static LoincAnalyte> {
+        if let Some(code) = loinc {
+            let trimmed = code.trim();
+            if !trimmed.is_empty()
+                && let Some(entry) = self.analytes.iter().find(|a| a.loinc == trimmed)
+            {
+                return Some(entry);
+            }
+        }
+        let lower = text.to_lowercase();
+        self.analytes
+            .iter()
+            .find(|a| Self::matches_term(&lower, &a.display.to_lowercase()))
+    }
+
+    /// Converts numeric lab/vital measurements into the analyte's canonical UCUM unit
+    /// using analyte-specific molar mass when converting mass <-> molar concentrations.
+    pub fn normalize_quantity(
+        &self,
+        analyte: &LoincAnalyte,
+        value: f64,
+        raw_unit: &str,
+    ) -> Option<(f64, String)> {
+        let u = raw_unit.trim();
+        if u.eq_ignore_ascii_case(analyte.canonical_unit)
+            || (analyte.canonical_unit == "%" && (u == "%" || u.eq_ignore_ascii_case("percent")))
+        {
+            return Some((round2(value), analyte.canonical_unit.to_string()));
+        }
+
+        match (analyte.kind, analyte.molar_mass_g_per_mol) {
+            // Creatinine canonical: mg/dL. 1 mg/dL = 10 mg/L = (10 / 113.12) mmol/L = 88.40 umol/L
+            (AnalyteKind::Creatinine, Some(mm)) => {
+                if u.eq_ignore_ascii_case("umol/L") || u.eq_ignore_ascii_case("µmol/L") {
+                    let mg_dl = (value / 1000.0) * mm / 10.0;
+                    Some((round2(mg_dl), "mg/dL".to_string()))
+                } else if u.eq_ignore_ascii_case("mmol/L") {
+                    let mg_dl = value * mm / 10.0;
+                    Some((round2(mg_dl), "mg/dL".to_string()))
+                } else {
+                    None
+                }
+            }
+            // Glucose canonical: mg/dL
+            (AnalyteKind::Glucose, Some(mm)) => {
+                if u.eq_ignore_ascii_case("mmol/L") {
+                    let mg_dl = value * mm / 10.0;
+                    Some((round2(mg_dl), "mg/dL".to_string()))
+                } else {
+                    None
+                }
+            }
+            // Potassium canonical: mmol/L (equivalent to mEq/L for univalent K+)
+            (AnalyteKind::Potassium, _) => {
+                if u.eq_ignore_ascii_case("mEq/L") || u.eq_ignore_ascii_case("meq/l") {
+                    Some((round2(value), "mmol/L".to_string()))
+                } else {
+                    None
+                }
+            }
+            // Weight canonical: kg
+            (AnalyteKind::Weight, _) => {
+                if u.eq_ignore_ascii_case("[lb_av]")
+                    || u.eq_ignore_ascii_case("lb")
+                    || u.eq_ignore_ascii_case("lbs")
+                {
+                    Some((round2(value * 0.45359237), "kg".to_string()))
+                } else if u.eq_ignore_ascii_case("g") {
+                    Some((round2(value / 1000.0), "kg".to_string()))
+                } else {
+                    None
+                }
+            }
+            // eGFR variants (require indexed /1.73m2 UCUM representation)
+            (AnalyteKind::Egfr, _) => {
+                let norm = u.trim().to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "ml/min/1.73m2" | "ml/min/1.73 m2" | "ml/min/{1.73_m2}"
+                ) {
+                    Some((round2(value), "mL/min/1.73m2".to_string()))
+                } else {
+                    None
+                }
+            }
+            (AnalyteKind::Inr, _) if u.is_empty() || u == "{INR}" || u == "1" => {
+                Some((round2(value), "{INR}".to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiologicalSex {
+    Female,
+    Male,
+}
+
+/// Race-free CKD-EPI 2021 creatinine-based eGFR equation (mL/min/1.73m²).
+/// Used for BSA-indexed rules such as Metformin initiation/contraindication.
+pub fn calc_egfr_ckd_epi_2021(scr_mg_dl: f64, age_years: f64, sex: BiologicalSex) -> Option<f64> {
+    if scr_mg_dl <= 0.0 || age_years <= 0.0 {
+        return None;
+    }
+    let (kappa, alpha, sex_factor) = match sex {
+        BiologicalSex::Female => (0.7, -0.241, 1.012),
+        BiologicalSex::Male => (0.9, -0.302, 1.0),
+    };
+    let ratio = scr_mg_dl / kappa;
+    let min_part = ratio.min(1.0).powf(alpha);
+    let max_part = ratio.max(1.0).powf(-1.200);
+    let age_part = 0.9938_f64.powf(age_years);
+    Some(round2(142.0 * min_part * max_part * age_part * sex_factor))
+}
+
+/// Unindexed Cockcroft-Gault Creatinine Clearance (mL/min).
+/// Required for DOACs (Apixaban/Rivaroxaban) and renally cleared antibiotics (Vancomycin)
+/// where FDA drug labels use CrCl rather than BSA-indexed eGFR.
+pub fn calc_crcl_cockcroft_gault(
+    scr_mg_dl: f64,
+    age_years: f64,
+    weight_kg: f64,
+    sex: BiologicalSex,
+) -> Option<f64> {
+    if scr_mg_dl <= 0.0 || age_years <= 0.0 || weight_kg <= 0.0 {
+        return None;
+    }
+    let sex_factor = match sex {
+        BiologicalSex::Female => 0.85,
+        BiologicalSex::Male => 1.0,
+    };
+    let crcl = ((140.0 - age_years) * weight_kg / (72.0 * scr_mg_dl)) * sex_factor;
+    Some(round2(crcl))
+}
+
+static DRUG_TABLE: &[DrugEntry] = &[
+    DrugEntry {
+        rxnorm: "7980",
+        generic_name: "penicillin",
+        aliases: &["penicillin g", "penicillin v", "pcn"],
+        classes: &[DrugClass::Penicillin],
+        beta_lactam_r1: Some(BetaLactamR1Group::BenzylPenicillinCore),
+        max_daily_dose_mg: Some(24000.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "723",
+        generic_name: "amoxicillin",
+        aliases: &["augmentin", "amoxil", "amoxicillin-clavulanate"],
+        classes: &[DrugClass::Penicillin],
+        beta_lactam_r1: Some(BetaLactamR1Group::AminoPenicillinR1),
+        max_daily_dose_mg: Some(3000.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 10,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "733",
+        generic_name: "ampicillin",
+        aliases: &["unasyn"],
+        classes: &[DrugClass::Penicillin],
+        beta_lactam_r1: Some(BetaLactamR1Group::AminoPenicillinR1),
+        max_daily_dose_mg: Some(12000.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 10,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "8339",
+        generic_name: "piperacillin",
+        aliases: &["zosyn", "piperacillin-tazobactam", "piperacillin tazobactam"],
+        classes: &[DrugClass::Penicillin],
+        beta_lactam_r1: Some(BetaLactamR1Group::UreidoPenicillinR1),
+        max_daily_dose_mg: Some(18000.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 40,
+            block_crcl_lt: 10,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "2231",
+        generic_name: "cephalexin",
+        aliases: &["keflex"],
+        classes: &[DrugClass::Cephalosporin],
+        beta_lactam_r1: Some(BetaLactamR1Group::AminoPenicillinR1),
+        max_daily_dose_mg: Some(4000.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 10,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "2193",
+        generic_name: "ceftriaxone",
+        aliases: &["rocephin"],
+        classes: &[DrugClass::Cephalosporin],
+        beta_lactam_r1: Some(BetaLactamR1Group::ThirdGenMethoxyiminoR1),
+        max_daily_dose_mg: Some(4000.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "18631",
+        generic_name: "azithromycin",
+        aliases: &["zithromax", "z-pak"],
+        classes: &[DrugClass::Macrolide],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(500.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "11289",
+        generic_name: "warfarin",
+        aliases: &["coumadin", "jantoven"],
+        classes: &[DrugClass::VitaminKAntagonist],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(15.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "1364430",
+        generic_name: "apixaban",
+        aliases: &["eliquis"],
+        classes: &[DrugClass::Doac],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(20.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "1114195",
+        generic_name: "rivaroxaban",
+        aliases: &["xarelto"],
+        classes: &[DrugClass::Doac],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(30.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "5640",
+        generic_name: "ibuprofen",
+        aliases: &["advil", "motrin"],
+        classes: &[DrugClass::Nsaid],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(3200.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 30,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "7258",
+        generic_name: "naproxen",
+        aliases: &["aleve", "naprosyn"],
+        classes: &[DrugClass::Nsaid],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(1500.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 30,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "35827",
+        generic_name: "ketorolac",
+        aliases: &["toradol"],
+        classes: &[DrugClass::Nsaid],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(40.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 30,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "1191",
+        generic_name: "aspirin",
+        aliases: &["asa", "ecotrin"],
+        classes: &[DrugClass::Antiplatelet],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(4000.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "6809",
+        generic_name: "metformin",
+        aliases: &["glucophage", "metformin er"],
+        classes: &[DrugClass::Biguanide],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(2550.0),
+        renal_rule: RenalClearanceRule::MetforminEgfr {
+            block_egfr_lt: 30,
+            warn_egfr_lt: 45,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "29046",
+        generic_name: "lisinopril",
+        aliases: &["prinivil", "zestril"],
+        classes: &[DrugClass::AceInhibitor],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(40.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 10,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "52175",
+        generic_name: "losartan",
+        aliases: &["cozaar"],
+        classes: &[DrugClass::Arb],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(100.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "1656340",
+        generic_name: "sacubitril-valsartan",
+        aliases: &["entresto", "sacubitril", "sacubitril / valsartan"],
+        classes: &[DrugClass::Arni],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(400.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "69749",
+        generic_name: "valsartan",
+        aliases: &["diovan"],
+        classes: &[DrugClass::Arb],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(320.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 0,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "9997",
+        generic_name: "spironolactone",
+        aliases: &["aldactone"],
+        classes: &[DrugClass::PotassiumSparingDiuretic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(200.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 30,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "8591",
+        generic_name: "potassium chloride",
+        aliases: &["k-dur", "klor-con"],
+        classes: &[DrugClass::PotassiumSupplement],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(8000.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 45,
+            block_crcl_lt: 20,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "10831",
+        generic_name: "sulfamethoxazole-trimethoprim",
+        aliases: &["bactrim", "septra", "tmp-smx", "sulfamethoxazole", "sulfonamides"],
+        classes: &[DrugClass::SulfonamideAntibiotic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(3200.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "36437",
+        generic_name: "sertraline",
+        aliases: &["zoloft"],
+        classes: &[DrugClass::Ssri],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(200.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+    },
+    DrugEntry {
+        rxnorm: "10689",
+        generic_name: "tramadol",
+        aliases: &["ultram"],
+        classes: &[DrugClass::OpioidAnalgesic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(400.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "8123",
+        generic_name: "phenelzine",
+        aliases: &["nardil"],
+        classes: &[DrugClass::MaoInhibitor],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(90.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+    },
+    DrugEntry {
+        rxnorm: "25480",
+        generic_name: "gabapentin",
+        aliases: &["neurontin"],
+        classes: &[DrugClass::Gabapentinoid],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(3600.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "11124",
+        generic_name: "vancomycin",
+        aliases: &["vancocin"],
+        classes: &[DrugClass::Glycopeptide],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(4000.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "1819",
+        generic_name: "buprenorphine",
+        aliases: &["suboxone", "subutex", "buprenorphine-naloxone"],
+        classes: &[DrugClass::OpioidPartialAgonistSud],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(24.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::SubstanceUsePart2),
+    },
+    DrugEntry {
+        rxnorm: "7804",
+        generic_name: "oxycodone",
+        aliases: &["roxicodone", "percocet", "oxycontin"],
+        classes: &[DrugClass::OpioidAnalgesic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(120.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "476556",
+        generic_name: "emtricitabine-tenofovir",
+        aliases: &["truvada", "descovy"],
+        classes: &[DrugClass::AntiretroviralPrep],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(500.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 30,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: Some(SensitivityTag::HivSti),
+    },
+    DrugEntry {
+        rxnorm: "6918",
+        generic_name: "metoprolol",
+        aliases: &["toprol", "lopressor"],
+        classes: &[DrugClass::BetaBlocker],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(400.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "83367",
+        generic_name: "atorvastatin",
+        aliases: &["lipitor"],
+        classes: &[DrugClass::Statin],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(80.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "1545653",
+        generic_name: "empagliflozin",
+        aliases: &["jardiance"],
+        classes: &[DrugClass::Sglt2Inhibitor],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(25.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 20,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "2551",
+        generic_name: "ciprofloxacin",
+        aliases: &["cipro"],
+        classes: &[DrugClass::Fluoroquinolone],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(1500.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "82122",
+        generic_name: "levofloxacin",
+        aliases: &["levaquin"],
+        classes: &[DrugClass::Fluoroquinolone],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(750.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 20,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "21212",
+        generic_name: "clarithromycin",
+        aliases: &["biaxin"],
+        classes: &[DrugClass::Macrolide],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(1000.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 10,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "4413",
+        generic_name: "gentamicin",
+        aliases: &["garamycin"],
+        classes: &[DrugClass::Aminoglycoside],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(600.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 20,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "3407",
+        generic_name: "digoxin",
+        aliases: &["lanoxin"],
+        classes: &[DrugClass::CardiacGlycoside],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(0.5),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "703",
+        generic_name: "amiodarone",
+        aliases: &["cordarone", "pacerone"],
+        classes: &[DrugClass::Antiarrhythmic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(1200.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "6448",
+        generic_name: "lithium",
+        aliases: &["lithobid", "eskalith"],
+        classes: &[DrugClass::MoodStabilizerLithium],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(1800.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 30,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+    },
+    DrugEntry {
+        rxnorm: "1037042",
+        generic_name: "dabigatran",
+        aliases: &["pradaxa"],
+        classes: &[DrugClass::Doac],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(300.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 30,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "4815",
+        generic_name: "glyburide",
+        aliases: &["diabeta", "micronase"],
+        classes: &[DrugClass::Sulfonylurea],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(20.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 30,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "4821",
+        generic_name: "glipizide",
+        aliases: &["glucotrol"],
+        classes: &[DrugClass::Sulfonylurea],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(40.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "6470",
+        generic_name: "lorazepam",
+        aliases: &["ativan"],
+        classes: &[DrugClass::Benzodiazepine],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(10.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+    },
+    DrugEntry {
+        rxnorm: "596",
+        generic_name: "alprazolam",
+        aliases: &["xanax"],
+        classes: &[DrugClass::Benzodiazepine],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(10.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+    },
+    DrugEntry {
+        rxnorm: "7052",
+        generic_name: "morphine",
+        aliases: &["ms contin"],
+        classes: &[DrugClass::OpioidAnalgesic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(200.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "3423",
+        generic_name: "hydromorphone",
+        aliases: &["dilaudid"],
+        classes: &[DrugClass::OpioidAnalgesic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(64.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "519",
+        generic_name: "allopurinol",
+        aliases: &["zyloprim"],
+        classes: &[DrugClass::XanthineOxidaseInhibitor],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(800.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 10,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "1256",
+        generic_name: "azathioprine",
+        aliases: &["imuran"],
+        classes: &[DrugClass::Antimetabolite],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(250.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 10,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "6851",
+        generic_name: "methotrexate",
+        aliases: &["trexall", "mtx"],
+        classes: &[DrugClass::Antimetabolite],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(30.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 60,
+            block_crcl_lt: 30,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "4603",
+        generic_name: "furosemide",
+        aliases: &["lasix"],
+        classes: &[DrugClass::LoopDiuretic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(600.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "5487",
+        generic_name: "hydrochlorothiazide",
+        aliases: &["hctz", "microzide"],
+        classes: &[DrugClass::ThiazideDiuretic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(50.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "17767",
+        generic_name: "amlodipine",
+        aliases: &["norvasc"],
+        classes: &[DrugClass::CalciumChannelBlocker],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(10.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "32968",
+        generic_name: "clopidogrel",
+        aliases: &["plavix"],
+        classes: &[DrugClass::Antiplatelet],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(300.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "7646",
+        generic_name: "omeprazole",
+        aliases: &["prilosec"],
+        classes: &[DrugClass::ProtonPumpInhibitor],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(80.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "8787",
+        generic_name: "propranolol",
+        aliases: &["inderal"],
+        classes: &[DrugClass::BetaBlocker, DrugClass::NonSelectiveBetaBlocker],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(640.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "274783",
+        generic_name: "insulin glargine",
+        aliases: &["lantus", "basaglar", "toujeo"],
+        classes: &[DrugClass::Insulin],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: None,
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+    },
+    DrugEntry {
+        rxnorm: "6813",
+        generic_name: "methadone",
+        aliases: &["dolophine", "methadose"],
+        classes: &[DrugClass::OpioidAnalgesic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(200.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::SubstanceUsePart2),
+    },
+    DrugEntry {
+        rxnorm: "7243",
+        generic_name: "naltrexone",
+        aliases: &["vivitrol", "revia"],
+        classes: &[DrugClass::OpioidAntagonist],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(150.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::SubstanceUsePart2),
+    },
+    DrugEntry {
+        rxnorm: "51272",
+        generic_name: "quetiapine",
+        aliases: &["seroquel"],
+        classes: &[DrugClass::AtypicalAntipsychotic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(800.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+    },
+];
+
+static LOINC_TABLE: &[LoincAnalyte] = &[
+    LoincAnalyte {
+        loinc: "2160-0",
+        display: "Serum Creatinine",
+        kind: AnalyteKind::Creatinine,
+        canonical_unit: "mg/dL",
+        molar_mass_g_per_mol: Some(113.12),
+        ref_low: Some(0.6),
+        ref_high: Some(1.2),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "98979-8",
+        display: "eGFR (CKD-EPI 2021)",
+        kind: AnalyteKind::Egfr,
+        canonical_unit: "mL/min/1.73m2",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(60.0),
+        ref_high: None,
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "33914-3",
+        display: "eGFR",
+        kind: AnalyteKind::Egfr,
+        canonical_unit: "mL/min/1.73m2",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(60.0),
+        ref_high: None,
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "4548-4",
+        display: "Hemoglobin A1c",
+        kind: AnalyteKind::Hba1c,
+        canonical_unit: "%",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(4.0),
+        ref_high: Some(5.6),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "2823-3",
+        display: "Serum Potassium",
+        kind: AnalyteKind::Potassium,
+        canonical_unit: "mmol/L",
+        molar_mass_g_per_mol: Some(39.10),
+        ref_low: Some(3.5),
+        ref_high: Some(5.1),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "6301-6",
+        display: "INR",
+        kind: AnalyteKind::Inr,
+        canonical_unit: "{INR}",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(2.0),
+        ref_high: Some(3.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "2345-7",
+        display: "Serum Glucose",
+        kind: AnalyteKind::Glucose,
+        canonical_unit: "mg/dL",
+        molar_mass_g_per_mol: Some(180.16),
+        ref_low: Some(70.0),
+        ref_high: Some(99.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "29463-7",
+        display: "Body Weight",
+        kind: AnalyteKind::Weight,
+        canonical_unit: "kg",
+        molar_mass_g_per_mol: None,
+        ref_low: None,
+        ref_high: None,
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "8480-6",
+        display: "Systolic BP",
+        kind: AnalyteKind::SystolicBp,
+        canonical_unit: "mmHg",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(90.0),
+        ref_high: Some(129.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "8462-4",
+        display: "Diastolic BP",
+        kind: AnalyteKind::DiastolicBp,
+        canonical_unit: "mmHg",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(60.0),
+        ref_high: Some(80.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "20447-9",
+        display: "HIV-1 RNA Viral Load",
+        kind: AnalyteKind::HivViralLoad,
+        canonical_unit: "copies/mL",
+        molar_mass_g_per_mol: None,
+        ref_low: None,
+        ref_high: None,
+        inferred_sensitivity: Some(SensitivityTag::HivSti),
+    },
+    LoincAnalyte {
+        loinc: "21198-7",
+        display: "Beta-hCG",
+        kind: AnalyteKind::BetaHcg,
+        canonical_unit: "mIU/mL",
+        molar_mass_g_per_mol: None,
+        ref_low: None,
+        ref_high: None,
+        inferred_sensitivity: Some(SensitivityTag::ReproductiveHealth),
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_creatinine_umol_to_mg_dl() {
+        let lex = ClinicalLexicon::default();
+        let scr = lex.lookup_analyte(Some("2160-0"), "").unwrap();
+        let (val, unit) = lex.normalize_quantity(scr, 169.7, "umol/L").unwrap();
+        assert_eq!(unit, "mg/dL");
+        assert!((val - 1.92).abs() <= 0.02);
+    }
+
+    #[test]
+    fn differentiates_egfr_and_cockcroft_gault_crcl() {
+        let egfr = calc_egfr_ckd_epi_2021(1.92, 68.0, BiologicalSex::Female).unwrap();
+        let crcl = calc_crcl_cockcroft_gault(1.92, 68.0, 52.0, BiologicalSex::Female).unwrap();
+        assert!((egfr - 28.0).abs() < 3.0);
+        assert!((crcl - 23.0).abs() < 3.0);
+        assert_ne!(egfr, crcl);
+    }
+}

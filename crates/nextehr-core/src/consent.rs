@@ -1,0 +1,503 @@
+use crate::fhir::{ResourceCategory, SensitivityTag, StoredResourceEnvelope};
+use crate::lexicon::ClinicalLexicon;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorRole {
+    Clinician {
+        clinician_id: String,
+        display_name: String,
+    },
+    PatientOwner {
+        patient_id: String,
+    },
+    ExternalMcpAgent {
+        grant_id: String,
+        client_name: String,
+    },
+    DoctorShareClinician {
+        share_id: String,
+        clinician_name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChartCompleteness {
+    Complete,
+    /// Set whenever one or more resources were withheld by consent segmentation.
+    /// Deliberately does NOT disclose WHICH sensitive category (e.g., Part 2 SUD vs HIV)
+    /// triggered the withholding.
+    PartialRecordWithheld,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentGrant {
+    pub grant_id: String,
+    pub patient_id: String,
+    pub client_name: String,
+    pub token_sha256: String,
+    pub allowed_categories: Vec<ResourceCategory>,
+    /// Sensitive categories are OFF (empty) by default!
+    pub allowed_sensitivities: Vec<SensitivityTag>,
+    /// Unstructured clinical notes (DocumentReference / .note / presentedForm) are OFF by default!
+    pub allow_unstructured_notes: bool,
+    pub allow_patient_observation_write: bool,
+    /// Explicit acknowledgment that once data is shared with an external AI agent under
+    /// HIPAA Right of Access, that external consumer app is not governed by HIPAA.
+    pub non_hipaa_disclosure_ack_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl ConsentGrant {
+    pub fn default_patient_mcp(
+        grant_id: impl Into<String>,
+        patient_id: impl Into<String>,
+        client_name: impl Into<String>,
+        token_sha256: impl Into<String>,
+        now: DateTime<Utc>,
+        ttl_hours: i64,
+    ) -> Self {
+        Self {
+            grant_id: grant_id.into(),
+            patient_id: patient_id.into(),
+            client_name: client_name.into(),
+            token_sha256: token_sha256.into(),
+            allowed_categories: vec![
+                ResourceCategory::Demographics,
+                ResourceCategory::Allergy,
+                ResourceCategory::Medication,
+                ResourceCategory::Condition,
+                ResourceCategory::Observation,
+                ResourceCategory::Encounter,
+            ],
+            allowed_sensitivities: Vec::new(),
+            allow_unstructured_notes: false,
+            allow_patient_observation_write: true,
+            non_hipaa_disclosure_ack_at: Some(now),
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(ttl_hours),
+            revoked_at: None,
+        }
+    }
+
+    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+        self.revoked_at.is_none() && now < self.expires_at
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyMode {
+    FullClinician,
+    FullPatientOwner,
+    ConsentFilteredGrant(ConsentGrant),
+    SharePolicy {
+        share_id: String,
+        clinician_name: String,
+        include_sensitive: bool,
+        include_unstructured_notes: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisclosureNotice {
+    pub code: String,
+    pub text: String,
+}
+
+/// Compile-time enforcement boundary: `compile_chart` accepts ONLY `AuthorizedSnapshot`,
+/// guaranteeing that consent segmentation and Part 2 / sensitive inference filtering ALWAYS
+/// precede clinical compilation.
+#[derive(Debug, Clone)]
+pub struct AuthorizedSnapshot {
+    patient_id: String,
+    actor: ActorRole,
+    completeness: ChartCompleteness,
+    notices: Vec<DisclosureNotice>,
+    envelopes: Vec<StoredResourceEnvelope>,
+}
+
+impl AuthorizedSnapshot {
+    pub fn patient_id(&self) -> &str {
+        &self.patient_id
+    }
+
+    pub fn actor(&self) -> &ActorRole {
+        &self.actor
+    }
+
+    pub fn completeness(&self) -> &ChartCompleteness {
+        &self.completeness
+    }
+
+    pub fn notices(&self) -> &[DisclosureNotice] {
+        &self.notices
+    }
+
+    pub fn envelopes(&self) -> &[StoredResourceEnvelope] {
+        &self.envelopes
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConsentError {
+    #[error("consent grant expired or revoked")]
+    GrantInactive,
+    #[error("patient id mismatch on consent grant")]
+    PatientMismatch,
+    #[error("non-HIPAA third-party disclosure acknowledgment required")]
+    MissingDisclosureAck,
+}
+
+/// Single Policy Decision Point (PDP) that turns raw stored envelopes into an `AuthorizedSnapshot`.
+pub fn authorize_snapshot(
+    patient_id: &str,
+    actor: ActorRole,
+    policy: &PolicyMode,
+    raw_envelopes: Vec<StoredResourceEnvelope>,
+    lexicon: &ClinicalLexicon,
+    now: DateTime<Utc>,
+) -> Result<AuthorizedSnapshot, ConsentError> {
+    let mut allowed_categories: HashSet<ResourceCategory> = HashSet::new();
+    let mut allowed_sensitivities: HashSet<SensitivityTag> = HashSet::new();
+    let mut allow_unstructured = false;
+    let filter_enabled;
+
+    match policy {
+        PolicyMode::FullClinician | PolicyMode::FullPatientOwner => {
+            filter_enabled = false;
+        }
+        PolicyMode::ConsentFilteredGrant(grant) => {
+            if grant.patient_id != patient_id {
+                return Err(ConsentError::PatientMismatch);
+            }
+            if !grant.is_active(now) {
+                return Err(ConsentError::GrantInactive);
+            }
+            if grant.non_hipaa_disclosure_ack_at.is_none() {
+                return Err(ConsentError::MissingDisclosureAck);
+            }
+            filter_enabled = true;
+            for c in &grant.allowed_categories {
+                allowed_categories.insert(*c);
+            }
+            for s in &grant.allowed_sensitivities {
+                allowed_sensitivities.insert(*s);
+            }
+            allow_unstructured = grant.allow_unstructured_notes;
+        }
+        PolicyMode::SharePolicy {
+            include_sensitive,
+            include_unstructured_notes,
+            ..
+        } => {
+            if *include_sensitive && *include_unstructured_notes {
+                filter_enabled = false;
+            } else {
+                filter_enabled = true;
+                for c in [
+                    ResourceCategory::Demographics,
+                    ResourceCategory::Allergy,
+                    ResourceCategory::Medication,
+                    ResourceCategory::Condition,
+                    ResourceCategory::Observation,
+                    ResourceCategory::Encounter,
+                    ResourceCategory::Document,
+                    ResourceCategory::Other,
+                ] {
+                    allowed_categories.insert(c);
+                }
+                if *include_sensitive {
+                    allowed_sensitivities.insert(SensitivityTag::SubstanceUsePart2);
+                    allowed_sensitivities.insert(SensitivityTag::BehavioralHealth);
+                    allowed_sensitivities.insert(SensitivityTag::ReproductiveHealth);
+                    allowed_sensitivities.insert(SensitivityTag::HivSti);
+                    allowed_sensitivities.insert(SensitivityTag::Genetic);
+                }
+                allow_unstructured = *include_unstructured_notes;
+                if allow_unstructured {
+                    allowed_sensitivities.insert(SensitivityTag::UnstructuredNarrative);
+                }
+            }
+        }
+    }
+
+    let mut kept = Vec::new();
+    let mut withheld_any = false;
+    let mut disclosed_part2 = false;
+
+    for mut env in raw_envelopes {
+        if env.patient_id != patient_id {
+            continue;
+        }
+
+        let effective_tags = infer_effective_sensitivities(&env, lexicon);
+
+        if filter_enabled {
+            let cat = env.category();
+            if cat == ResourceCategory::Other
+                || !allowed_categories.contains(&cat)
+                || (cat == ResourceCategory::Document && !allow_unstructured)
+            {
+                withheld_any = true;
+                continue;
+            }
+            if effective_tags.contains(&SensitivityTag::UnstructuredNarrative) && !allow_unstructured
+            {
+                withheld_any = true;
+                continue;
+            }
+            let blocked_by_sensitivity = effective_tags.iter().any(|tag| {
+                *tag != SensitivityTag::UnstructuredNarrative && !allowed_sensitivities.contains(tag)
+            });
+            if blocked_by_sensitivity {
+                withheld_any = true;
+                continue;
+            }
+            if !allow_unstructured && let Some(obj) = env.raw_json.as_object_mut() {
+                let removed_note = obj.remove("note").is_some();
+                let removed_text = obj.remove("text").is_some();
+                if removed_note || removed_text {
+                    withheld_any = true;
+                }
+            }
+        }
+
+        if env.is_part2_protected || effective_tags.contains(&SensitivityTag::SubstanceUsePart2) {
+            disclosed_part2 = true;
+        }
+        kept.push(env);
+    }
+
+    let completeness = if withheld_any {
+        ChartCompleteness::PartialRecordWithheld
+    } else {
+        ChartCompleteness::Complete
+    };
+
+    let mut notices = Vec::new();
+    if withheld_any {
+        notices.push(DisclosureNotice {
+            code: "PARTIAL_RECORD".to_string(),
+            text: "Partial record view: one or more record segments were withheld under patient privacy settings.".to_string(),
+        });
+    }
+    if disclosed_part2 {
+        notices.push(DisclosureNotice {
+            code: "42_CFR_PART_2_REDISCLOSURE".to_string(),
+            text: "42 CFR Part 2 Notice: Records protected by federal confidentiality rules (42 CFR Part 2) prohibit unauthorized redisclosure without specific written patient consent.".to_string(),
+        });
+    }
+
+    if matches!(policy, PolicyMode::ConsentFilteredGrant(_)) {
+        notices.push(DisclosureNotice {
+            code: "PATIENT_PREFERENCE_SEGMENTATION".to_string(),
+            text: "Patient-authorized AI export under HIPAA Right of Access / consumer vault privacy settings; external AI clients may not be HIPAA-covered entities.".to_string(),
+        });
+    }
+
+    Ok(AuthorizedSnapshot {
+        patient_id: patient_id.to_string(),
+        actor,
+        completeness,
+        notices,
+        envelopes: kept,
+    })
+}
+
+/// Infers sensitive categories from medications/LOINC/narrative markers so hiding a SUD note
+/// cannot silently leak Buprenorphine, PrEP, HIV viral load, or hCG results.
+pub fn infer_effective_sensitivities(
+    env: &StoredResourceEnvelope,
+    lexicon: &ClinicalLexicon,
+) -> HashSet<SensitivityTag> {
+    let mut tags: HashSet<SensitivityTag> = env.sensitivity_tags.iter().copied().collect();
+
+    let raw = &env.raw_json;
+    match env.resource_type.as_str() {
+        "MedicationRequest" | "MedicationStatement" => {
+            let (rxnorm, text) = extract_code_and_text(
+                raw.get("medicationCodeableConcept"),
+                "http://www.nlm.nih.gov/research/umls/rxnorm",
+            );
+            if let Some(drug) = lexicon.lookup_drug(rxnorm.as_deref(), &text)
+                && let Some(tag) = drug.inferred_sensitivity
+            {
+                tags.insert(tag);
+            }
+        }
+        "Observation" => {
+            let (loinc, text) = extract_code_and_text(raw.get("code"), "http://loinc.org");
+            if let Some(analyte) = lexicon.lookup_analyte(loinc.as_deref(), &text)
+                && let Some(tag) = analyte.inferred_sensitivity
+            {
+                tags.insert(tag);
+            }
+        }
+        "Condition" => {
+            let (_, text) = extract_code_and_text(raw.get("code"), "");
+            infer_text_sensitivities(&text, lexicon, &mut tags);
+        }
+        "DocumentReference" | "DiagnosticReport" | "ClinicalImpression" => {
+            tags.insert(SensitivityTag::UnstructuredNarrative);
+            let mut fragments = Vec::new();
+            if let Some(d) = raw.get("description").and_then(|v| v.as_str()) {
+                fragments.push(d.to_string());
+            }
+            if let Some(c) = raw.get("conclusion").and_then(|v| v.as_str()) {
+                fragments.push(c.to_string());
+            }
+            if let Some(s) = raw.get("summary").and_then(|v| v.as_str()) {
+                fragments.push(s.to_string());
+            }
+            if let Some(div) = raw.pointer("/text/div").and_then(|v| v.as_str()) {
+                fragments.push(div.to_string());
+            }
+            if let Some(contents) = raw.get("content").and_then(|v| v.as_array()) {
+                for item in contents {
+                    if let Some(t) = item.pointer("/attachment/title").and_then(|v| v.as_str()) {
+                        fragments.push(t.to_string());
+                    }
+                    if let Some(dt) = item
+                        .pointer("/attachment/dataText")
+                        .and_then(|v| v.as_str())
+                    {
+                        fragments.push(dt.to_string());
+                    }
+                }
+            }
+            if let Some(notes) = raw.get("note").and_then(|v| v.as_array()) {
+                for n in notes {
+                    if let Some(t) = n.get("text").and_then(|v| v.as_str()) {
+                        fragments.push(t.to_string());
+                    }
+                }
+            }
+            let joined = fragments.join(" ");
+            infer_text_sensitivities(&joined, lexicon, &mut tags);
+        }
+        "Encounter" => {
+            let mut fragments = Vec::new();
+            if let Some(reasons) = raw.get("reasonCode").and_then(|v| v.as_array()) {
+                for r in reasons {
+                    let (_, text) = extract_code_and_text(Some(r), "");
+                    if !text.is_empty() {
+                        fragments.push(text);
+                    }
+                }
+            }
+            if let Some(types) = raw.get("type").and_then(|v| v.as_array()) {
+                for t in types {
+                    let (_, text) = extract_code_and_text(Some(t), "");
+                    if !text.is_empty() {
+                        fragments.push(text);
+                    }
+                }
+            }
+            let joined = fragments.join(" ");
+            infer_text_sensitivities(&joined, lexicon, &mut tags);
+        }
+        "AllergyIntolerance" => {
+            let (rxnorm, text) = extract_code_and_text(
+                raw.get("code"),
+                "http://www.nlm.nih.gov/research/umls/rxnorm",
+            );
+            if let Some(drug) = lexicon.lookup_drug(rxnorm.as_deref(), &text)
+                && let Some(tag) = drug.inferred_sensitivity
+            {
+                tags.insert(tag);
+            }
+            infer_text_sensitivities(&text, lexicon, &mut tags);
+        }
+        _ => {}
+    }
+
+    tags
+}
+
+fn infer_text_sensitivities(
+    text: &str,
+    lexicon: &ClinicalLexicon,
+    tags: &mut HashSet<SensitivityTag>,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("opioid use")
+        || lower.contains("substance use")
+        || lower.contains("alcohol use disorder")
+        || lower.contains("42 cfr part 2")
+    {
+        tags.insert(SensitivityTag::SubstanceUsePart2);
+    }
+    if lower.contains("depression")
+        || lower.contains("bipolar")
+        || lower.contains("ptsd")
+        || lower.contains("schizophrenia")
+        || lower.contains("suicid")
+    {
+        tags.insert(SensitivityTag::BehavioralHealth);
+    }
+    if lower.contains("hiv") {
+        tags.insert(SensitivityTag::HivSti);
+    }
+    if lower.contains("pregnancy") || lower.contains("abortion") {
+        tags.insert(SensitivityTag::ReproductiveHealth);
+    }
+    for tag in lexicon.inferred_sensitivities_in_text(&lower) {
+        tags.insert(tag);
+    }
+}
+
+pub fn extract_code_and_text(
+    cc: Option<&serde_json::Value>,
+    preferred_system: &str,
+) -> (Option<String>, String) {
+    let Some(obj) = cc else {
+        return (None, String::new());
+    };
+    let mut best_code: Option<String> = None;
+    let mut text = obj
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    if let Some(codings) = obj.get("coding").and_then(|c| c.as_array()) {
+        for coding in codings {
+            let sys = coding
+                .get("system")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default();
+            let code = coding
+                .get("code")
+                .and_then(|c| c.as_str())
+                .map(|s| s.to_string());
+            let disp = coding
+                .get("display")
+                .and_then(|d| d.as_str())
+                .unwrap_or_default();
+            if text.is_empty() && !disp.is_empty() {
+                text = disp.to_string();
+            }
+            if !preferred_system.is_empty() && sys.eq_ignore_ascii_case(preferred_system) {
+                best_code = code;
+                if !disp.is_empty() {
+                    text = disp.to_string();
+                }
+                break;
+            } else if preferred_system.is_empty() && best_code.is_none() {
+                best_code = code;
+            }
+        }
+    }
+
+    (best_code, text)
+}

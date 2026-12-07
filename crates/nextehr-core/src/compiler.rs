@@ -1,0 +1,1118 @@
+use crate::consent::{AuthorizedSnapshot, ChartCompleteness, DisclosureNotice, extract_code_and_text};
+use crate::fhir::{QuarantineReason, StoredResourceEnvelope, sha256_hex};
+use crate::lexicon::{
+    AnalyteKind, BiologicalSex, ClinicalLexicon, calc_crcl_cockcroft_gault, calc_egfr_ckd_epi_2021,
+};
+use crate::trust::{ProvenanceRef, TrustTier};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllergyStatus {
+    KnownAllergies,
+    NkdaDocumented,
+    UnknownNoData,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledAllergy {
+    pub substance: String,
+    pub rxnorm_code: Option<String>,
+    pub reaction: Option<String>,
+    pub criticality: String,
+    pub verification_status: String,
+    pub is_uncoded: bool,
+    pub provenance: ProvenanceRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledMedication {
+    pub medication_name: String,
+    pub rxnorm_code: Option<String>,
+    pub dose_mg: Option<f64>,
+    pub daily_frequency: Option<f64>,
+    pub sig_text: String,
+    pub status: String,
+    pub is_uncoded: bool,
+    pub primary_trust_tier: TrustTier,
+    pub provenances: Vec<ProvenanceRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledCondition {
+    pub display: String,
+    pub code: Option<String>,
+    pub clinical_status: String,
+    pub provenances: Vec<ProvenanceRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabPoint {
+    pub value: f64,
+    pub unit: String,
+    pub raw_value: f64,
+    pub raw_unit: String,
+    pub effective_time: DateTime<Utc>,
+    pub trust_tier: TrustTier,
+    pub provenance: ProvenanceRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledLabTrend {
+    pub loinc: String,
+    pub display: String,
+    pub kind: AnalyteKind,
+    pub canonical_unit: String,
+    pub latest_verified: Option<LabPoint>,
+    pub latest_any: Option<LabPoint>,
+    pub delta_from_previous: Option<f64>,
+    pub is_abnormal: bool,
+    pub points: Vec<LabPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledEncounter {
+    pub id: String,
+    pub class_display: String,
+    pub reason: String,
+    pub period_start: Option<DateTime<Utc>>,
+    pub status: String,
+    pub provenance: ProvenanceRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledDocument {
+    pub id: String,
+    pub title: String,
+    pub text_preview: String,
+    pub created_at: DateTime<Utc>,
+    pub provenance: ProvenanceRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContradictionFlag {
+    pub code: String,
+    pub summary: String,
+    pub references: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinedResource {
+    pub resource_type: String,
+    pub resource_id: String,
+    pub version_id: String,
+    pub reason: QuarantineReason,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SafetyBanner {
+    pub patient_id: String,
+    pub patient_name: String,
+    pub birth_date: Option<String>,
+    pub age_years: Option<f64>,
+    pub biological_sex: Option<BiologicalSex>,
+    pub code_status: String,
+    pub allergy_status: AllergyStatus,
+    pub allergies: Vec<CompiledAllergy>,
+    pub verified_egfr: Option<f64>,
+    pub verified_crcl: Option<f64>,
+    pub verified_weight_kg: Option<f64>,
+    pub verified_scr_mg_dl: Option<f64>,
+    pub completeness: ChartCompleteness,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledChart {
+    pub patient_id: String,
+    pub as_of: DateTime<Utc>,
+    pub completeness: ChartCompleteness,
+    pub notices: Vec<DisclosureNotice>,
+    pub safety_banner: SafetyBanner,
+    pub active_medications: Vec<CompiledMedication>,
+    pub stopped_medications: Vec<CompiledMedication>,
+    pub conditions: Vec<CompiledCondition>,
+    pub lab_trends: Vec<CompiledLabTrend>,
+    pub encounters: Vec<CompiledEncounter>,
+    pub documents: Vec<CompiledDocument>,
+    pub contradiction_flags: Vec<ContradictionFlag>,
+    pub unprocessed_quarantine: Vec<QuarantinedResource>,
+    /// Canonical SHA-256 digest of all safety-relevant resources in this chart snapshot.
+    pub safety_readset_sha256: String,
+}
+
+/// Shared deterministic read-set digest across all non-quarantined safety-relevant envelopes.
+/// Used identically by both `compile_chart` and `SqliteFhirStore::commit_verified_proposal`.
+pub fn compute_safety_readset_sha256<'a, I>(envelopes: I) -> String
+where
+    I: IntoIterator<Item = &'a StoredResourceEnvelope>,
+{
+    let mut entries: Vec<String> = envelopes
+        .into_iter()
+        .filter(|env| {
+            is_safety_relevant(&env.resource_type)
+                && match check_quarantine(env) {
+                    None => true,
+                    Some(
+                        QuarantineReason::UnrecognizedModifierExtension
+                        | QuarantineReason::DoNotPerformFlagged,
+                    ) => true,
+                    Some(_) => false,
+                }
+        })
+        .map(|env| {
+            format!(
+                "{}/{}#{}@{}",
+                env.resource_type, env.resource_id, env.version_id, env.content_sha256
+            )
+        })
+        .collect();
+    entries.sort();
+    sha256_hex(entries.join("\n").as_bytes())
+}
+
+impl CompiledChart {
+    pub fn find_provenance(&self, ref_key: &str) -> Option<&ProvenanceRef> {
+        let mut candidates: Vec<&ProvenanceRef> = Vec::new();
+        for a in &self.safety_banner.allergies {
+            candidates.push(&a.provenance);
+        }
+        for m in self
+            .active_medications
+            .iter()
+            .chain(self.stopped_medications.iter())
+        {
+            for p in &m.provenances {
+                candidates.push(p);
+            }
+        }
+        for c in &self.conditions {
+            for p in &c.provenances {
+                candidates.push(p);
+            }
+        }
+        for l in &self.lab_trends {
+            for pt in &l.points {
+                candidates.push(&pt.provenance);
+            }
+        }
+        for e in &self.encounters {
+            candidates.push(&e.provenance);
+        }
+        for d in &self.documents {
+            candidates.push(&d.provenance);
+        }
+
+        candidates.into_iter().find(|p| {
+            p.citation_tag() == ref_key
+                || format!("{}/{}", p.resource_type, p.resource_id) == ref_key
+        })
+    }
+}
+
+/// Deterministically compiles an `AuthorizedSnapshot` into `CompiledChart`.
+/// Byte-identical output guaranteed regardless of input slice ordering.
+pub fn compile_chart(
+    snapshot: &AuthorizedSnapshot,
+    lexicon: &ClinicalLexicon,
+    as_of: DateTime<Utc>,
+) -> CompiledChart {
+    let mut sorted_envs: Vec<&StoredResourceEnvelope> = snapshot.envelopes().iter().collect();
+    sorted_envs.sort_by(|a, b| {
+        a.resource_type
+            .cmp(&b.resource_type)
+            .then_with(|| a.resource_id.cmp(&b.resource_id))
+            .then_with(|| a.version_id.cmp(&b.version_id))
+            .then_with(|| a.content_sha256.cmp(&b.content_sha256))
+    });
+
+    let mut patient_name = "Unknown Patient".to_string();
+    let mut patient_name_is_verified = false;
+    let mut birth_date: Option<String> = None;
+    let mut age_years: Option<f64> = None;
+    let mut biological_sex: Option<BiologicalSex> = None;
+    let mut code_status = "Not Documented".to_string();
+
+    let mut allergies: Vec<CompiledAllergy> = Vec::new();
+    let mut nkda_documented = false;
+
+    let mut active_med_groups: BTreeMap<String, CompiledMedication> = BTreeMap::new();
+    let mut stopped_med_groups: BTreeMap<String, CompiledMedication> = BTreeMap::new();
+    let mut condition_groups: BTreeMap<String, CompiledCondition> = BTreeMap::new();
+    let mut lab_groups: BTreeMap<String, CompiledLabTrend> = BTreeMap::new();
+    let mut encounters: Vec<CompiledEncounter> = Vec::new();
+    let mut documents: Vec<CompiledDocument> = Vec::new();
+    let mut quarantine: Vec<QuarantinedResource> = Vec::new();
+    let mut contradictions: Vec<ContradictionFlag> = Vec::new();
+    let mut readset_entries: Vec<String> = Vec::new();
+
+    for env in sorted_envs {
+        let raw = &env.raw_json;
+
+        if let Some(reason) = check_quarantine(env) {
+            if is_safety_relevant(&env.resource_type)
+                && matches!(
+                    reason,
+                    QuarantineReason::UnrecognizedModifierExtension
+                        | QuarantineReason::DoNotPerformFlagged
+                )
+            {
+                readset_entries.push(format!(
+                    "{}/{}#{}@{}",
+                    env.resource_type, env.resource_id, env.version_id, env.content_sha256
+                ));
+            }
+            quarantine.push(QuarantinedResource {
+                resource_type: env.resource_type.clone(),
+                resource_id: env.resource_id.clone(),
+                version_id: env.version_id.clone(),
+                reason,
+                detail: format!("Quarantined {}/{}", env.resource_type, env.resource_id),
+            });
+            continue;
+        }
+
+        if is_safety_relevant(&env.resource_type) {
+            readset_entries.push(format!(
+                "{}/{}#{}@{}",
+                env.resource_type, env.resource_id, env.version_id, env.content_sha256
+            ));
+        }
+
+        let prov = ProvenanceRef {
+            resource_type: env.resource_type.clone(),
+            resource_id: env.resource_id.clone(),
+            version_id: env.version_id.clone(),
+            content_sha256: env.content_sha256.clone(),
+            source_system: env.source_system.clone(),
+            fetched_at: env.fetched_at,
+            recorded_at: env.recorded_at,
+            effective_time: env.effective_time,
+            trust_tier: env.trust_tier,
+        };
+
+        match env.resource_type.as_str() {
+            "Patient" => {
+                if let Some(name) = extract_patient_name(raw)
+                    && (env.trust_tier.is_clinician_verified()
+                        || (!patient_name_is_verified && patient_name == "Unknown Patient"))
+                {
+                    patient_name = name;
+                    if env.trust_tier.is_clinician_verified() {
+                        patient_name_is_verified = true;
+                    }
+                }
+                if env.trust_tier.is_clinician_verified() {
+                    if let Some(bd) = raw.get("birthDate").and_then(|v| v.as_str()) {
+                        birth_date = Some(bd.to_string());
+                        if let Ok(parsed) = NaiveDate::parse_from_str(bd, "%Y-%m-%d") {
+                            let days = (as_of.date_naive() - parsed).num_days();
+                            if days > 0 {
+                                age_years = Some(((days as f64) / 365.25 * 10.0).round() / 10.0);
+                            }
+                        }
+                    }
+                    if let Some(g) = raw.get("gender").and_then(|v| v.as_str()) {
+                        biological_sex = match g.to_lowercase().as_str() {
+                            "female" => Some(BiologicalSex::Female),
+                            "male" => Some(BiologicalSex::Male),
+                            _ => biological_sex,
+                        };
+                    }
+                    if let Some(cs) = raw.get("codeStatus").and_then(|v| v.as_str()) {
+                        code_status = cs.to_string();
+                    }
+                }
+            }
+            "AllergyIntolerance" => {
+                let ver_status = raw
+                    .get("verificationStatus")
+                    .and_then(|v| v.get("coding"))
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("code"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("unconfirmed")
+                    .to_string();
+
+                let (rx_or_snomed, text) = extract_code_and_text(
+                    raw.get("code"),
+                    "http://www.nlm.nih.gov/research/umls/rxnorm",
+                );
+                let lower_text = text.to_lowercase();
+                let has_nkda_code = raw
+                    .pointer("/code/coding")
+                    .and_then(|c| c.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|c| c.get("code").and_then(|v| v.as_str()) == Some("716186003"))
+                    });
+                if lower_text.contains("no known")
+                    || has_nkda_code
+                    || rx_or_snomed.as_deref() == Some("716186003")
+                {
+                    if env.trust_tier.is_clinician_verified() {
+                        nkda_documented = true;
+                    }
+                    continue;
+                }
+                // Asymmetric TrustTier invariant: patient/agent cannot refute an EHR allergy.
+                if ver_status == "refuted" {
+                    if env.trust_tier.is_clinician_verified() {
+                        continue;
+                    } else {
+                        contradictions.push(ContradictionFlag {
+                            code: "UNTRUSTED_ALLERGY_REFUTATION".to_string(),
+                            summary: format!(
+                                "Ignored non-clinician allergy refutation for '{}' from {}",
+                                text,
+                                env.trust_tier.label()
+                            ),
+                            references: vec![prov.citation_tag()],
+                        });
+                        continue;
+                    }
+                }
+
+                let reaction = raw
+                    .get("reaction")
+                    .and_then(|r| r.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|r| r.get("manifestation"))
+                    .and_then(|m| m.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|m| m.get("text").or_else(|| m.get("coding")?.get(0)?.get("display")))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string());
+
+                let criticality = raw
+                    .get("criticality")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("unable-to-assess")
+                    .to_string();
+
+                let has_coding = raw
+                    .get("code")
+                    .and_then(|c| c.get("coding"))
+                    .and_then(|a| a.as_array())
+                    .is_some_and(|a| !a.is_empty());
+
+                allergies.push(CompiledAllergy {
+                    substance: if text.is_empty() {
+                        "Uncoded Allergy".to_string()
+                    } else {
+                        text
+                    },
+                    rxnorm_code: rx_or_snomed,
+                    reaction,
+                    criticality,
+                    verification_status: ver_status,
+                    is_uncoded: !has_coding,
+                    provenance: prov,
+                });
+            }
+            "MedicationRequest" | "MedicationStatement" => {
+                let status = raw
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("active")
+                    .to_lowercase();
+                let (rxnorm, text) = extract_code_and_text(
+                    raw.get("medicationCodeableConcept"),
+                    "http://www.nlm.nih.gov/research/umls/rxnorm",
+                );
+                let has_coding = raw
+                    .get("medicationCodeableConcept")
+                    .and_then(|c| c.get("coding"))
+                    .and_then(|a| a.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let (dose_mg, daily_freq, sig_text) = extract_dosage(raw);
+                let key = format!(
+                    "{}::{}",
+                    rxnorm.as_deref().unwrap_or("uncoded"),
+                    text.to_lowercase()
+                );
+
+                let target_map = if matches!(
+                    status.as_str(),
+                    "stopped" | "cancelled" | "completed" | "inactive" | "draft" | "not-taken" | "unknown"
+                ) {
+                    &mut stopped_med_groups
+                } else {
+                    &mut active_med_groups
+                };
+
+                target_map
+                    .entry(key)
+                    .and_modify(|existing| {
+                        existing.provenances.push(prov.clone());
+                        if prov.trust_tier < existing.primary_trust_tier {
+                            existing.primary_trust_tier = prov.trust_tier;
+                            if !text.is_empty() {
+                                existing.medication_name = text.clone();
+                            }
+                            if rxnorm.is_some() {
+                                existing.rxnorm_code = rxnorm.clone();
+                            }
+                            existing.dose_mg = dose_mg.or(existing.dose_mg);
+                            existing.daily_frequency = daily_freq.or(existing.daily_frequency);
+                            if !sig_text.is_empty() {
+                                existing.sig_text = sig_text.clone();
+                            }
+                            existing.is_uncoded = existing.is_uncoded && !has_coding;
+                        } else if prov.trust_tier == existing.primary_trust_tier {
+                            existing.dose_mg = match (existing.dose_mg, dose_mg) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                            existing.daily_frequency = match (existing.daily_frequency, daily_freq)
+                            {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                        }
+                    })
+                    .or_insert(CompiledMedication {
+                        medication_name: if text.is_empty() {
+                            "Uncoded Medication".to_string()
+                        } else {
+                            text
+                        },
+                        rxnorm_code: rxnorm,
+                        dose_mg,
+                        daily_frequency: daily_freq,
+                        sig_text,
+                        status,
+                        is_uncoded: !has_coding,
+                        primary_trust_tier: env.trust_tier,
+                        provenances: vec![prov],
+                    });
+            }
+            "Condition" => {
+                let (code, text) = extract_code_and_text(raw.get("code"), "");
+                let clinical_status = raw
+                    .get("clinicalStatus")
+                    .and_then(|c| c.get("coding"))
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("code"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("active")
+                    .to_lowercase();
+                let key = text.to_lowercase();
+                condition_groups
+                    .entry(key)
+                    .and_modify(|c| {
+                        c.provenances.push(prov.clone());
+                        if clinical_status == "active" {
+                            c.clinical_status = "active".to_string();
+                        }
+                    })
+                    .or_insert(CompiledCondition {
+                        display: text,
+                        code,
+                        clinical_status,
+                        provenances: vec![prov],
+                    });
+            }
+            "Observation" => {
+                let obs_status = raw
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("final")
+                    .to_lowercase();
+                if matches!(obs_status.as_str(), "preliminary" | "cancelled" | "registered") {
+                    quarantine.push(QuarantinedResource {
+                        resource_type: env.resource_type.clone(),
+                        resource_id: env.resource_id.clone(),
+                        version_id: env.version_id.clone(),
+                        reason: QuarantineReason::MalformedRequiredField(format!(
+                            "Observation status '{}' is non-final",
+                            obs_status
+                        )),
+                        detail: "Non-final observation quarantined".to_string(),
+                    });
+                    continue;
+                }
+                let (loinc, text) = extract_code_and_text(raw.get("code"), "http://loinc.org");
+                if let Some((raw_val, raw_unit)) = extract_observation_quantity(raw) {
+                    if let Some(analyte) = lexicon.lookup_analyte(loinc.as_deref(), &text) {
+                        if let Some((norm_val, norm_unit)) =
+                            lexicon.normalize_quantity(analyte, raw_val, &raw_unit)
+                        {
+                            let eff = env.effective_time.unwrap_or(env.recorded_at);
+                            let point = LabPoint {
+                                value: norm_val,
+                                unit: norm_unit.clone(),
+                                raw_value: raw_val,
+                                raw_unit,
+                                effective_time: eff,
+                                trust_tier: env.trust_tier,
+                                provenance: prov,
+                            };
+                            lab_groups
+                                .entry(analyte.loinc.to_string())
+                                .and_modify(|trend| trend.points.push(point.clone()))
+                                .or_insert(CompiledLabTrend {
+                                    loinc: analyte.loinc.to_string(),
+                                    display: analyte.display.to_string(),
+                                    kind: analyte.kind,
+                                    canonical_unit: analyte.canonical_unit.to_string(),
+                                    latest_verified: None,
+                                    latest_any: None,
+                                    delta_from_previous: None,
+                                    is_abnormal: false,
+                                    points: vec![point],
+                                });
+                        } else {
+                            quarantine.push(QuarantinedResource {
+                                resource_type: env.resource_type.clone(),
+                                resource_id: env.resource_id.clone(),
+                                version_id: env.version_id.clone(),
+                                reason: QuarantineReason::MalformedRequiredField(format!(
+                                    "Unconvertible UCUM unit '{}' for {}",
+                                    raw_unit, analyte.display
+                                )),
+                                detail: format!("Could not normalize unit '{}'", raw_unit),
+                            });
+                        }
+                    } else {
+                        // Store unknown numeric observation in quarantine so totality holds.
+                        quarantine.push(QuarantinedResource {
+                            resource_type: env.resource_type.clone(),
+                            resource_id: env.resource_id.clone(),
+                            version_id: env.version_id.clone(),
+                            reason: QuarantineReason::MalformedRequiredField(
+                                "Unrecognized LOINC code in v0.1 micro-lexicon".to_string(),
+                            ),
+                            detail: text,
+                        });
+                    }
+                } else {
+                    quarantine.push(QuarantinedResource {
+                        resource_type: env.resource_type.clone(),
+                        resource_id: env.resource_id.clone(),
+                        version_id: env.version_id.clone(),
+                        reason: QuarantineReason::MalformedRequiredField(
+                            "Observation missing numeric valueQuantity".to_string(),
+                        ),
+                        detail: text,
+                    });
+                }
+            }
+            "Encounter" => {
+                let class_display = raw
+                    .get("class")
+                    .and_then(|c| c.get("display").or_else(|| c.get("code")))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Outpatient")
+                    .to_string();
+                let reason = raw
+                    .get("reasonCode")
+                    .and_then(|r| r.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("text"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Follow-up")
+                    .to_string();
+                let status = raw
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("finished")
+                    .to_string();
+                encounters.push(CompiledEncounter {
+                    id: env.resource_id.clone(),
+                    class_display,
+                    reason,
+                    period_start: env.effective_time,
+                    status,
+                    provenance: prov,
+                });
+            }
+            "DocumentReference" => {
+                let title = raw
+                    .get("description")
+                    .or_else(|| raw.get("type")?.get("text"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Clinical Document")
+                    .to_string();
+                let preview = raw
+                    .get("content")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|item| item.get("attachment"))
+                    .and_then(|att| att.get("title").or_else(|| att.get("dataText")))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Clinical narrative attached")
+                    .to_string();
+                documents.push(CompiledDocument {
+                    id: env.resource_id.clone(),
+                    title,
+                    text_preview: preview,
+                    created_at: env.effective_time.unwrap_or(env.recorded_at),
+                    provenance: prov,
+                });
+            }
+            _ => {
+                quarantine.push(QuarantinedResource {
+                    resource_type: env.resource_type.clone(),
+                    resource_id: env.resource_id.clone(),
+                    version_id: env.version_id.clone(),
+                    reason: QuarantineReason::UnsupportedResourceType,
+                    detail: format!("Unsupported resourceType {}", env.resource_type),
+                });
+            }
+        }
+    }
+
+    // Check med contradictions: active & stopped for the same medication key
+    for (k, active_med) in &active_med_groups {
+        if let Some(stopped_med) = stopped_med_groups.get(k) {
+            let mut refs: Vec<String> = active_med
+                .provenances
+                .iter()
+                .map(|p| p.citation_tag())
+                .collect();
+            refs.extend(stopped_med.provenances.iter().map(|p| p.citation_tag()));
+            contradictions.push(ContradictionFlag {
+                code: "ACTIVE_VS_STOPPED_MED".to_string(),
+                summary: format!(
+                    "{} appears both active and stopped across records; confirm current status.",
+                    active_med.medication_name
+                ),
+                references: refs,
+            });
+        }
+    }
+
+    // Finalize lab trends (dedup exact timestamps+values, compute deltas & abnormal flags)
+    let mut lab_trends: Vec<CompiledLabTrend> = Vec::new();
+    for (_, mut trend) in lab_groups {
+        trend.points.sort_by(|a, b| {
+            a.provenance
+                .effective_time
+                .is_some()
+                .cmp(&b.provenance.effective_time.is_some())
+                .then_with(|| a.effective_time.cmp(&b.effective_time))
+                .then_with(|| a.provenance.resource_id.cmp(&b.provenance.resource_id))
+        });
+        trend.latest_any = trend.points.last().cloned();
+        trend.latest_verified = trend
+            .points
+            .iter()
+            .rev()
+            .find(|p| p.trust_tier.is_clinician_verified())
+            .cloned();
+
+        // Deduplicate points within the same day & nearly identical value for delta calculation
+        if trend.points.len() >= 2 {
+            let last = &trend.points[trend.points.len() - 1];
+            let prev = trend
+                .points
+                .iter()
+                .rev()
+                .skip(1)
+                .find(|p| (p.effective_time - last.effective_time).num_hours().abs() >= 1);
+            if let Some(prev_pt) = prev {
+                trend.delta_from_previous =
+                    Some(((last.value - prev_pt.value) * 100.0).round() / 100.0);
+            }
+        }
+
+        if let Some(analyte) = lexicon.lookup_analyte(Some(&trend.loinc), &trend.display)
+            && let Some(latest) = &trend.latest_any
+        {
+            let low_abn = analyte.ref_low.is_some_and(|lo| latest.value < lo);
+            let high_abn = analyte.ref_high.is_some_and(|hi| latest.value > hi);
+            trend.is_abnormal = low_abn || high_abn;
+        }
+        lab_trends.push(trend);
+    }
+
+    // Extract fresh verified renal & weight values; never let stale or undated labs override fresh SCr!
+    let freshness_days = 180i64;
+    let is_fresh = |pt: &LabPoint| -> bool {
+        pt.provenance.effective_time.is_some()
+            && pt.effective_time <= as_of + chrono::Duration::days(1)
+            && (as_of - pt.effective_time).num_days() <= freshness_days
+    };
+
+    let mut verified_scr_pt: Option<LabPoint> = None;
+    let mut verified_direct_egfr_pt: Option<LabPoint> = None;
+    let mut verified_weight_kg: Option<f64> = None;
+    for trend in &lab_trends {
+        match trend.kind {
+            AnalyteKind::Creatinine => {
+                if let Some(pt) = trend
+                    .points
+                    .iter()
+                    .rev()
+                    .find(|p| p.trust_tier.is_clinician_verified() && is_fresh(p))
+                {
+                    verified_scr_pt = Some(pt.clone());
+                }
+            }
+            AnalyteKind::Egfr => {
+                if let Some(pt) = trend
+                    .points
+                    .iter()
+                    .rev()
+                    .find(|p| p.trust_tier.is_clinician_verified() && is_fresh(p))
+                {
+                    verified_direct_egfr_pt = Some(pt.clone());
+                }
+            }
+            AnalyteKind::Weight => {
+                if let Some(pt) = trend
+                    .points
+                    .iter()
+                    .rev()
+                    .find(|p| p.trust_tier.is_clinician_verified() && is_fresh(p))
+                {
+                    verified_weight_kg = Some(pt.value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let verified_scr_mg_dl = verified_scr_pt.as_ref().map(|p| p.value);
+    let derived_egfr = match (verified_scr_mg_dl, age_years, biological_sex) {
+        (Some(scr), Some(age), Some(sex)) => calc_egfr_ckd_epi_2021(scr, age, sex),
+        _ => None,
+    };
+
+    let verified_egfr = match (&verified_direct_egfr_pt, &verified_scr_pt, derived_egfr) {
+        (Some(dir_pt), Some(scr_pt), Some(calc_val)) => {
+            if scr_pt.effective_time > dir_pt.effective_time + chrono::Duration::hours(24) {
+                Some(calc_val)
+            } else if dir_pt.effective_time > scr_pt.effective_time + chrono::Duration::hours(24) {
+                Some(dir_pt.value)
+            } else {
+                Some(dir_pt.value.min(calc_val))
+            }
+        }
+        (Some(dir_pt), _, _) => Some(dir_pt.value),
+        (None, _, Some(calc_val)) => Some(calc_val),
+        _ => None,
+    };
+    let verified_crcl = match (verified_scr_mg_dl, age_years, verified_weight_kg, biological_sex) {
+        (Some(scr), Some(age), Some(wt), Some(sex)) => {
+            calc_crcl_cockcroft_gault(scr, age, wt, sex)
+        }
+        _ => None,
+    };
+
+    // Flag trusted vs untrusted lab discrepancy (e.g. poisoning attempt on SCr)
+    for trend in &lab_trends {
+        if let (Some(v), Some(any)) = (&trend.latest_verified, &trend.latest_any)
+            && !any.trust_tier.is_clinician_verified()
+            && (v.value - any.value).abs() / v.value.max(0.1) > 0.25
+        {
+            contradictions.push(ContradictionFlag {
+                code: "UNVERIFIED_LAB_DIVERGENCE".to_string(),
+                summary: format!(
+                    "{}: {} value ({} {}) diverges from Clinician-Verified EHR value ({} {}). Verified EHR value remains authoritative for safety rules.",
+                    trend.display,
+                    any.trust_tier.label(),
+                    any.value,
+                    any.unit,
+                    v.value,
+                    v.unit
+                ),
+                references: vec![v.provenance.citation_tag(), any.provenance.citation_tag()],
+            });
+        }
+    }
+
+    let allergy_status = if !allergies.is_empty() {
+        AllergyStatus::KnownAllergies
+    } else if nkda_documented {
+        AllergyStatus::NkdaDocumented
+    } else {
+        AllergyStatus::UnknownNoData
+    };
+
+    readset_entries.sort();
+    let safety_readset_sha256 = sha256_hex(readset_entries.join("\n").as_bytes());
+
+    let mut active_medications: Vec<CompiledMedication> =
+        active_med_groups.into_values().collect();
+    active_medications.sort_by(|a, b| a.medication_name.cmp(&b.medication_name));
+    let mut stopped_medications: Vec<CompiledMedication> =
+        stopped_med_groups.into_values().collect();
+    stopped_medications.sort_by(|a, b| a.medication_name.cmp(&b.medication_name));
+    let mut conditions: Vec<CompiledCondition> = condition_groups.into_values().collect();
+    conditions.sort_by(|a, b| a.display.cmp(&b.display));
+    encounters.sort_by(|a, b| a.period_start.cmp(&b.period_start).then(a.id.cmp(&b.id)));
+    documents.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    allergies.sort_by(|a, b| {
+        a.substance
+            .cmp(&b.substance)
+            .then(a.provenance.resource_id.cmp(&b.provenance.resource_id))
+    });
+    contradictions.sort_by(|a, b| a.code.cmp(&b.code).then(a.summary.cmp(&b.summary)));
+    quarantine.sort_by(|a, b| a.resource_id.cmp(&b.resource_id));
+
+    let completeness = snapshot.completeness().clone();
+    CompiledChart {
+        patient_id: snapshot.patient_id().to_string(),
+        as_of,
+        completeness: completeness.clone(),
+        notices: snapshot.notices().to_vec(),
+        safety_banner: SafetyBanner {
+            patient_id: snapshot.patient_id().to_string(),
+            patient_name,
+            birth_date,
+            age_years,
+            biological_sex,
+            code_status,
+            allergy_status,
+            allergies,
+            verified_egfr,
+            verified_crcl,
+            verified_weight_kg,
+            verified_scr_mg_dl,
+            completeness,
+        },
+        active_medications,
+        stopped_medications,
+        conditions,
+        lab_trends,
+        encounters,
+        documents,
+        contradiction_flags: contradictions,
+        unprocessed_quarantine: quarantine,
+        safety_readset_sha256,
+    }
+}
+
+pub fn check_quarantine(env: &StoredResourceEnvelope) -> Option<QuarantineReason> {
+    let raw = &env.raw_json;
+    if raw
+        .get("modifierExtension")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Some(QuarantineReason::UnrecognizedModifierExtension);
+    }
+    if raw.get("doNotPerform").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(QuarantineReason::DoNotPerformFlagged);
+    }
+    if raw.get("status").and_then(|v| v.as_str()) == Some("entered-in-error") {
+        return Some(QuarantineReason::EnteredInError);
+    }
+    if raw
+        .get("verificationStatus")
+        .and_then(|v| v.get("coding"))
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("code"))
+        .and_then(|s| s.as_str())
+        == Some("entered-in-error")
+    {
+        return Some(QuarantineReason::EnteredInError);
+    }
+    None
+}
+
+pub fn is_safety_relevant(resource_type: &str) -> bool {
+    matches!(
+        resource_type,
+        "Patient"
+            | "AllergyIntolerance"
+            | "MedicationRequest"
+            | "MedicationStatement"
+            | "Condition"
+            | "Observation"
+    )
+}
+
+fn extract_patient_name(raw: &Value) -> Option<String> {
+    let names = raw.get("name")?.as_array()?;
+    let first = names.first()?;
+    if let Some(text) = first.get("text").and_then(|t| t.as_str())
+        && !text.is_empty()
+    {
+        return Some(text.to_string());
+    }
+    let given: Vec<&str> = first
+        .get("given")
+        .and_then(|g| g.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let family = first
+        .get("family")
+        .and_then(|f| f.as_str())
+        .unwrap_or_default();
+    let full = format!("{} {}", given.join(" "), family).trim().to_string();
+    if full.is_empty() { None } else { Some(full) }
+}
+
+fn extract_dosage(raw: &Value) -> (Option<f64>, Option<f64>, String) {
+    let instr = raw
+        .get("dosageInstruction")
+        .and_then(|d| d.as_array())
+        .and_then(|a| a.first());
+    let Some(inst) = instr else {
+        return (None, None, String::new());
+    };
+    let sig_text = inst
+        .get("text")
+        .and_then(|s| s.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let dose_mg = inst
+        .get("doseAndRate")
+        .and_then(|d| d.as_array())
+        .and_then(|a| a.first())
+        .and_then(|dr| dr.get("doseQuantity"))
+        .and_then(|dq| {
+            let val = dq.get("value").and_then(|v| v.as_f64())?;
+            let unit = dq
+                .get("unit")
+                .or_else(|| dq.get("code"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match unit.as_str() {
+                "" | "mg" => Some(val),
+                "g" | "gm" => Some(val * 1000.0),
+                "mcg" | "ug" | "μg" => Some(val / 1000.0),
+                _ => None,
+            }
+        });
+    let freq = inst
+        .get("timing")
+        .and_then(|t| t.get("repeat"))
+        .and_then(|r| {
+            let f = r.get("frequency").and_then(|v| v.as_f64())?;
+            let period = r.get("period").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            if period <= 0.0 {
+                return None;
+            }
+            let unit = r
+                .get("periodUnit")
+                .and_then(|u| u.as_str())
+                .unwrap_or("d")
+                .trim()
+                .to_ascii_lowercase();
+            match unit.as_str() {
+                "" | "d" => Some(f / period),
+                "wk" => Some(f / (period * 7.0)),
+                "h" => Some(f * (24.0 / period)),
+                "min" => Some(f * (1440.0 / period)),
+                "s" => Some(f * (86400.0 / period)),
+                _ => None,
+            }
+        });
+    (dose_mg, freq, sig_text)
+}
+
+fn extract_observation_quantity(raw: &Value) -> Option<(f64, String)> {
+    if let Some(vq) = raw.get("valueQuantity") {
+        let val = vq.get("value")?.as_f64()?;
+        let unit = vq
+            .get("unit")
+            .or_else(|| vq.get("code"))
+            .and_then(|u| u.as_str())
+            .unwrap_or_default()
+            .to_string();
+        return Some((val, unit));
+    }
+    if let Some(comps) = raw.get("component").and_then(|c| c.as_array())
+        && let Some(first) = comps.first()
+        && let Some(vq) = first.get("valueQuantity")
+    {
+        let val = vq.get("value")?.as_f64()?;
+        let unit = vq
+            .get("unit")
+            .or_else(|| vq.get("code"))
+            .and_then(|u| u.as_str())
+            .unwrap_or_default()
+            .to_string();
+        return Some((val, unit));
+    }
+    None
+}
+
+pub fn check_allergy_map_has_unknown(status: &AllergyStatus) -> bool {
+    matches!(status, AllergyStatus::UnknownNoData)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consent::{ActorRole, PolicyMode, authorize_snapshot};
+    use serde_json::json;
+
+    #[test]
+    fn permutation_invariant_compilation() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let p = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "1",
+            now,
+            None,
+            json!({"resourceType":"Patient","id":"p1","name":[{"text":"Jane Doe"}],"gender":"female","birthDate":"1960-01-01"}),
+        )
+        .unwrap();
+        let obs1 = StoredResourceEnvelope::new(
+            "p1",
+            "quest",
+            TrustTier::ClinicianVerifiedEhr,
+            "1",
+            now,
+            Some(now - chrono::Duration::days(10)),
+            json!({"resourceType":"Observation","id":"o1","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"2160-0","display":"Serum Creatinine"}]},"valueQuantity":{"value":169.7,"unit":"umol/L"}}),
+        )
+        .unwrap();
+        let obs2 = StoredResourceEnvelope::new(
+            "p1",
+            "labcorp",
+            TrustTier::ClinicianVerifiedEhr,
+            "1",
+            now,
+            Some(now),
+            json!({"resourceType":"Observation","id":"o2","status":"final","code":{"coding":[{"system":"http://loinc.org","code":"4548-4","display":"Hemoglobin A1c"}]},"valueQuantity":{"value":7.4,"unit":"%"}}),
+        )
+        .unwrap();
+
+        let snap_a = authorize_snapshot(
+            "p1",
+            ActorRole::Clinician {
+                clinician_id: "c1".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            vec![p.clone(), obs1.clone(), obs2.clone()],
+            &lex,
+            now,
+        )
+        .unwrap();
+        let snap_b = authorize_snapshot(
+            "p1",
+            ActorRole::Clinician {
+                clinician_id: "c1".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            vec![obs2, p, obs1],
+            &lex,
+            now,
+        )
+        .unwrap();
+
+        let c_a = compile_chart(&snap_a, &lex, now);
+        let c_b = compile_chart(&snap_b, &lex, now);
+        assert_eq!(serde_json::to_string(&c_a).unwrap(), serde_json::to_string(&c_b).unwrap());
+        assert_eq!(c_a.safety_readset_sha256, c_b.safety_readset_sha256);
+    }
+}

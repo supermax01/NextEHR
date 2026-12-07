@@ -1,0 +1,421 @@
+import {
+  AmbientExtraction,
+  AuditEventRecord,
+  AuditHeadAnchor,
+  ClinicalProposal,
+  CommitOutcome,
+  CompiledChart,
+  ConsentGrant,
+  DemoAccountsInfo,
+  PatientListEntry,
+  PilotDashboardSummary,
+  ProposalKind,
+  RemoteFhirStatus,
+  SafetyReport,
+  ValidationResult,
+  WorkspaceResponse,
+} from "./types";
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const text = await res.text();
+    throw new ApiError(res.status, text || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+function authHeaders(jwt?: string, shareSession?: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (jwt) headers["Authorization"] = `Bearer ${jwt}`;
+  if (shareSession) headers["x-share-session"] = shareSession;
+  return headers;
+}
+
+export const api = {
+  health: (signal?: AbortSignal) =>
+    jsonReq<{
+      status: string;
+      version: string;
+      llm_provider: string;
+      data_class: string;
+      remote_fhir_configured: boolean;
+    }>("/api/v1/health", { signal }),
+
+  demoAccounts: (signal?: AbortSignal) =>
+    jsonReq<DemoAccountsInfo>("/api/v1/auth/demo-accounts", { signal }),
+
+  clinicianLogin: (clinician_id: string, display_name: string | undefined, passcode: string) =>
+    jsonReq<{ access_token: string; clinician_id: string; display_name: string; npi: string }>(
+      "/api/v1/auth/clinician/login",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clinician_id, display_name, passcode }),
+      }
+    ),
+
+  patientLogin: (patient_id: string, passcode: string) =>
+    jsonReq<{ access_token: string; patient_id: string; display_name: string }>(
+      "/api/v1/auth/patient/login",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ patient_id, passcode }),
+      }
+    ),
+
+  listPatients: (jwt?: string, signal?: AbortSignal) =>
+    jsonReq<PatientListEntry[]>("/api/v1/patients", {
+      headers: authHeaders(jwt),
+      signal,
+    }),
+
+  getChart: (
+    patientId: string,
+    shareSession?: string,
+    asOf?: string,
+    jwt?: string,
+    signal?: AbortSignal
+  ) => {
+    const qs = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
+    const headers = authHeaders(jwt, shareSession);
+    return jsonReq<{ chart: CompiledChart; safety_findings: SafetyReport; proposals: ClinicalProposal[] }>(
+      `/api/v1/patients/${encodeURIComponent(patientId)}/chart${qs}`,
+      {
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        signal,
+      }
+    );
+  },
+
+  clinicianQuery: (patientId: string, query: string, clinicianJwt?: string, signal?: AbortSignal) =>
+    jsonReq<{
+      workspace: WorkspaceResponse;
+      chart: CompiledChart;
+      safety_findings: SafetyReport;
+      created_proposals: ClinicalProposal[];
+    }>("/api/v1/clinician/query", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify({ patient_id: patientId, query }),
+      signal,
+    }),
+
+  createProposal: (patientId: string, kind: ProposalKind, clinicianJwt?: string) =>
+    jsonReq<ClinicalProposal>("/api/v1/clinician/proposals", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify({ patient_id: patientId, kind }),
+    }),
+
+  signProposal: (
+    proposalId: string,
+    sign_off: {
+      confirmed_payload_sha256: string;
+      ack_warnings_or_indeterminate: boolean;
+      override_rationale: string | null;
+      override_comment: string | null;
+    },
+    clinicianJwt?: string
+  ) =>
+    jsonReq<CommitOutcome>(
+      `/api/v1/clinician/proposals/${encodeURIComponent(proposalId)}/sign`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify({ sign_off }),
+      }
+    ),
+
+  getRawResource: (
+    patientId: string,
+    rtype: string,
+    rid: string,
+    shareSession?: string,
+    jwt?: string,
+    signal?: AbortSignal
+  ) => {
+    const headers = authHeaders(jwt, shareSession);
+    return jsonReq<unknown>(
+      `/api/v1/patients/${encodeURIComponent(patientId)}/raw/${encodeURIComponent(rtype)}/${encodeURIComponent(rid)}`,
+      {
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        signal,
+      }
+    );
+  },
+
+  patientChat: (patientId: string, message: string, patientJwt?: string, signal?: AbortSignal) =>
+    jsonReq<{
+      reply: { narrative: string; verified_citations: string[]; flagged_unverified_count: number };
+      red_flag: { triggered: boolean; category?: string | null; emergency_banner: string };
+      suggested_doctor_questions: string[];
+    }>(`/api/v1/patient/${encodeURIComponent(patientId)}/chat`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(patientJwt),
+      },
+      body: JSON.stringify({ message }),
+      signal,
+    }),
+
+  listGrants: (patientId: string, patientJwt?: string, signal?: AbortSignal) =>
+    jsonReq<ConsentGrant[]>(`/api/v1/patient/${encodeURIComponent(patientId)}/grants`, {
+      headers: authHeaders(patientJwt),
+      signal,
+    }),
+
+  createGrant: (
+    patientId: string,
+    body: {
+      client_name: string;
+      allowed_sensitivities: string[];
+      allow_unstructured_notes: boolean;
+      allow_patient_observation_write: boolean;
+      non_hipaa_disclosure_ack: boolean;
+    },
+    patientJwt?: string
+  ) =>
+    jsonReq<{ grant: ConsentGrant; raw_bearer_token: string }>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/grants`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(patientJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  revokeGrant: (patientId: string, grantId: string, patientJwt?: string) =>
+    jsonReq<{ revoked: boolean }>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/grants/${encodeURIComponent(grantId)}/revoke`,
+      {
+        method: "POST",
+        headers: authHeaders(patientJwt),
+      }
+    ),
+
+  listAudit: (patientId: string, jwt?: string, signal?: AbortSignal) =>
+    jsonReq<{
+      chain_valid: boolean;
+      chain_length: number;
+      chain_error?: string | null;
+      events: AuditEventRecord[];
+    }>(`/api/v1/patient/${encodeURIComponent(patientId)}/audit`, {
+      headers: authHeaders(jwt),
+      signal,
+    }),
+
+  createShareLink: (
+    patientId: string,
+    body: {
+      passcode: string;
+      include_sensitive: boolean;
+      include_unstructured_notes: boolean;
+    },
+    patientJwt?: string
+  ) =>
+    jsonReq<{ share_id: string; expires_at: string }>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/shares`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(patientJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  redeemShareLink: (shareId: string, passcode: string, clinician_name: string) =>
+    jsonReq<{ session_token: string; patient_id: string }>(
+      `/api/v1/shares/${encodeURIComponent(shareId)}/redeem`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ passcode, clinician_name }),
+      }
+    ),
+
+  importBundle: (patientId: string, bundle: unknown, jwt?: string) =>
+    jsonReq<{ imported_count: number }>(
+      `/api/v1/patients/${encodeURIComponent(patientId)}/import`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(jwt),
+        },
+        body: JSON.stringify({ bundle }),
+      }
+    ),
+
+  ambientExtract: (
+    patient_id: string,
+    transcript: string,
+    clinicianJwt?: string,
+    signal?: AbortSignal
+  ) =>
+    jsonReq<AmbientExtraction>("/api/v1/clinician/ambient/extract", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify({ patient_id, transcript }),
+      signal,
+    }),
+
+  transmitErx: (proposal_id: string, pharmacy_ncpdp: string, clinicianJwt?: string) =>
+    jsonReq<{ external_rx_id: string; rail_name: string; status: string }>(
+      "/api/v1/rails/erx/transmit",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify({ proposal_id, pharmacy_ncpdp }),
+      }
+    ),
+
+  submitLabOrder: (patient_id: string, loinc_panels: string[], clinicianJwt?: string) =>
+    jsonReq<{ order_id: string; rail_name: string; status: string }>("/api/v1/rails/labs/order", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify({ patient_id, loinc_panels }),
+    }),
+
+  pullExternalRecords: (patientId: string, jwt?: string) =>
+    jsonReq<{ pulled_count: number; resource_refs: string[] }>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/pull-external-records`,
+      { method: "POST", headers: authHeaders(jwt) }
+    ),
+
+  exportIpsSummary: (
+    patientId: string,
+    pack: "us_core" | "india_abdm" | "eu_ehds",
+    jwt?: string,
+    shareSession?: string,
+    signal?: AbortSignal
+  ) =>
+    jsonReq<unknown>(
+      `/api/v1/patients/${encodeURIComponent(patientId)}/$summary?pack=${encodeURIComponent(pack)}`,
+      {
+        headers: authHeaders(jwt, shareSession),
+        signal,
+      }
+    ),
+
+  shredPatientVault: (patientId: string, patientJwt?: string) =>
+    jsonReq<{ shredded: boolean; audit_chain_preserved: boolean }>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/vault`,
+      { method: "DELETE", headers: authHeaders(patientJwt) }
+    ),
+
+  auditAnchor: (clinicianJwt?: string, signal?: AbortSignal) =>
+    jsonReq<AuditHeadAnchor>("/api/v1/audit/anchor", {
+      headers: authHeaders(clinicianJwt),
+      signal,
+    }),
+
+  validateFhir: (resource: unknown, jwt?: string, signal?: AbortSignal) =>
+    jsonReq<ValidationResult>("/api/v1/fhir/validate", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(jwt),
+      },
+      body: JSON.stringify(resource),
+      signal,
+    }),
+
+  pilotDashboard: (clinicianJwt?: string, signal?: AbortSignal) =>
+    jsonReq<PilotDashboardSummary>("/api/v1/pilot/dashboard", {
+      headers: authHeaders(clinicianJwt),
+      signal,
+    }),
+
+  pilotFeedback: (
+    body: {
+      clinician_id: string;
+      sus_score: number;
+      nasa_tlx_load: number;
+      notes: string;
+    },
+    clinicianJwt?: string
+  ) =>
+    jsonReq<{ feedback_id: string }>("/api/v1/pilot/feedback", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify(body),
+    }),
+
+  remoteFhirStatus: (clinicianJwt?: string, signal?: AbortSignal) =>
+    jsonReq<RemoteFhirStatus>("/api/v1/fhir/remote/status", {
+      headers: authHeaders(clinicianJwt),
+      signal,
+    }),
+
+  remoteFhirSync: (patientId: string, clinicianJwt?: string) =>
+    jsonReq<{
+      synced_count: number;
+      vendor: string;
+      patient_id: string;
+      resource_refs: string[];
+    }>(`/api/v1/fhir/remote/sync/${encodeURIComponent(patientId)}`, {
+      method: "POST",
+      headers: authHeaders(clinicianJwt),
+    }),
+
+  remoteFhirCommit: (
+    proposalId: string,
+    sign_off: {
+      confirmed_payload_sha256: string;
+      ack_warnings_or_indeterminate: boolean;
+      override_rationale: string | null;
+      override_comment: string | null;
+    },
+    clinicianJwt?: string
+  ) =>
+    jsonReq<CommitOutcome>(
+      `/api/v1/fhir/remote/commit/${encodeURIComponent(proposalId)}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify({ sign_off }),
+      }
+    ),
+};

@@ -1,0 +1,37 @@
+services:
+  nextehr-server:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      NEXTEHR_ADDR: "0.0.0.0:8080"
+      NEXTEHR_DB_PATH: "/data/nextehr.db"
+      NEXTEHR_DATA_CLASS: "synthetic_only"
+      NEXTEHR_PUBLIC_BASE_URL: "http://localhost:5173"
+      NEXTEHR_FHIR_BASE_URL: "${NEXTEHR_FHIR_BASE_URL:-}"
+      NEXTEHR_FHIR_VENDOR: "${NEXTEHR_FHIR_VENDOR:-helios_hfs}"
+    volumes:
+      - nextehr-data:/data
+
+  helios-hfs:
+    image: ghcr.io/heliossoftware/hfs:latest
+    ports:
+      - "127.0.0.1:8085:8080"
+    profiles: ["fhir"]
+
+  frontend:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      VITE_API_PROXY_TARGET: "http://nextehr-server:8080"
+    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+    ports:
+      - "127.0.0.1:5173:5173"
+    depends_on:
+      - nextehr-server
+
+volumes:
+  nextehr-data:
