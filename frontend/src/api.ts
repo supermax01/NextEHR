@@ -13,6 +13,7 @@ import {
   RemoteFhirStatus,
   SafetyReport,
   ValidationResult,
+  VerifiedOAuthClient,
   WorkspaceResponse,
 } from "./types";
 
@@ -418,4 +419,42 @@ export const api = {
         body: JSON.stringify({ sign_off }),
       }
     ),
+
+  oauthClientInfo: (client_id: string, redirect_uri: string, signal?: AbortSignal) =>
+    jsonReq<VerifiedOAuthClient>(
+      `/api/v1/oauth/client-info?client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirect_uri)}`,
+      { signal }
+    ),
+
+  oauthAuthorizeDecision: (
+    body: {
+      patient_id: string;
+      client_name: string;
+      client_id: string;
+      redirect_uri: string;
+      code_challenge: string;
+      code_challenge_method: string;
+      resource: string;
+      state?: string;
+      scope?: string;
+      allowed_sensitivities?: string[];
+      allow_unstructured_notes?: boolean;
+      non_hipaa_disclosure_ack: boolean;
+      decision: "approve" | "deny";
+    },
+    patientJwt: string
+  ) =>
+    jsonReq<{
+      code?: string;
+      iss: string;
+      redirect_to: string;
+      status?: string;
+    }>("/oauth/authorize", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(patientJwt),
+      },
+      body: JSON.stringify(body),
+    }),
 };

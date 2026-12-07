@@ -1,9 +1,11 @@
 use crate::ambient::{AmbientExtraction, extract_ambient_encounter};
 use crate::auth::{
     AuthorizePkceRequest, ClinicianClaims, ExchangePkceTokenRequest, PatientClaims,
-    build_smart_launch_url, compute_pkce_s256, exchange_pkce_token, issue_clinician_token,
+    SmartConfiguration, VerifiedOAuthClient, append_query_params, build_smart_launch_url,
+    compute_pkce_s256, exchange_pkce_token, is_smart_issuer_allowed, issue_clinician_token,
     issue_patient_token, issue_pkce_auth_code, oauth_authorization_server_metadata,
-    oauth_protected_resource_metadata, verify_clinician_token, verify_patient_token,
+    oauth_protected_resource_metadata, resolve_oauth_client, verify_clinician_token,
+    verify_patient_token,
 };
 use crate::fhir_http::HttpFhirStore;
 use crate::llm::{
@@ -15,7 +17,11 @@ use crate::rails::{
     ErxRail, HiePullRail, LabOrderRail, RailError, SandboxErxRail, SandboxHiePullRail,
     SandboxLabRail,
 };
-use crate::store::{AuditEventRecord, PatientListEntry, ShareLinkRecord, SqliteFhirStore};
+use crate::ssrf::{self, SsrfPolicy};
+use crate::store::{
+    AuditEventRecord, PatientListEntry, ShareLinkRecord, SmartLaunchStateRecord, SqliteFhirStore,
+};
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware;
@@ -57,6 +63,9 @@ pub struct AppState {
     pub data_class: DataClass,
     pub jwt_secret: Vec<u8>,
     pub public_base_url: String,
+    pub frontend_base_url: String,
+    pub allow_loopback_ssrf_for_tests: bool,
+    pub smart_issuer_allowlist: Vec<String>,
     pub erx_rail: Arc<dyn ErxRail>,
     pub lab_rail: Arc<dyn LabOrderRail>,
     pub hie_rail: Arc<dyn HiePullRail>,
@@ -77,12 +86,31 @@ impl AppState {
             data_class,
             jwt_secret: b"nextehr-dev-jwt-secret-rotate-in-prod".to_vec(),
             public_base_url: "http://127.0.0.1:8080".to_string(),
+            frontend_base_url: "http://127.0.0.1:8080".to_string(),
+            allow_loopback_ssrf_for_tests: data_class == DataClass::SyntheticOnly,
+            smart_issuer_allowlist: default_smart_issuer_allowlist(),
             erx_rail: Arc::new(SandboxErxRail),
             lab_rail: Arc::new(SandboxLabRail),
             hie_rail: Arc::new(SandboxHiePullRail),
             remote_fhir: None,
         }
     }
+
+    pub fn ssrf_policy(&self) -> SsrfPolicy {
+        SsrfPolicy {
+            allow_loopback_http: self.data_class == DataClass::SyntheticOnly
+                && self.allow_loopback_ssrf_for_tests,
+        }
+    }
+}
+
+pub fn default_smart_issuer_allowlist() -> Vec<String> {
+    vec![
+        "https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4".to_string(),
+        "https://fhir-myrecord.cerner.com/r4".to_string(),
+        "https://api.medplum.com/fhir/R4".to_string(),
+        "https://hfs.heliossoftware.com".to_string(),
+    ]
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -117,6 +145,11 @@ pub fn build_router(state: AppState) -> Router {
     {
         allowed_origins.push(pub_origin);
     }
+    if let Ok(fe_origin) = HeaderValue::from_str(state.frontend_base_url.trim_end_matches('/'))
+        && !allowed_origins.contains(&fe_origin)
+    {
+        allowed_origins.push(fe_origin);
+    }
 
     let cors = CorsLayer::new()
         .allow_origin(allowed_origins)
@@ -141,7 +174,11 @@ pub fn build_router(state: AppState) -> Router {
             "/.well-known/oauth-authorization-server",
             get(well_known_auth_server_handler),
         )
-        .route("/oauth/authorize", post(oauth_authorize_handler))
+        .route(
+            "/oauth/authorize",
+            get(oauth_authorize_get_handler).post(oauth_authorize_handler),
+        )
+        .route("/api/v1/oauth/client-info", get(oauth_client_info_handler))
         .route("/oauth/token", post(oauth_token_handler))
         .route("/auth/smart/launch", get(smart_launch_handler))
         .route("/auth/smart/callback", get(smart_callback_handler))
@@ -1327,6 +1364,107 @@ async fn well_known_auth_server_handler(State(state): State<AppState>) -> Json<V
     Json(oauth_authorization_server_metadata(&state.public_base_url))
 }
 
+#[derive(Deserialize)]
+struct OAuthAuthorizeGetQuery {
+    response_type: Option<String>,
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    code_challenge_method: Option<String>,
+    resource: String,
+    state: Option<String>,
+    scope: Option<String>,
+}
+
+async fn oauth_authorize_get_handler(
+    State(state): State<AppState>,
+    Query(q): Query<OAuthAuthorizeGetQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    if q.response_type.as_deref() != Some("code") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported response_type; expected 'code'".to_string(),
+        ));
+    }
+    if q.code_challenge_method.as_deref() != Some("S256") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "OAuth 2.1 requires code_challenge_method=S256".to_string(),
+        ));
+    }
+    if q.code_challenge.trim().len() < 43 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid PKCE code_challenge".to_string(),
+        ));
+    }
+    let expected_aud = format!("{}/mcp/patient", state.public_base_url.trim_end_matches('/'));
+    if q.resource.trim_end_matches('/') != expected_aud {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Invalid resource audience; expected {}", expected_aud),
+        ));
+    }
+
+    // Verify client_id & redirect_uri BEFORE performing any redirect (prevents open redirect).
+    let verified = resolve_oauth_client(&q.client_id, &q.redirect_uri, &state.ssrf_policy())
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let consent_base = format!(
+        "{}/oauth/consent",
+        state.frontend_base_url.trim_end_matches('/')
+    );
+    let mut params: Vec<(&str, &str)> = vec![
+        ("client_id", &verified.client_id),
+        ("redirect_uri", &verified.redirect_uri),
+        ("code_challenge", q.code_challenge.trim()),
+        ("code_challenge_method", "S256"),
+        ("resource", expected_aud.as_str()),
+    ];
+    if let Some(st) = q.state.as_deref().filter(|s| !s.is_empty()) {
+        params.push(("state", st));
+    }
+    if let Some(sc) = q.scope.as_deref().filter(|s| !s.is_empty()) {
+        params.push(("scope", sc));
+    }
+    let target = append_query_params(&consent_base, &params)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut resp = Response::new(axum::body::Body::empty());
+    *resp.status_mut() = StatusCode::FOUND;
+    resp.headers_mut().insert(
+        axum::http::header::LOCATION,
+        HeaderValue::from_str(&target).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+    );
+    resp.headers_mut()
+        .insert("Cache-Control", HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct OAuthClientInfoQuery {
+    client_id: String,
+    redirect_uri: String,
+}
+
+async fn oauth_client_info_handler(
+    State(state): State<AppState>,
+    Query(q): Query<OAuthClientInfoQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let verified: VerifiedOAuthClient =
+        resolve_oauth_client(&q.client_id, &q.redirect_uri, &state.ssrf_policy())
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let mut resp = Json(verified).into_response();
+    resp.headers_mut()
+        .insert("Cache-Control", HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    Ok(resp)
+}
+
 async fn oauth_authorize_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1345,23 +1483,140 @@ async fn oauth_authorize_handler(
         ));
     }
     req.patient_id = claims.sub;
-    let expected_aud = format!("{}/mcp/patient", state.public_base_url.trim_end_matches('/'));
+
+    let issuer = state.public_base_url.trim_end_matches('/').to_string();
+    let expected_aud = format!("{}/mcp/patient", issuer);
+
+    let browser_client = if req.client_id.is_some() || req.redirect_uri.is_some() {
+        let cid = req.client_id.as_deref().unwrap_or("");
+        let ruri = req.redirect_uri.as_deref().unwrap_or("");
+        let verified = resolve_oauth_client(cid, ruri, &state.ssrf_policy())
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        req.client_name = verified.client_name.clone();
+        Some(verified)
+    } else {
+        None
+    };
+
+    if req.decision.as_deref() == Some("deny") {
+        let Some(verified) = browser_client else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Consent denial requires verified client_id and redirect_uri".to_string(),
+            ));
+        };
+        let mut params: Vec<(&str, &str)> = vec![("error", "access_denied"), ("iss", &issuer)];
+        if let Some(st) = req.state.as_deref().filter(|s| !s.is_empty()) {
+            params.push(("state", st));
+        }
+        let redirect_to = append_query_params(&verified.redirect_uri, &params)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        return Ok(Json(json!({
+            "status": "denied",
+            "iss": issuer,
+            "redirect_to": redirect_to
+        })));
+    }
+
+    let state_param = req.state.clone();
     let rec = issue_pkce_auth_code(&state.store, req, &expected_aud, Utc::now())
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(json!({
-        "code": rec.code,
-        "expires_at": rec.expires_at,
-        "resource": rec.resource_audience
-    })))
+    if let Some(verified) = browser_client {
+        let mut params: Vec<(&str, &str)> = vec![("code", &rec.code), ("iss", &issuer)];
+        if let Some(st) = state_param.as_deref().filter(|s| !s.is_empty()) {
+            params.push(("state", st));
+        }
+        let redirect_to = append_query_params(&verified.redirect_uri, &params)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(Json(json!({
+            "code": rec.code,
+            "expires_at": rec.expires_at,
+            "resource": rec.resource_audience,
+            "iss": issuer,
+            "state": state_param,
+            "redirect_to": redirect_to
+        })))
+    } else {
+        Ok(Json(json!({
+            "code": rec.code,
+            "expires_at": rec.expires_at,
+            "resource": rec.resource_audience
+        })))
+    }
+}
+
+fn parse_oauth_token_request(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<ExchangePkceTokenRequest, String> {
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ct.starts_with("application/x-www-form-urlencoded") {
+        let body_s = std::str::from_utf8(body).map_err(|_| "Invalid UTF-8 form body".to_string())?;
+        let dummy = reqwest::Url::parse(&format!("http://form.local/?{}", body_s))
+            .map_err(|e| format!("Invalid form payload: {}", e))?;
+        let mut grant_type = None;
+        let mut code = None;
+        let mut code_verifier = None;
+        let mut resource = None;
+        let mut client_id = None;
+        let mut redirect_uri = None;
+        for (k, v) in dummy.query_pairs() {
+            match k.as_ref() {
+                "grant_type" => grant_type = Some(v.into_owned()),
+                "code" => code = Some(v.into_owned()),
+                "code_verifier" => code_verifier = Some(v.into_owned()),
+                "resource" => resource = Some(v.into_owned()),
+                "client_id" => client_id = Some(v.into_owned()),
+                "redirect_uri" => redirect_uri = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        return Ok(ExchangePkceTokenRequest {
+            grant_type: grant_type.ok_or("Missing grant_type")?,
+            code: code.ok_or("Missing code")?,
+            code_verifier: code_verifier.ok_or("Missing code_verifier")?,
+            resource: resource.ok_or("Missing resource (RFC 8707)")?,
+            client_id,
+            redirect_uri,
+        });
+    }
+    serde_json::from_slice::<ExchangePkceTokenRequest>(body)
+        .map_err(|e| format!("Invalid OAuth token request payload: {}", e))
 }
 
 async fn oauth_token_handler(
     State(state): State<AppState>,
-    Json(req): Json<ExchangePkceTokenRequest>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    let tok = exchange_pkce_token(&state.store, req, Utc::now())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(json!(tok)))
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req = match parse_oauth_token_request(&headers, &body) {
+        Ok(r) => r,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_request", "error_description": msg })),
+            )
+                .into_response();
+        }
+    };
+    match exchange_pkce_token(&state.store, req, Utc::now()) {
+        Ok(tok) => {
+            let mut resp = Json(json!(tok)).into_response();
+            resp.headers_mut()
+                .insert("Cache-Control", HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant", "error_description": msg })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1380,37 +1635,72 @@ async fn smart_launch_handler(
     let iss = q
         .iss
         .as_deref()
-        .unwrap_or("https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4");
-    let iss_allowed = iss.starts_with("https://fhir.epic.com/")
-        || iss.starts_with("https://fhir-myrecord.cerner.com/")
-        || iss.starts_with("https://api.medplum.com/")
-        || iss.starts_with("https://hfs.heliossoftware.com/")
-        || iss.starts_with("http://127.0.0.1")
-        || iss.starts_with("http://localhost")
-        || state
-            .remote_fhir
-            .as_ref()
-            .is_some_and(|rf| iss.starts_with(&rf.base_url));
-    if !iss_allowed {
+        .unwrap_or("https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4")
+        .trim_end_matches('/');
+
+    let remote_base = state.remote_fhir.as_ref().map(|rf| rf.base_url.as_str());
+    is_smart_issuer_allowed(iss, &state.smart_issuer_allowlist, remote_base, state.data_class)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let policy = state.ssrf_policy();
+    let well_known_url = format!("{}/.well-known/smart-configuration", iss);
+    let smart_val = ssrf::fetch_json_bounded(&well_known_url, &policy, 32 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("SMART discovery failed: {}", e)))?;
+    let smart_cfg: SmartConfiguration = serde_json::from_value(smart_val)
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid smart-configuration JSON: {}", e)))?;
+
+    if !smart_cfg
+        .code_challenge_methods_supported
+        .iter()
+        .any(|m| m == "S256")
+    {
         return Err((
-            StatusCode::BAD_REQUEST,
-            "Untrusted SMART iss issuer rejected".to_string(),
+            StatusCode::BAD_GATEWAY,
+            "SMART server does not advertise S256 PKCE support".to_string(),
         ));
     }
+    if let Some(cfg_iss) = &smart_cfg.issuer
+        && cfg_iss.trim_end_matches('/') != iss
+    {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "SMART smart-configuration issuer mismatch".to_string(),
+        ));
+    }
+    ssrf::validate_and_resolve_url(&smart_cfg.authorization_endpoint, &policy)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid SMART authorization_endpoint: {}", e)))?;
+    ssrf::validate_and_resolve_url(&smart_cfg.token_endpoint, &policy)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid SMART token_endpoint: {}", e)))?;
+
     let client_id = q.client_id.as_deref().unwrap_or("nextehr-sidecar-client");
+    let redirect_uri = format!("{}/auth/smart/callback", state.public_base_url.trim_end_matches('/'));
     let random_verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let challenge = compute_pkce_s256(&random_verifier);
     let random_state = Uuid::new_v4().to_string();
     let now = Utc::now();
     state
         .store
-        .save_smart_launch_state(&random_state, iss, &random_verifier, &claims.sub, now)
+        .save_smart_launch_state(&SmartLaunchStateRecord {
+            state: random_state.clone(),
+            iss: iss.to_string(),
+            token_endpoint: smart_cfg.token_endpoint.clone(),
+            client_id: client_id.to_string(),
+            redirect_uri: redirect_uri.clone(),
+            code_verifier: random_verifier,
+            clinician_id: claims.sub,
+            created_at: now,
+            expires_at: now + chrono::Duration::minutes(10),
+        })
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
     let auth_url = build_smart_launch_url(
-        "https://fhir.epic.com/interconnect-fhir-oauth/oauth2/authorize",
+        &smart_cfg.authorization_endpoint,
         iss,
         client_id,
-        &format!("{}/auth/smart/callback", state.public_base_url),
+        &redirect_uri,
         q.launch.as_deref(),
         &challenge,
         &random_state,
@@ -1418,6 +1708,8 @@ async fn smart_launch_handler(
     Ok(Json(json!({
         "smart_launch_url": auth_url,
         "iss": iss,
+        "authorization_endpoint": smart_cfg.authorization_endpoint,
+        "token_endpoint": smart_cfg.token_endpoint,
         "client_id": client_id,
         "state": random_state
     })))
@@ -1427,21 +1719,23 @@ async fn smart_launch_handler(
 struct SmartCallbackQuery {
     code: Option<String>,
     state: Option<String>,
+    auto_sync: Option<bool>,
 }
 
 async fn smart_callback_handler(
     State(state): State<AppState>,
     Query(q): Query<SmartCallbackQuery>,
-) -> Result<Json<Value>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let Some(code) = q.code.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err((StatusCode::BAD_REQUEST, "Missing authorization code".to_string()));
     };
     let Some(st) = q.state.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err((StatusCode::BAD_REQUEST, "Missing state parameter".to_string()));
     };
-    let Some((iss, _verifier, clinician_id)) = state
+    let now = Utc::now();
+    let Some(rec) = state
         .store
-        .consume_smart_launch_state(st, Utc::now())
+        .consume_smart_launch_state(st, now)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     else {
         return Err((
@@ -1449,13 +1743,91 @@ async fn smart_callback_handler(
             "Invalid, expired, or already-used SMART state".to_string(),
         ));
     };
-    Ok(Json(json!({
-        "status": "smart_callback_verified",
-        "code_present": !code.is_empty(),
-        "iss": iss,
-        "clinician_id": clinician_id,
+
+    let policy = state.ssrf_policy();
+    let token_val = ssrf::post_form_json_bounded(
+        &rec.token_endpoint,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &rec.redirect_uri),
+            ("client_id", &rec.client_id),
+            ("code_verifier", &rec.code_verifier),
+        ],
+        &policy,
+        32 * 1024,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("SMART token exchange failed: {}", e)))?;
+
+    let access_token = token_val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or((
+            StatusCode::BAD_GATEWAY,
+            "SMART token response missing access_token".to_string(),
+        ))?
+        .to_string();
+    let patient_ctx = token_val
+        .get("patient")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| HttpFhirStore::is_valid_fhir_id(s))
+        .map(str::to_string);
+
+    let mut synced_count = 0usize;
+    if let Some(ref pid) = patient_ctx
+        && q.auto_sync != Some(false)
+    {
+        let fhir_client = HttpFhirStore::new(
+            &rec.iss,
+            Some(access_token),
+            crate::fhir_http::VendorProfile::GenericFhirR4,
+            Some(state.store.clone()),
+        );
+        let envs = fhir_client
+            .fetch_patient_envelopes(pid)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("SMART FHIR sync failed: {}", e)))?;
+        let mut refs = Vec::new();
+        for env in &envs {
+            state
+                .store
+                .upsert_envelope(env)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            refs.push(format!("{}/{}", env.resource_type, env.resource_id));
+        }
+        synced_count = envs.len();
+        state
+            .store
+            .append_audit_event(
+                pid,
+                "clinician",
+                &rec.clinician_id,
+                "SMART_LAUNCH_SYNC",
+                refs.clone(),
+                &sha256_hex(refs.join(",").as_bytes()),
+                now,
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    let mut resp = Json(json!({
+        "status": "smart_callback_exchanged",
+        "iss": rec.iss,
+        "clinician_id": rec.clinician_id,
+        "patient_id": patient_ctx,
+        "synced_count": synced_count,
         "state": st
-    })))
+    }))
+    .into_response();
+    resp.headers_mut()
+        .insert("Cache-Control", HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

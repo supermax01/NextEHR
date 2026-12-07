@@ -4,7 +4,7 @@
 
 > [!WARNING]
 > **Prototype / Non-Clinical Software Disclaimer**  
-> NextEHR v0.1 is an open-source research and architecture prototype tested on synthetic data. It is **not** ONC-certified, **not** cleared as Software as a Medical Device (SaMD), and **not** intended for live clinical care or production Protected Health Information (PHI) without independent security, regulatory, HIPAA/BAA, and clinical validation.
+> NextEHR v0.2 is an open-source research and architecture prototype tested on synthetic data. It is **not** ONC-certified, **not** cleared as Software as a Medical Device (SaMD), and **not** intended for live clinical care or production Protected Health Information (PHI) without independent security, regulatory, HIPAA/BAA, and clinical validation.
 
 ---
 
@@ -15,9 +15,10 @@ Legacy EHRs were architected for a pre-agent era: monolithic proprietary databas
 NextEHR flips that architecture inside out. Instead of bolting an LLM chatbot onto a legacy screen, NextEHR treats **AI agents as first-class interfaces** and builds the **headless Rust kernel as the clinical safety, consent, and cryptographic trust boundary**:
 
 1. **Patient-Owned Personal Health Vault (Web App + `/mcp/patient`)**
-   - **Bring Your Own Agent via MCP**: Patients authorize personal AI assistants (mobile agents, Claude, ChatGPT, or local agents) over **OAuth 2.1 + PKCE (`S256`)** with **RFC 8707** resource audience binding (`Streamable HTTP MCP`), revocable with one click.
-   - **Pre-Compilation Consent Firewall (`AuthorizedSnapshot`)**: Consent segmentation runs *before* chart compilation — never as prompt instructions. Sensitive categories (42 CFR Part 2 substance use, behavioral health, HIV/STI, reproductive, genetic) and unstructured notes default to **deny**, with inferred sensitivity checks across medications (including SCD RxCUIs), LOINC labs, encounters, allergies, and clinical narratives.
-   - **Portability Without Lock-In**: Export consent-filtered **HL7 IPS (ISO 27269)** bundles across US Core, India ABDM, and EU EHDS packs, or generate **Passcode-Protected Doctor Share Links** (`POST`-only redemption, zero PHI on `GET`, immediate revocation).
+   - **Bring Your Own Agent via MCP Authorization `2026-07-28`**: Patients authorize personal AI assistants (mobile agents, Claude, ChatGPT, or local agents) over **OAuth 2.1 + PKCE (`S256`)** with **Client ID Metadata Documents (CIMD)**, **RFC 9207** `iss` binding, **RFC 8707** resource audience binding (`Streamable HTTP MCP`), and a dedicated browser consent page (`/oauth/consent`) — revocable with one click.
+   - **Pre-Compilation Consent Firewall (`AuthorizedSnapshot`)**: Consent segmentation runs *before* chart compilation — never as prompt instructions. Sensitive categories (42 CFR Part 2 substance use, behavioral health, HIV/STI, reproductive, genetic) and unstructured notes default to **deny**, with inferred sensitivity checks across single- and multi-ingredient medications (including SCD/SBD RxCUIs), LOINC labs, encounters, allergies, and clinical narratives.
+   - **Apple Health & USCDI FHIR R4 Import + IPS Portability**: Upload Apple Health / USCDI FHIR R4 JSON directly in the Patient Vault (`/patient`), export consent-filtered **HL7 IPS (ISO 27269)** bundles across US Core, India ABDM, and EU EHDS packs, or generate **Passcode-Protected Doctor Share Links** (`POST`-only redemption, zero PHI on `GET`, immediate revocation).
+   - **HL7 SMART App Launch v2.2.0 Discovery & Sync**: Clinicians connect via SSRF-guarded `.well-known/smart-configuration` discovery, strict parsed-URL `iss` allowlisting, atomic single-use PKCE token exchange, and automatic FHIR R4 chart sync without leaking raw OAuth tokens.
    - **Right to Delete (Crypto-Shredding)**: Destroying a patient's AES-256-GCM Data Encryption Key (`shred_patient_vault`) atomically purges vault records, drafts, shares, and pending PKCE codes while keeping the HMAC-SHA256 audit chain intact and verifiable.
 
 2. **Zero-Chrome Clinician Copilot (Sidecar & Standalone Workspace)**
@@ -26,7 +27,7 @@ NextEHR flips that architecture inside out. Instead of bolting an LLM chatbot on
    - **No Autonomous Agent Prescribing**: LLMs are strictly untrusted read/drafting assistants — external providers have `proposed_draft` stripped, clinical orders pass through a deterministic 4-valued safety lattice (`Pass`, `Warn`, `Indeterminate`, `Block`), and commits require a fresh verified clinician JWT + `safety_readset_sha256` TOCTOU lock.
 
 3. **Deterministic Rust Kernel as the MOAT**
-   - Every safety rule (drug-allergy cross-reactivity by beta-lactam R1 side chain, DDIs, renal CrCl/eGFR dosing, contraindicated conditions, max daily dose normalization across `mg`/`g`/`mcg` and period units), unit conversion (UCUM), asymmetric `TrustTier` resolution, citation grounding verification, and envelope encryption is enforced deterministically in Rust — never delegated to probabilistic LLM outputs.
+   - Every safety rule (beta-lactam R1 side-chain homology, multi-ingredient RxNorm combo expansion across `COMBO_TABLE`, DDIs, QTc prolongation stacking, pregnancy teratogenicity from conditions or qualitative/quantitative hCG, pediatric contraindications and verified `mg/kg/day` caps, cumulative Acetaminophen `> 4000 mg/day` stacking, renal CrCl/eGFR dosing, and unit normalization across `mg`/`g`/`mcg` and period units), UCUM conversion, asymmetric `TrustTier` resolution, citation grounding verification, anti-SSRF DNS pinning, and envelope encryption is enforced deterministically in Rust — never delegated to probabilistic LLM outputs.
 
 ---
 
@@ -126,9 +127,9 @@ sequenceDiagram
 
 ---
 
-## Kernel Invariants & 8-Gate Evaluation Suite
+## Kernel Invariants & 9-Gate Evaluation Suite
 
-NextEHR includes a standalone 8-gate safety, privacy, cryptography, and FHIR interoperability harness ([crates/nextehr-eval](crates/nextehr-eval/src/main.rs)) verifying **58/58 automated checks (100%)** out of the box (using an in-process Axum FHIR R4 mock when `NEXTEHR_FHIR_BASE_URL` is unset, or against a live Helios HFS instance when configured):
+NextEHR includes a standalone 9-gate safety, privacy, cryptography, and FHIR interoperability harness ([crates/nextehr-eval](crates/nextehr-eval/src/main.rs)) verifying **65/65 automated checks (100%)** out of the box (using an in-process Axum FHIR R4 mock when `NEXTEHR_FHIR_BASE_URL` is unset, or against a live Helios HFS instance when configured):
 
 | Gate | Domain Verified | Key Invariants Checked |
 |---|---|---|
@@ -140,6 +141,7 @@ NextEHR includes a standalone 8-gate safety, privacy, cryptography, and FHIR int
 | **Gate 6** | HL7 IPS & US Core 6.1 Validator (`3/3`) | ISO 27269 bundle export across US Core / India ABDM / EU EHDS packs, IPS re-import round-trip, US Core schema & `modifierExtension` rejection |
 | **Gate 7** | Remote FHIR R4 Outbox Saga & Rails (`6/6`) | `HttpFhirStore` `EpicSmart` (`PendedEhrDraft`) vs `HeliosHfs` (`CommittedAtomic` + read-back), unreachable server `UnknownOutcome`, ambient SOAP extraction, `ErxRail`, HIE pull & telemetry |
 | **Gate 8** | Security Hardening & FHIR Round-Trip (`14/14`) | 401 enforcement, passcode & share-TTL bounds, share revocation, anti-spoofing, trust-tier downgrade rejection, SCD/SNOMED/undated-lab/eRx-promotion/dosage-unit regressions, AAD tag tamper, vault purge, anti-SSRF host validation, remote `409 Conflict` lock, live/mock FHIR R4 round-trip |
+| **Gate 9** | v0.2 Interop & Expanded Safety Kernel (`7/7`) | SMART App Launch v2.2.0 discovery & single-use PKCE sync, MCP `2026-07-28` CIMD + RFC 9207 `iss` + browser consent redirect, multi-ingredient combos (`Augmentin`, `Suboxone`, `Percocet` + APAP `>4000mg/day`), QTc prolongation stacking, pregnancy teratogenicity (condition & qualitative hCG union), pediatric contraindications + verified `mg/kg/day` dosing cap, and 500-patient synthetic stress corpus (100% invariance, `<25ms` p95) |
 
 ---
 
@@ -149,13 +151,14 @@ NextEHR includes a standalone 8-gate safety, privacy, cryptography, and FHIR int
 NextEHR/
 ├── crates/
 │   ├── nextehr-core/     # Consent firewall, bi-temporal FHIR compiler, UCUM normalization,
-│   │                     # IPS (ISO 27269) packs, US Core 6.1 validator, citation verifier, micro-lexicon
-│   ├── nextehr-safety/   # Deterministic DDI/allergy/renal/dose rules & two-phase write gate
-│   ├── nextehr-server/   # Axum REST + rmcp Streamable HTTP MCP server, OAuth 2.1 PKCE, JWT auth,
-│   │                     # SQLite + AES-256-GCM envelope store, HMAC audit chain, HttpFhirStore (R4), LLM providers
-│   └── nextehr-eval/     # 8-gate clinical safety, privacy, cryptography & FHIR integration harness
-├── frontend/             # React 19 + TypeScript + Vite SPA (/patient, /clinician, /share/:id, /pilot)
-├── .github/workflows/    # CI running workspace tests, 8-gate eval harness, and frontend build
+│   │                     # IPS (ISO 27269) packs, US Core 6.1 validator, citation verifier, multi-ingredient lexicon
+│   ├── nextehr-safety/   # Deterministic DDI/allergy/renal/QTc/pregnancy/pediatric/dose rules & two-phase write gate
+│   ├── nextehr-server/   # Axum REST + rmcp Streamable HTTP MCP server, CIMD/OAuth 2.1 PKCE, SMART v2.2, JWT auth,
+│   │                     # anti-SSRF guard, SQLite + AES-256-GCM envelope store, HMAC audit chain, HttpFhirStore (R4)
+│   └── nextehr-eval/     # 9-gate clinical safety, privacy, cryptography & FHIR integration harness (+ 500-patient corpus)
+├── frontend/             # React 19 + TypeScript + Vite SPA (/patient, /clinician, /oauth/consent, /share/:id, /pilot)
+├── .github/workflows/    # CI running workspace tests, 9-gate eval harness, and frontend build
+├── CONTRIBUTING.md       # Architecture invariants, test suite instructions & contributor guidelines
 ├── Dockerfile            # Multi-stage Rust API server container
 ├── docker-compose.yml    # Full stack (API + Vite frontend + optional Helios HFS FHIR R4 profile)
 └── SECURITY.md           # Security architecture, threat model, and vulnerability disclosure policy
@@ -187,14 +190,14 @@ Open `http://localhost:5173/` in your browser.
 
 ---
 
-## Running Tests & the 8-Gate Safety Evaluation
+## Running Tests & the 9-Gate Safety Evaluation
 
 ```bash
 # Workspace unit tests
-cargo test --workspace
+cargo test --workspace --locked
 
-# 8-gate safety, consent, encryption, IPS, and FHIR round-trip evaluation harness
-cargo run -p nextehr-eval
+# 9-gate safety, consent, encryption, IPS, and FHIR round-trip evaluation harness
+cargo run --locked -p nextehr-eval
 
 # Frontend typecheck & production bundle
 cd frontend && npm run build
@@ -221,7 +224,9 @@ NEXTEHR_FHIR_BASE_URL=http://127.0.0.1:8085 NEXTEHR_FHIR_VENDOR=helios_hfs cargo
 | `NEXTEHR_DATA_CLASS` | `synthetic_only` | `synthetic_only` or `live_phi`. In `live_phi`, non-BAA LLM providers are refused, share passcodes require `>= 8` chars, and all 3 secrets below must be distinct and `>= 32` bytes. |
 | `NEXTEHR_DB_PATH` | `nextehr.db` | SQLite database path (or `:memory:`). |
 | `NEXTEHR_ADDR` | `127.0.0.1:8080` | Bind address for the HTTP/MCP server. |
-| `NEXTEHR_PUBLIC_BASE_URL` | `http://127.0.0.1:8080` | Public origin used in CORS allowlisting, OAuth/RFC 8707 audience checks, and MCP origin policy. |
+| `NEXTEHR_PUBLIC_BASE_URL` | `http://127.0.0.1:8080` | Public origin used in CORS allowlisting, OAuth/RFC 8707 audience & RFC 9207 `iss` checks, and MCP origin policy. |
+| `NEXTEHR_FRONTEND_BASE_URL` | `http://localhost:5173` (or `NEXTEHR_PUBLIC_BASE_URL`) | Origin used by `GET /oauth/authorize` to redirect approved clients to the `/oauth/consent` page. |
+| `NEXTEHR_SMART_ALLOWED_ISSUERS` | Epic, Oracle/Cerner, Medplum sandboxes | Comma-separated allowlist of trusted SMART on FHIR R4 issuer base URLs permitted for discovery & launch. |
 | `NEXTEHR_JWT_SECRET` | dev fallback (synthetic only) | HS256 signing key (`>= 32` bytes required in `live_phi`). |
 | `NEXTEHR_MASTER_KEK` | dev fallback (synthetic only) | Master Key Encryption Key (HKDF-SHA256) for wrapping per-patient AES-256-GCM DEKs. |
 | `NEXTEHR_AUDIT_HMAC_KEY` | dev fallback (synthetic only) | HMAC-SHA256 key for hash-chaining zero-PHI audit events. |
@@ -233,7 +238,8 @@ NEXTEHR_FHIR_BASE_URL=http://127.0.0.1:8085 NEXTEHR_FHIR_VENDOR=helios_hfs cargo
 
 ---
 
-## Security & License
+## Contributing, Security & License
 
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for architecture invariants and pull request verification requirements.
 - Read [SECURITY.md](SECURITY.md) for security invariants, cryptographic key separation, and vulnerability reporting.
 - Licensed under the [Apache License, Version 2.0](LICENSE).

@@ -83,6 +83,7 @@ export interface SafetyBanner {
   verified_crcl?: number | null;
   verified_weight_kg?: number | null;
   verified_scr_mg_dl?: number | null;
+  pregnancy_indicator?: boolean;
   completeness: "complete" | "partial_record_withheld";
 }
 
@@ -280,4 +281,13 @@ export interface ValidationResult {
   profile: string;
   resource_type: string;
   issues: { path: string; code: string; severity: "error" | "warning"; message: string }[];
+}
+
+export interface VerifiedOAuthClient {
+  client_id: string;
+  client_name: string;
+  client_uri?: string | null;
+  redirect_uri: string;
+  is_cimd: boolean;
+  is_localhost_redirect: boolean;
 }

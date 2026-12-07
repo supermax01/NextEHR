@@ -326,10 +326,10 @@ pub fn infer_effective_sensitivities(
                 raw.get("medicationCodeableConcept"),
                 "http://www.nlm.nih.gov/research/umls/rxnorm",
             );
-            if let Some(drug) = lexicon.lookup_drug(rxnorm.as_deref(), &text)
-                && let Some(tag) = drug.inferred_sensitivity
-            {
-                tags.insert(tag);
+            for drug in lexicon.lookup_drug_components(rxnorm.as_deref(), &text) {
+                if let Some(tag) = drug.inferred_sensitivity {
+                    tags.insert(tag);
+                }
             }
         }
         "Observation" => {
@@ -408,10 +408,10 @@ pub fn infer_effective_sensitivities(
                 raw.get("code"),
                 "http://www.nlm.nih.gov/research/umls/rxnorm",
             );
-            if let Some(drug) = lexicon.lookup_drug(rxnorm.as_deref(), &text)
-                && let Some(tag) = drug.inferred_sensitivity
-            {
-                tags.insert(tag);
+            for drug in lexicon.lookup_drug_components(rxnorm.as_deref(), &text) {
+                if let Some(tag) = drug.inferred_sensitivity {
+                    tags.insert(tag);
+                }
             }
             infer_text_sensitivities(&text, lexicon, &mut tags);
         }

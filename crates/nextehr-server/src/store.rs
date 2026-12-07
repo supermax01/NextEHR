@@ -92,6 +92,10 @@ pub struct PkceAuthCodeRecord {
     pub code: String,
     pub patient_id: String,
     pub client_name: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
     pub code_challenge: String,
     pub resource_audience: String,
     pub allowed_sensitivities: Vec<SensitivityTag>,
@@ -99,6 +103,19 @@ pub struct PkceAuthCodeRecord {
     pub non_hipaa_disclosure_ack_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartLaunchStateRecord {
+    pub state: String,
+    pub iss: String,
+    pub token_endpoint: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub code_verifier: String,
+    pub clinician_id: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,6 +350,9 @@ impl SqliteFhirStore {
             CREATE TABLE IF NOT EXISTS smart_launch_states (
                 state TEXT PRIMARY KEY,
                 iss TEXT NOT NULL,
+                token_endpoint TEXT NOT NULL DEFAULT '',
+                client_id TEXT NOT NULL DEFAULT '',
+                redirect_uri TEXT NOT NULL DEFAULT '',
                 code_verifier TEXT NOT NULL,
                 clinician_id TEXT NOT NULL,
                 created_at TEXT NOT NULL,
@@ -355,6 +375,33 @@ impl SqliteFhirStore {
             ",
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
+
+        // Idempotent migration for existing SQLite DBs missing v0.2 SMART columns
+        let existing_cols: Vec<String> = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(smart_launch_states)")
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let mut cols = Vec::new();
+            for r in rows {
+                cols.push(r.map_err(|e| StoreError::Backend(e.to_string()))?);
+            }
+            cols
+        };
+        for col in ["token_endpoint", "client_id", "redirect_uri"] {
+            if !existing_cols.iter().any(|c| c == col) {
+                conn.execute(
+                    &format!(
+                        "ALTER TABLE smart_launch_states ADD COLUMN {} TEXT NOT NULL DEFAULT ''",
+                        col
+                    ),
+                    [],
+                )
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            }
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -1705,25 +1752,23 @@ impl SqliteFhirStore {
 
     // ---- SMART on FHIR Single-Use PKCE Launch States ----
 
-    pub fn save_smart_launch_state(
-        &self,
-        state: &str,
-        iss: &str,
-        code_verifier: &str,
-        clinician_id: &str,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    pub fn save_smart_launch_state(&self, rec: &SmartLaunchStateRecord) -> Result<(), StoreError> {
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO smart_launch_states (state, iss, code_verifier, clinician_id, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO smart_launch_states (
+                state, iss, token_endpoint, client_id, redirect_uri,
+                code_verifier, clinician_id, created_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                state,
-                iss,
-                code_verifier,
-                clinician_id,
-                now.to_rfc3339(),
-                (now + chrono::Duration::minutes(10)).to_rfc3339(),
+                rec.state,
+                rec.iss,
+                rec.token_endpoint,
+                rec.client_id,
+                rec.redirect_uri,
+                rec.code_verifier,
+                rec.clinician_id,
+                rec.created_at.to_rfc3339(),
+                rec.expires_at.to_rfc3339(),
             ],
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -1734,17 +1779,29 @@ impl SqliteFhirStore {
         &self,
         state: &str,
         now: DateTime<Utc>,
-    ) -> Result<Option<(String, String, String)>, StoreError> {
+    ) -> Result<Option<SmartLaunchStateRecord>, StoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StoreError::Backend(e.to_string()))?;
-        let row: Option<(String, String, String, String)> = tx
+        let row: Option<(String, String, String, String, String, String, String, String)> = tx
             .query_row(
-                "SELECT iss, code_verifier, clinician_id, expires_at
+                "SELECT iss, token_endpoint, client_id, redirect_uri, code_verifier,
+                        clinician_id, created_at, expires_at
                  FROM smart_launch_states WHERE state = ?1",
                 params![state],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -1754,14 +1811,27 @@ impl SqliteFhirStore {
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         tx.commit().map_err(|e| StoreError::Backend(e.to_string()))?;
-        let Some((iss, verifier, cid, exp_s)) = row else {
+        let Some((iss, token_endpoint, client_id, redirect_uri, verifier, cid, created_s, exp_s)) =
+            row
+        else {
             return Ok(None);
         };
-        let exp = Self::parse_rfc3339(&exp_s, "smart_launch_states.expires_at")?;
-        if now >= exp {
+        let created_at = Self::parse_rfc3339(&created_s, "smart_launch_states.created_at")?;
+        let expires_at = Self::parse_rfc3339(&exp_s, "smart_launch_states.expires_at")?;
+        if now >= expires_at {
             return Ok(None);
         }
-        Ok(Some((iss, verifier, cid)))
+        Ok(Some(SmartLaunchStateRecord {
+            state: state.to_string(),
+            iss,
+            token_endpoint,
+            client_id,
+            redirect_uri,
+            code_verifier: verifier,
+            clinician_id: cid,
+            created_at,
+            expires_at,
+        }))
     }
 
     // ---- Atomic Remote Commit Claims (Prevents Double-Submit TOCTOU) ----

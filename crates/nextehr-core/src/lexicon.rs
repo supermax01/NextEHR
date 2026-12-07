@@ -46,6 +46,20 @@ pub enum DrugClass {
     CalciumChannelBlocker,
     ProtonPumpInhibitor,
     Insulin,
+    Acetaminophen,
+    Antiemetic5Ht3,
+    TypicalAntipsychotic,
+    AnticonvulsantTeratogen,
+    Retinoid,
+    BetaLactamaseInhibitor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QtcRisk {
+    None,
+    Conditional,
+    KnownHighRisk,
 }
 
 /// Beta-lactam R1 side-chain homology groups for true clinical cross-reactivity
@@ -85,6 +99,18 @@ pub struct DrugEntry {
     pub renal_rule: RenalClearanceRule,
     pub high_interaction_risk: bool,
     pub inferred_sensitivity: Option<SensitivityTag>,
+    pub qtc_risk: QtcRisk,
+    pub teratogenic_in_pregnancy: bool,
+    pub pediatric_min_age_years: Option<f64>,
+    pub pediatric_max_mg_per_kg_day: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ComboProduct {
+    pub rxnorm_codes: &'static [&'static str],
+    pub aliases: &'static [&'static str],
+    pub ingredient_rxnorms: &'static [&'static str],
+    pub acetaminophen_mg_per_unit: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +145,7 @@ pub struct LoincAnalyte {
 #[derive(Debug, Clone)]
 pub struct ClinicalLexicon {
     pub drugs: &'static [DrugEntry],
+    pub combos: &'static [ComboProduct],
     pub analytes: &'static [LoincAnalyte],
 }
 
@@ -126,6 +153,7 @@ impl Default for ClinicalLexicon {
     fn default() -> Self {
         Self {
             drugs: DRUG_TABLE,
+            combos: COMBO_TABLE,
             analytes: LOINC_TABLE,
         }
     }
@@ -163,20 +191,67 @@ impl ClinicalLexicon {
         false
     }
 
-    pub fn lookup_drug(&self, rxnorm: Option<&str>, text: &str) -> Option<&'static DrugEntry> {
+    fn find_combo(&self, rxnorm: Option<&str>, text: &str) -> Option<&'static ComboProduct> {
+        if let Some(code) = rxnorm {
+            let trimmed = code.trim();
+            if !trimmed.is_empty()
+                && let Some(c) = self
+                    .combos
+                    .iter()
+                    .find(|c| c.rxnorm_codes.contains(&trimmed))
+            {
+                return Some(c);
+            }
+        }
+        let lower = text.to_lowercase();
+        self.combos
+            .iter()
+            .find(|c| c.aliases.iter().any(|alias| Self::matches_term(&lower, alias)))
+    }
+
+    /// Resolves single or multi-ingredient (SCD/SBD/MIN) medication products into individual
+    /// `DrugEntry` components so allergy, DDI, Part 2 sensitivity, renal, QTc, pregnancy,
+    /// and cumulative acetaminophen dose rules check every active ingredient.
+    pub fn lookup_drug_components(
+        &self,
+        rxnorm: Option<&str>,
+        text: &str,
+    ) -> Vec<&'static DrugEntry> {
+        if let Some(combo) = self.find_combo(rxnorm, text) {
+            let resolved: Vec<&'static DrugEntry> = combo
+                .ingredient_rxnorms
+                .iter()
+                .filter_map(|irx| self.drugs.iter().find(|d| d.rxnorm == *irx))
+                .collect();
+            if !resolved.is_empty() {
+                return resolved;
+            }
+        }
         if let Some(code) = rxnorm {
             let trimmed = code.trim();
             if !trimmed.is_empty()
                 && let Some(entry) = self.drugs.iter().find(|d| d.rxnorm == trimmed)
             {
-                return Some(entry);
+                return vec![entry];
             }
         }
         let lower = text.to_lowercase();
-        self.drugs.iter().find(|d| {
+        if let Some(single) = self.drugs.iter().find(|d| {
             Self::matches_term(&lower, d.generic_name)
                 || d.aliases.iter().any(|alias| Self::matches_term(&lower, alias))
-        })
+        }) {
+            return vec![single];
+        }
+        Vec::new()
+    }
+
+    pub fn combo_acetaminophen_mg_per_unit(&self, rxnorm: Option<&str>, text: &str) -> Option<f64> {
+        self.find_combo(rxnorm, text)
+            .and_then(|c| c.acetaminophen_mg_per_unit)
+    }
+
+    pub fn lookup_drug(&self, rxnorm: Option<&str>, text: &str) -> Option<&'static DrugEntry> {
+        self.lookup_drug_components(rxnorm, text).into_iter().next()
     }
 
     /// Returns all inferred sensitivity tags for sensitive medications mentioned in free text.
@@ -349,6 +424,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "723",
@@ -363,6 +442,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: Some(90.0),
     },
     DrugEntry {
         rxnorm: "733",
@@ -377,6 +460,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "8339",
@@ -391,6 +478,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "2231",
@@ -405,6 +496,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "2193",
@@ -416,6 +511,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "18631",
@@ -427,6 +526,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "11289",
@@ -438,6 +541,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "1364430",
@@ -452,6 +559,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "1114195",
@@ -466,6 +577,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "5640",
@@ -480,6 +595,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "7258",
@@ -494,6 +613,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "35827",
@@ -508,6 +631,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "1191",
@@ -519,6 +646,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: Some(18.0),
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "6809",
@@ -533,6 +664,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "29046",
@@ -547,6 +682,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "52175",
@@ -558,6 +697,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "1656340",
@@ -572,6 +715,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "69749",
@@ -586,6 +733,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "9997",
@@ -600,6 +751,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "8591",
@@ -614,6 +769,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "10831",
@@ -628,6 +787,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "36437",
@@ -639,6 +802,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::Conditional,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "10689",
@@ -653,6 +820,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: Some(12.0),
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "8123",
@@ -664,6 +835,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "25480",
@@ -678,6 +853,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "11124",
@@ -692,6 +871,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "1819",
@@ -703,6 +886,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: Some(SensitivityTag::SubstanceUsePart2),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "7804",
@@ -717,6 +904,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "476556",
@@ -731,6 +922,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: false,
         inferred_sensitivity: Some(SensitivityTag::HivSti),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "6918",
@@ -742,6 +937,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "83367",
@@ -753,6 +952,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "1545653",
@@ -767,6 +970,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "2551",
@@ -781,6 +988,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: Some(18.0),
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "82122",
@@ -795,6 +1006,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: Some(18.0),
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "21212",
@@ -809,6 +1024,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "4413",
@@ -823,6 +1042,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "3407",
@@ -837,6 +1060,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "703",
@@ -848,6 +1075,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "6448",
@@ -862,6 +1093,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "1037042",
@@ -876,6 +1111,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "4815",
@@ -890,6 +1129,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "4821",
@@ -901,6 +1144,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "6470",
@@ -912,6 +1159,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "596",
@@ -923,6 +1174,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "7052",
@@ -937,6 +1192,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "3423",
@@ -951,6 +1210,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "519",
@@ -965,6 +1228,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "1256",
@@ -979,6 +1246,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "6851",
@@ -993,6 +1264,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "4603",
@@ -1004,6 +1279,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "5487",
@@ -1018,6 +1297,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         },
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "17767",
@@ -1029,6 +1312,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: false,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "32968",
@@ -1040,6 +1327,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "7646",
@@ -1051,6 +1342,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "8787",
@@ -1062,6 +1357,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "274783",
@@ -1073,6 +1372,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "6813",
@@ -1084,6 +1387,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: Some(SensitivityTag::SubstanceUsePart2),
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "7243",
@@ -1095,6 +1402,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: Some(SensitivityTag::SubstanceUsePart2),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
     },
     DrugEntry {
         rxnorm: "51272",
@@ -1106,6 +1417,258 @@ static DRUG_TABLE: &[DrugEntry] = &[
         renal_rule: RenalClearanceRule::None,
         high_interaction_risk: true,
         inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::Conditional,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "161",
+        generic_name: "acetaminophen",
+        aliases: &["tylenol", "apcp", "paracetamol", "apap"],
+        classes: &[DrugClass::Acetaminophen],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(4000.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: Some(75.0),
+    },
+    DrugEntry {
+        rxnorm: "5093",
+        generic_name: "haloperidol",
+        aliases: &["haldol"],
+        classes: &[DrugClass::TypicalAntipsychotic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(100.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "26225",
+        generic_name: "ondansetron",
+        aliases: &["zofran"],
+        classes: &[DrugClass::Antiemetic5Ht3],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(24.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "321988",
+        generic_name: "escitalopram",
+        aliases: &["lexapro"],
+        classes: &[DrugClass::Ssri],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(20.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "2556",
+        generic_name: "citalopram",
+        aliases: &["celexa"],
+        classes: &[DrugClass::Ssri],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(40.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::KnownHighRisk,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "11118",
+        generic_name: "valproate",
+        aliases: &["depakote", "valproic acid", "divalproex"],
+        classes: &[DrugClass::AnticonvulsantTeratogen],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(3000.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "6064",
+        generic_name: "isotretinoin",
+        aliases: &["accutane", "claravis"],
+        classes: &[DrugClass::Retinoid],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(120.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: Some(12.0),
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "2670",
+        generic_name: "codeine",
+        aliases: &["codeine sulfate"],
+        classes: &[DrugClass::OpioidAnalgesic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(360.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 50,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: Some(12.0),
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "5489",
+        generic_name: "hydrocodone",
+        aliases: &["zohydro", "hyslingla"],
+        classes: &[DrugClass::OpioidAnalgesic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(120.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "10829",
+        generic_name: "trimethoprim",
+        aliases: &["primsol"],
+        classes: &[],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(320.0),
+        renal_rule: RenalClearanceRule::CrClAdjusted {
+            warn_crcl_lt: 30,
+            block_crcl_lt: 15,
+        },
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+    },
+    DrugEntry {
+        rxnorm: "48203",
+        generic_name: "clavulanate",
+        aliases: &["clavulanic acid"],
+        classes: &[DrugClass::BetaLactamaseInhibitor],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: None,
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+    },
+];
+
+static COMBO_TABLE: &[ComboProduct] = &[
+    ComboProduct {
+        rxnorm_codes: &["1049221", "214182", "1049621"],
+        aliases: &[
+            "percocet",
+            "endocet",
+            "oxycodone-acetaminophen",
+            "oxycodone/acetaminophen",
+            "oxycodone acetaminophen",
+        ],
+        ingredient_rxnorms: &["7804", "161"],
+        acetaminophen_mg_per_unit: Some(325.0),
+    },
+    ComboProduct {
+        rxnorm_codes: &["857005", "856987"],
+        aliases: &[
+            "norco",
+            "vicodin",
+            "hydrocodone-acetaminophen",
+            "hydrocodone/acetaminophen",
+            "hydrocodone acetaminophen",
+        ],
+        ingredient_rxnorms: &["5489", "161"],
+        acetaminophen_mg_per_unit: Some(325.0),
+    },
+    ComboProduct {
+        rxnorm_codes: &["197319", "617296"],
+        aliases: &[
+            "augmentin",
+            "amoxicillin-clavulanate",
+            "amoxicillin/clavulanate",
+            "amoxicillin clavulanate",
+        ],
+        ingredient_rxnorms: &["723", "48203"],
+        acetaminophen_mg_per_unit: None,
+    },
+    ComboProduct {
+        rxnorm_codes: &["198335", "208161"],
+        aliases: &[
+            "bactrim",
+            "septra",
+            "sulfamethoxazole-trimethoprim",
+            "tmp-smx",
+        ],
+        ingredient_rxnorms: &["10831", "10829"],
+        acetaminophen_mg_per_unit: None,
+    },
+    ComboProduct {
+        rxnorm_codes: &["1010600", "352362"],
+        aliases: &[
+            "suboxone",
+            "buprenorphine-naloxone",
+            "buprenorphine / naloxone",
+            "buprenorphine/naloxone",
+        ],
+        ingredient_rxnorms: &["1819"],
+        acetaminophen_mg_per_unit: None,
+    },
+    ComboProduct {
+        rxnorm_codes: &["312440", "1659131"],
+        aliases: &["zosyn", "piperacillin-tazobactam", "piperacillin tazobactam"],
+        ingredient_rxnorms: &["8339"],
+        acetaminophen_mg_per_unit: None,
+    },
+    ComboProduct {
+        rxnorm_codes: &["197884"],
+        aliases: &[
+            "zestoretic",
+            "prinzide",
+            "lisinopril-hydrochlorothiazide",
+            "lisinopril-hctz",
+        ],
+        ingredient_rxnorms: &["29046", "5487"],
+        acetaminophen_mg_per_unit: None,
     },
 ];
 
@@ -1225,6 +1788,16 @@ static LOINC_TABLE: &[LoincAnalyte] = &[
         display: "Beta-hCG",
         kind: AnalyteKind::BetaHcg,
         canonical_unit: "mIU/mL",
+        molar_mass_g_per_mol: None,
+        ref_low: None,
+        ref_high: None,
+        inferred_sensitivity: Some(SensitivityTag::ReproductiveHealth),
+    },
+    LoincAnalyte {
+        loinc: "2106-3",
+        display: "Pregnancy test urine",
+        kind: AnalyteKind::BetaHcg,
+        canonical_unit: "qualitative",
         molar_mass_g_per_mol: None,
         ref_low: None,
         ref_high: None,

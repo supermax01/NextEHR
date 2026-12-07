@@ -13,6 +13,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Upload,
 } from "lucide-react";
 
 const SENSITIVITY_OPTIONS = [
@@ -77,6 +78,8 @@ export function PatientPage() {
   const [ackNonHipaa, setAckNonHipaa] = useState(false);
   const [newRawToken, setNewRawToken] = useState<string | null>(null);
   const [provenanceJson, setProvenanceJson] = useState<string | null>(null);
+  const [uploadText, setUploadText] = useState("");
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
 
   const chatAbortRef = useRef<AbortController | null>(null);
   const askGenRef = useRef(0);
@@ -94,6 +97,8 @@ export function PatientPage() {
     setIpsPreview(null);
     setNewRawToken(null);
     setProvenanceJson(null);
+    setUploadStatus(null);
+    setUploadText("");
     setShredStatus(null);
     setActionErr(null);
     setTab("companion");
@@ -199,6 +204,39 @@ export function PatientPage() {
       if (gen === askGenRef.current) {
         setAsking(false);
       }
+    }
+  }
+
+  async function handleFhirUploadFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setUploadText(content);
+      setUploadStatus(null);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleFhirUploadImport() {
+    if (!patientJwt || !uploadText.trim()) return;
+    setActionErr(null);
+    setUploadStatus(null);
+    setBusy(true);
+    try {
+      const parsed = JSON.parse(uploadText) as { resourceType?: string; entry?: unknown[] };
+      const bundle =
+        parsed.resourceType === "Bundle" && Array.isArray(parsed.entry)
+          ? parsed
+          : { resourceType: "Bundle", type: "collection", entry: [{ resource: parsed }] };
+      const res = await api.importBundle(patientId, bundle, patientJwt);
+      setUploadStatus(`Imported ${res.imported_count} FHIR resource(s) as PatientSelfReported.`);
+      await refreshAll(patientId, patientJwt);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -587,6 +625,45 @@ export function PatientPage() {
                     {ipsPreview}
                   </pre>
                 )}
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-header">
+                <h3 className="card-title">
+                  <Upload size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
+                  Upload Apple Health / USCDI FHIR R4 JSON
+                </h3>
+                <span className="badge badge-info">Monotonic Trust Protected</span>
+              </div>
+              <p className="muted" style={{ marginTop: 0 }}>
+                Import a patient-exported FHIR R4 Bundle or individual resource JSON into your encrypted vault
+                (stored at <code>PatientSelfReported</code> tier; never overwrites verified EHR records).
+              </p>
+              <div style={{ display: "grid", gap: 8 }}>
+                <input
+                  type="file"
+                  accept=".json,application/json,application/fhir+json"
+                  onChange={handleFhirUploadFile}
+                />
+                <textarea
+                  className="input"
+                  rows={4}
+                  value={uploadText}
+                  onChange={(e) => setUploadText(e.target.value)}
+                  placeholder='Paste FHIR R4 Bundle or Resource JSON (e.g. {"resourceType": "Bundle", "entry": [...]})'
+                />
+                <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy || !uploadText.trim()}
+                    onClick={handleFhirUploadImport}
+                  >
+                    <Upload size={14} /> Import FHIR JSON into Vault
+                  </button>
+                  {uploadStatus && <span className="badge badge-pass">{uploadStatus}</span>}
+                </div>
               </div>
             </div>
 

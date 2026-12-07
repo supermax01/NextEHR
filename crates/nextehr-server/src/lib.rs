@@ -8,4 +8,5 @@ pub mod llm;
 pub mod mcp;
 pub mod pilot;
 pub mod rails;
+pub mod ssrf;
 pub mod store;

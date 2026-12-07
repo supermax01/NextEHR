@@ -122,6 +122,8 @@ pub struct SafetyBanner {
     pub verified_crcl: Option<f64>,
     pub verified_weight_kg: Option<f64>,
     pub verified_scr_mg_dl: Option<f64>,
+    #[serde(default)]
+    pub pregnancy_indicator: bool,
     pub completeness: ChartCompleteness,
 }
 
@@ -232,6 +234,7 @@ pub fn compile_chart(
     let mut patient_name = "Unknown Patient".to_string();
     let mut patient_name_is_verified = false;
     let mut birth_date: Option<String> = None;
+    let mut patient_birth_date_is_verified = false;
     let mut age_years: Option<f64> = None;
     let mut biological_sex: Option<BiologicalSex> = None;
     let mut code_status = "Not Documented".to_string();
@@ -305,16 +308,22 @@ pub fn compile_chart(
                         patient_name_is_verified = true;
                     }
                 }
-                if env.trust_tier.is_clinician_verified() {
-                    if let Some(bd) = raw.get("birthDate").and_then(|v| v.as_str()) {
-                        birth_date = Some(bd.to_string());
-                        if let Ok(parsed) = NaiveDate::parse_from_str(bd, "%Y-%m-%d") {
-                            let days = (as_of.date_naive() - parsed).num_days();
-                            if days > 0 {
-                                age_years = Some(((days as f64) / 365.25 * 10.0).round() / 10.0);
-                            }
+                if (env.trust_tier.is_clinician_verified()
+                    || (!patient_birth_date_is_verified && birth_date.is_none()))
+                    && let Some(bd) = raw.get("birthDate").and_then(|v| v.as_str())
+                {
+                    birth_date = Some(bd.to_string());
+                    if let Ok(parsed) = NaiveDate::parse_from_str(bd, "%Y-%m-%d") {
+                        let days = (as_of.date_naive() - parsed).num_days();
+                        if days > 0 {
+                            age_years = Some(((days as f64) / 365.25 * 10.0).round() / 10.0);
                         }
                     }
+                    if env.trust_tier.is_clinician_verified() {
+                        patient_birth_date_is_verified = true;
+                    }
+                }
+                if env.trust_tier.is_clinician_verified() {
                     if let Some(g) = raw.get("gender").and_then(|v| v.as_str()) {
                         biological_sex = match g.to_lowercase().as_str() {
                             "female" => Some(BiologicalSex::Female),
@@ -591,6 +600,34 @@ pub fn compile_chart(
                             detail: text,
                         });
                     }
+                } else if let Some(analyte) = lexicon.lookup_analyte(loinc.as_deref(), &text)
+                    && analyte.kind == AnalyteKind::BetaHcg
+                    && let Some((q_val, q_unit)) = extract_qualitative_pregnancy_point(raw)
+                {
+                    let eff = env.effective_time.unwrap_or(env.recorded_at);
+                    let point = LabPoint {
+                        value: q_val,
+                        unit: q_unit.clone(),
+                        raw_value: q_val,
+                        raw_unit: q_unit,
+                        effective_time: eff,
+                        trust_tier: env.trust_tier,
+                        provenance: prov,
+                    };
+                    lab_groups
+                        .entry(analyte.loinc.to_string())
+                        .and_modify(|trend| trend.points.push(point.clone()))
+                        .or_insert(CompiledLabTrend {
+                            loinc: analyte.loinc.to_string(),
+                            display: analyte.display.to_string(),
+                            kind: analyte.kind,
+                            canonical_unit: analyte.canonical_unit.to_string(),
+                            latest_verified: None,
+                            latest_any: None,
+                            delta_from_previous: None,
+                            is_abnormal: q_val >= 1.0,
+                            points: vec![point],
+                        });
                 } else {
                     quarantine.push(QuarantinedResource {
                         resource_type: env.resource_type.clone(),
@@ -847,6 +884,25 @@ pub fn compile_chart(
     stopped_medications.sort_by(|a, b| a.medication_name.cmp(&b.medication_name));
     let mut conditions: Vec<CompiledCondition> = condition_groups.into_values().collect();
     conditions.sort_by(|a, b| a.display.cmp(&b.display));
+
+    let active_pregnancy_condition = conditions.iter().any(|c| {
+        if c.clinical_status != "active" {
+            return false;
+        }
+        let low = c.display.to_lowercase();
+        low.contains("pregnan") || low.contains("gestation")
+    });
+    let positive_hcg_lab = lab_trends
+        .iter()
+        .filter(|t| t.kind == AnalyteKind::BetaHcg)
+        .flat_map(|t| t.points.iter())
+        .any(|pt| {
+            (pt.unit == "qualitative_positive" && pt.value >= 1.0)
+                || (pt.unit != "qualitative_negative"
+                    && pt.unit != "qualitative_positive"
+                    && pt.value > 5.0)
+        });
+    let pregnancy_indicator = active_pregnancy_condition || positive_hcg_lab;
     encounters.sort_by(|a, b| a.period_start.cmp(&b.period_start).then(a.id.cmp(&b.id)));
     documents.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     allergies.sort_by(|a, b| {
@@ -876,6 +932,7 @@ pub fn compile_chart(
             verified_crcl,
             verified_weight_kg,
             verified_scr_mg_dl,
+            pregnancy_indicator,
             completeness,
         },
         active_medications,
@@ -1036,6 +1093,57 @@ fn extract_observation_quantity(raw: &Value) -> Option<(f64, String)> {
             .unwrap_or_default()
             .to_string();
         return Some((val, unit));
+    }
+    None
+}
+
+fn extract_qualitative_pregnancy_point(raw: &Value) -> Option<(f64, String)> {
+    if let Some(b) = raw.get("valueBoolean").and_then(|v| v.as_bool()) {
+        return Some(if b {
+            (1.0, "qualitative_positive".to_string())
+        } else {
+            (0.0, "qualitative_negative".to_string())
+        });
+    }
+    if let Some(s) = raw.get("valueString").and_then(|v| v.as_str()) {
+        let low = s.to_lowercase();
+        if low.contains("positive") || low.contains("detected") || low.contains("reactive") {
+            return Some((1.0, "qualitative_positive".to_string()));
+        }
+        if low.contains("negative") || low.contains("not detected") {
+            return Some((0.0, "qualitative_negative".to_string()));
+        }
+    }
+    if let Some(vcc) = raw.get("valueCodeableConcept") {
+        if let Some(codings) = vcc.get("coding").and_then(|c| c.as_array()) {
+            for c in codings {
+                let code = c.get("code").and_then(|v| v.as_str()).unwrap_or_default();
+                let disp = c
+                    .get("display")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_lowercase();
+                if code == "10828004"
+                    || code == "LA6576-8"
+                    || disp.contains("positive")
+                    || disp.contains("detected")
+                {
+                    return Some((1.0, "qualitative_positive".to_string()));
+                }
+                if code == "260385009" || code == "LA6577-6" || disp.contains("negative") {
+                    return Some((0.0, "qualitative_negative".to_string()));
+                }
+            }
+        }
+        if let Some(t) = vcc.get("text").and_then(|v| v.as_str()) {
+            let low = t.to_lowercase();
+            if low.contains("positive") || low.contains("detected") {
+                return Some((1.0, "qualitative_positive".to_string()));
+            }
+            if low.contains("negative") {
+                return Some((0.0, "qualitative_negative".to_string()));
+            }
+        }
     }
     None
 }

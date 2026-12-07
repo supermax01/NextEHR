@@ -1,0 +1,43 @@
+# Contributing to NextEHR
+
+Thank you for contributing to NextEHR — an open-source, agent-first, headless Electronic Health Record built on a deterministic Rust clinical safety kernel.
+
+## Architecture Principles (Required for All PRs)
+
+Before opening a pull request, please ensure your changes preserve NextEHR's core safety and privacy invariants:
+
+1. **Deterministic Safety Over Probabilistic Output**: Never delegate clinical safety decisions (drug-allergy checks, DDIs, QTc stacking, pregnancy/pediatric rules, renal adjustments, dose caps, citation grounding, or write-gate commits) to an LLM. All safety enforcement belongs deterministically in `nextehr-core` and `nextehr-safety`.
+2. **Pre-Compilation Consent Firewall**: External MCP agents and Doctor Share links must always pass through `authorize_snapshot` (`AuthorizedSnapshot`) before `compile_chart` runs. Sensitive categories (`42CFRPART2`, behavioral health, HIV/STI, reproductive, genetic) and unstructured notes remain default-deny.
+3. **Asymmetric Trust Tiers**: Patient self-reported or unverified inputs must never overwrite or suppress clinician-verified allergies, pregnancy markers, weights, renal labs, or active conditions in clinical safety decisions.
+4. **No SSRF, Open Redirects, or Raw PHI Leakage**: External HTTP requests (`CIMD`, SMART discovery/token exchange, remote FHIR) must route through `ssrf.rs` (`validate_and_resolve_url`, bounded JSON reads, `Policy::none()`), and audit events must stay zero-PHI.
+5. **No New Unaudited Dependencies**: Keep `Cargo.lock` consistent so `cargo test --workspace --locked` and `cargo run --locked -p nextehr-eval` pass cleanly in CI.
+
+## Local Development Setup
+
+### Prerequisites
+
+- Rust toolchain (`1.85+`, Edition 2024)
+- Node.js `20+` / `22+` and `npm`
+
+### Running the Full Test & Evaluation Suite
+
+```bash
+# 1. Run workspace unit tests
+cargo test --workspace --locked
+
+# 2. Run the 9-gate clinical safety, privacy, cryptography & interop evaluation harness
+cargo run --locked -p nextehr-eval
+
+# 3. Verify frontend TypeScript & Vite production build
+cd frontend && npm ci && npm run build
+```
+
+All 9 evaluation gates (`65/65` checks) and workspace unit tests must pass without regressions before merging.
+
+## Reporting Security Issues
+
+Do **not** open public GitHub issues for security vulnerabilities. Please follow the coordinated disclosure instructions in [SECURITY.md](SECURITY.md).
+
+## License
+
+By contributing to NextEHR, you agree that your contributions will be licensed under the [Apache License, Version 2.0](LICENSE).

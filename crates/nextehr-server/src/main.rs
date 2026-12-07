@@ -132,6 +132,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let public_base_url = std::env::var("NEXTEHR_PUBLIC_BASE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+    let frontend_base_url = std::env::var("NEXTEHR_FRONTEND_BASE_URL")
+        .unwrap_or_else(|_| public_base_url.clone());
+    let smart_issuer_allowlist = match std::env::var("NEXTEHR_SMART_ALLOWED_ISSUERS") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => nextehr_server::api::default_smart_issuer_allowlist(),
+    };
 
     let remote_fhir = std::env::var("NEXTEHR_FHIR_BASE_URL")
         .ok()
@@ -165,6 +175,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         data_class,
         jwt_secret,
         public_base_url,
+        frontend_base_url,
+        allow_loopback_ssrf_for_tests: data_class == DataClass::SyntheticOnly,
+        smart_issuer_allowlist,
         erx_rail,
         lab_rail: Arc::new(SandboxLabRail),
         hie_rail: Arc::new(SandboxHiePullRail),

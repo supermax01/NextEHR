@@ -3,6 +3,7 @@ import { HomePage } from "./pages/HomePage";
 import { ClinicianPage } from "./pages/ClinicianPage";
 import { PatientPage } from "./pages/PatientPage";
 import { PilotPage } from "./pages/PilotPage";
+import { OAuthConsentPage } from "./pages/OAuthConsentPage";
 
 function TopBar() {
   const loc = useLocation();
@@ -43,6 +44,7 @@ export function App() {
           <Route path="/patient" element={<PatientPage />} />
           <Route path="/clinician" element={<ClinicianPage />} />
           <Route path="/share/:shareId" element={<ClinicianPage />} />
+          <Route path="/oauth/consent" element={<OAuthConsentPage />} />
           <Route path="/pilot" element={<PilotPage />} />
         </Routes>
       </div>

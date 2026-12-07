@@ -5,7 +5,8 @@ use nextehr_core::compiler::{
 use nextehr_core::consent::ChartCompleteness;
 use nextehr_core::fhir::QuarantineReason;
 use nextehr_core::lexicon::{
-    AnalyteKind, BetaLactamR1Group, ClinicalLexicon, DrugClass, DrugEntry, RenalClearanceRule,
+    AnalyteKind, BetaLactamR1Group, ClinicalLexicon, DrugClass, DrugEntry, QtcRisk,
+    RenalClearanceRule,
 };
 use serde::{Deserialize, Serialize};
 
@@ -124,7 +125,9 @@ fn evaluate_candidate_internal(
     is_existing_active: bool,
 ) -> Vec<SafetyFinding> {
     let mut findings = Vec::new();
-    let drug = lexicon.lookup_drug(candidate.rxnorm_code.as_deref(), &candidate.medication_name);
+    let cand_components =
+        lexicon.lookup_drug_components(candidate.rxnorm_code.as_deref(), &candidate.medication_name);
+    let primary_drug = cand_components.first().copied();
 
     for q in &chart.unprocessed_quarantine {
         if is_safety_relevant(&q.resource_type)
@@ -180,18 +183,21 @@ fn evaluate_candidate_internal(
                             ),
                             evidence_refs: vec![allergy.provenance.citation_tag()],
                         });
-                    } else if let (Some(cand_drug), Some(al_drug)) = (
-                        drug,
-                        lexicon.lookup_drug(None, &allergy.substance),
-                    ) {
-                        check_drug_vs_allergy_entry(
-                            cand_drug,
-                            al_drug,
-                            &allergy.substance,
-                            &allergy.criticality,
-                            &allergy.provenance.citation_tag(),
-                            &mut findings,
-                        );
+                    } else if let Some(cand_comps) = (!cand_components.is_empty()).then_some(&cand_components)
+                        && !lexicon.lookup_drug_components(None, &allergy.substance).is_empty()
+                    {
+                        for &cand_comp in cand_comps.iter() {
+                            for al_comp in lexicon.lookup_drug_components(None, &allergy.substance) {
+                                check_drug_vs_allergy_entry(
+                                    cand_comp,
+                                    al_comp,
+                                    &allergy.substance,
+                                    &allergy.criticality,
+                                    &allergy.provenance.citation_tag(),
+                                    &mut findings,
+                                );
+                            }
+                        }
                     } else {
                         findings.push(SafetyFinding {
                             rule_id: "ALLERGY-UNCODED-INDETERMINATE".to_string(),
@@ -207,18 +213,22 @@ fn evaluate_candidate_internal(
                     continue;
                 }
 
-                if let Some(cand_drug) = drug {
-                    if let Some(al_drug) =
-                        lexicon.lookup_drug(allergy.rxnorm_code.as_deref(), &allergy.substance)
-                    {
-                        check_drug_vs_allergy_entry(
-                            cand_drug,
-                            al_drug,
-                            &allergy.substance,
-                            &allergy.criticality,
-                            &allergy.provenance.citation_tag(),
-                            &mut findings,
-                        );
+                if !cand_components.is_empty() {
+                    let al_components = lexicon
+                        .lookup_drug_components(allergy.rxnorm_code.as_deref(), &allergy.substance);
+                    if !al_components.is_empty() {
+                        for &cand_comp in &cand_components {
+                            for &al_comp in &al_components {
+                                check_drug_vs_allergy_entry(
+                                    cand_comp,
+                                    al_comp,
+                                    &allergy.substance,
+                                    &allergy.criticality,
+                                    &allergy.provenance.citation_tag(),
+                                    &mut findings,
+                                );
+                            }
+                        }
                     } else {
                         findings.push(SafetyFinding {
                             rule_id: "ALLERGY-UNKNOWN-CODED-INDETERMINATE".to_string(),
@@ -259,52 +269,55 @@ fn evaluate_candidate_internal(
         });
     }
 
-    let Some(cand_drug) = drug else {
+    let Some(cand_drug) = primary_drug else {
         findings.push(SafetyFinding {
             rule_id: "LEXICON-UNCODED-DRUG".to_string(),
             severity: SafetySeverity::Indeterminate,
             title: format!("Unrecognized Medication: {}", candidate.medication_name),
-            rationale: "Medication is not in the v0.1 deterministic formulary micro-lexicon; clinician must manually verify DDI and renal dosing.".to_string(),
+            rationale: "Medication is not in the v0.2 deterministic formulary micro-lexicon; clinician must manually verify DDI and renal dosing.".to_string(),
             evidence_refs: Vec::new(),
         });
         return findings;
     };
 
-    // 2. High-Risk Drug-Drug Interactions (Union across ALL TrustTiers!)
+    // 2. High-Risk Drug-Drug Interactions & QTc Stacking across ALL TrustTiers and Combo Ingredients
     for active in &chart.active_medications {
         if is_existing_active && active.medication_name == candidate.medication_name {
             continue;
         }
-        if let Some(active_drug) =
-            lexicon.lookup_drug(active.rxnorm_code.as_deref(), &active.medication_name)
-        {
+        let active_components = lexicon
+            .lookup_drug_components(active.rxnorm_code.as_deref(), &active.medication_name);
+        if !active_components.is_empty() {
             let refs: Vec<String> = active
                 .provenances
                 .iter()
                 .map(|p| p.citation_tag())
                 .collect();
-            check_ddi_pair(cand_drug, active_drug, active, &refs, &mut findings);
+            for &cand_comp in &cand_components {
+                for &active_comp in &active_components {
+                    check_ddi_pair(cand_comp, active_comp, active, &refs, &mut findings);
 
-            // 4. Duplicate Therapeutic Class
-            if !is_existing_active {
-                let shared_class = cand_drug
-                    .classes
-                    .iter()
-                    .find(|c| active_drug.classes.contains(c));
-                if let Some(cls) = shared_class {
-                    findings.push(SafetyFinding {
-                        rule_id: "DUPLICATE-THERAPY".to_string(),
-                        severity: SafetySeverity::Warn,
-                        title: format!("Duplicate Class ({:?})", cls),
-                        rationale: format!(
-                            "{} shares therapeutic class {:?} with active medication {} ({}).",
-                            cand_drug.generic_name,
-                            cls,
-                            active.medication_name,
-                            active.primary_trust_tier.label()
-                        ),
-                        evidence_refs: refs.clone(),
-                    });
+                    if !is_existing_active {
+                        let shared_class = cand_comp
+                            .classes
+                            .iter()
+                            .find(|c| active_comp.classes.contains(c));
+                        if let Some(cls) = shared_class {
+                            findings.push(SafetyFinding {
+                                rule_id: "DUPLICATE-THERAPY".to_string(),
+                                severity: SafetySeverity::Warn,
+                                title: format!("Duplicate Class ({:?})", cls),
+                                rationale: format!(
+                                    "{} shares therapeutic class {:?} with active medication {} ({}).",
+                                    cand_comp.generic_name,
+                                    cls,
+                                    active.medication_name,
+                                    active.primary_trust_tier.label()
+                                ),
+                                evidence_refs: refs.clone(),
+                            });
+                        }
+                    }
                 }
             }
         } else {
@@ -326,13 +339,15 @@ fn evaluate_candidate_internal(
         }
     }
 
-    // 3. Renal Dosing (Strictly ClinicianVerifiedEhr SCr/eGFR/weight within 180-day freshness TTL!)
-    check_renal_rule(cand_drug, chart, as_of, &mut findings);
+    // 3. Renal Dosing, Condition Contraindications, Pregnancy Teratogenicity & Pediatric Guards
+    for &cand_comp in &cand_components {
+        check_renal_rule(cand_comp, chart, as_of, &mut findings);
+        check_drug_condition_contraindications(cand_comp, chart, &mut findings);
+    }
+    check_pediatric_guards(cand_drug, candidate, chart, &mut findings);
+    check_cumulative_acetaminophen(candidate, &cand_components, chart, lexicon, is_existing_active, &mut findings);
 
-    // 4b. Drug-Condition Contraindications
-    check_drug_condition_contraindications(cand_drug, chart, &mut findings);
-
-    // 5. Dose Sanity Bounds (non-positive & partial-record checks already added above)
+    // 5. Dose Sanity Bounds (primary active component cap)
     if let Some(dose) = candidate.dose_mg
         && dose > 0.0
         && !candidate.daily_frequency.is_some_and(|f| f <= 0.0)
@@ -676,6 +691,51 @@ fn check_ddi_pair(
             evidence_refs: refs.to_vec(),
         });
     }
+
+    // QTc Prolongation / Torsades de Pointes Stacking
+    if cand.qtc_risk != QtcRisk::None
+        && active.qtc_risk != QtcRisk::None
+        && cand.rxnorm != active.rxnorm
+    {
+        let high_risk_synergy = (cand.rxnorm == "703" && active.qtc_risk == QtcRisk::KnownHighRisk)
+            || (active.rxnorm == "703" && cand.qtc_risk == QtcRisk::KnownHighRisk)
+            || (cand.rxnorm == "6813"
+                && (active.rxnorm == "26225"
+                    || active.rxnorm == "51272"
+                    || active.rxnorm == "5093"
+                    || active.classes.contains(&DrugClass::Macrolide)
+                    || active.classes.contains(&DrugClass::Fluoroquinolone)))
+            || (active.rxnorm == "6813"
+                && (cand.rxnorm == "26225"
+                    || cand.rxnorm == "51272"
+                    || cand.rxnorm == "5093"
+                    || cand.classes.contains(&DrugClass::Macrolide)
+                    || cand.classes.contains(&DrugClass::Fluoroquinolone)));
+        findings.push(SafetyFinding {
+            rule_id: "DDI-QTC-PROLONGATION".to_string(),
+            severity: if high_risk_synergy {
+                SafetySeverity::Block
+            } else {
+                SafetySeverity::Warn
+            },
+            title: format!(
+                "QTc Prolongation Stacking: {} + {}",
+                cand.generic_name, active_med.medication_name
+            ),
+            rationale: if high_risk_synergy {
+                format!(
+                    "Co-administering {} with {} creates high-risk additive QTc prolongation and Torsades de Pointes risk.",
+                    cand.generic_name, active_med.medication_name
+                )
+            } else {
+                format!(
+                    "{} and {} both prolong the QT interval; verify baseline ECG QTc < 500 ms and electrolytes (K+/Mg2+).",
+                    cand.generic_name, active_med.medication_name
+                )
+            },
+            evidence_refs: refs.to_vec(),
+        });
+    }
 }
 
 fn check_drug_condition_contraindications(
@@ -710,6 +770,167 @@ fn check_drug_condition_contraindications(
             ),
             rationale: "Non-selective beta-2 blockade can precipitate severe bronchospasm in asthma patients.".to_string(),
             evidence_refs: Vec::new(),
+        });
+    }
+
+    if chart.safety_banner.pregnancy_indicator && cand.teratogenic_in_pregnancy {
+        findings.push(SafetyFinding {
+            rule_id: "COND-PREGNANCY-TERATOGEN".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "Contraindicated in Pregnancy ({})",
+                cand.generic_name
+            ),
+            rationale: format!(
+                "Active pregnancy condition or positive hCG documented; {} carries teratogenic or fetal toxicity risk.",
+                cand.generic_name
+            ),
+            evidence_refs: Vec::new(),
+        });
+    }
+}
+
+fn check_pediatric_guards(
+    cand: &DrugEntry,
+    candidate: &DraftOrderCandidate,
+    chart: &CompiledChart,
+    findings: &mut Vec<SafetyFinding>,
+) {
+    let Some(age) = chart.safety_banner.age_years else {
+        return;
+    };
+    if let Some(min_age) = cand.pediatric_min_age_years
+        && age < min_age
+    {
+        findings.push(SafetyFinding {
+            rule_id: "PED-CONTRAINDICATION".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "Pediatric Contraindication: {} (Age {}y < {}y)",
+                cand.generic_name, age, min_age
+            ),
+            rationale: format!(
+                "{} is contraindicated below age {} years (patient age {}y).",
+                cand.generic_name, min_age, age
+            ),
+            evidence_refs: Vec::new(),
+        });
+    }
+    if age < 18.0
+        && let Some(max_mg_per_kg_day) = cand.pediatric_max_mg_per_kg_day
+    {
+        let Some(weight_kg) = chart.safety_banner.verified_weight_kg else {
+            findings.push(SafetyFinding {
+                rule_id: "PED-MISSING-VERIFIED-WEIGHT".to_string(),
+                severity: SafetySeverity::Indeterminate,
+                title: format!("Missing Verified Pediatric Weight ({})", cand.generic_name),
+                rationale: format!(
+                    "Patient is {}y (< 18y); fresh Clinician-Verified weight (kg) is required to verify <= {} mg/kg/day for {}.",
+                    age, max_mg_per_kg_day, cand.generic_name
+                ),
+                evidence_refs: Vec::new(),
+            });
+            return;
+        };
+        if let Some(dose) = candidate.dose_mg
+            && dose > 0.0
+        {
+            let freq = candidate.daily_frequency.unwrap_or(1.0).max(1.0);
+            let daily_total = dose * freq;
+            let cap = (weight_kg * max_mg_per_kg_day * 100.0).round() / 100.0;
+            if daily_total > cap {
+                findings.push(SafetyFinding {
+                    rule_id: "PED-WEIGHT-DOSE-EXCEEDED".to_string(),
+                    severity: SafetySeverity::Block,
+                    title: format!(
+                        "Pediatric Weight Cap Exceeded ({} mg/day > {} mg/day)",
+                        daily_total, cap
+                    ),
+                    rationale: format!(
+                        "Proposed {} ({} mg/day) exceeds pediatric weight-based cap of {} mg/kg/day x {} kg ({} mg/day).",
+                        cand.generic_name, daily_total, max_mg_per_kg_day, weight_kg, cap
+                    ),
+                    evidence_refs: Vec::new(),
+                });
+            }
+        }
+    }
+}
+
+fn acetaminophen_daily_mg(
+    rxnorm: Option<&str>,
+    name: &str,
+    components: &[&'static DrugEntry],
+    dose_mg: Option<f64>,
+    daily_frequency: Option<f64>,
+    lexicon: &ClinicalLexicon,
+) -> Option<f64> {
+    let freq = daily_frequency.unwrap_or(1.0).max(1.0);
+    if let Some(apap_unit) = lexicon.combo_acetaminophen_mg_per_unit(rxnorm, name) {
+        return Some(apap_unit * freq);
+    }
+    if components.iter().any(|d| d.rxnorm == "161") {
+        let d = dose_mg?;
+        if d > 0.0 {
+            return Some(d * freq);
+        }
+    }
+    None
+}
+
+fn check_cumulative_acetaminophen(
+    candidate: &DraftOrderCandidate,
+    cand_components: &[&'static DrugEntry],
+    chart: &CompiledChart,
+    lexicon: &ClinicalLexicon,
+    is_existing_active: bool,
+    findings: &mut Vec<SafetyFinding>,
+) {
+    let Some(cand_apap) = acetaminophen_daily_mg(
+        candidate.rxnorm_code.as_deref(),
+        &candidate.medication_name,
+        cand_components,
+        candidate.dose_mg,
+        candidate.daily_frequency,
+        lexicon,
+    ) else {
+        return;
+    };
+
+    let mut active_apap = 0.0f64;
+    let mut refs = Vec::new();
+    for active in &chart.active_medications {
+        if is_existing_active && active.medication_name == candidate.medication_name {
+            continue;
+        }
+        let comps = lexicon.lookup_drug_components(active.rxnorm_code.as_deref(), &active.medication_name);
+        if let Some(mg) = acetaminophen_daily_mg(
+            active.rxnorm_code.as_deref(),
+            &active.medication_name,
+            &comps,
+            active.dose_mg,
+            active.daily_frequency,
+            lexicon,
+        ) {
+            active_apap += mg;
+            refs.extend(active.provenances.iter().map(|p| p.citation_tag()));
+        }
+    }
+
+    let total_apap = cand_apap + active_apap;
+    if total_apap > 4000.0 && active_apap > 0.0 {
+        findings.push(SafetyFinding {
+            rule_id: "DOSE-CUMULATIVE-ACETAMINOPHEN".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "Cumulative Acetaminophen Hepatotoxicity Risk ({} mg/day > 4000 mg/day)",
+                total_apap
+            ),
+            rationale: format!(
+                "Proposed {} ({} mg/day APAP) stacked with active acetaminophen-containing medications ({} mg/day APAP) exceeds 4000 mg/day.",
+                candidate.medication_name, cand_apap, active_apap
+            ),
+            evidence_refs: refs,
         });
     }
 }

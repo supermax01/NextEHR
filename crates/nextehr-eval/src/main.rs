@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use nextehr_core::compiler::{compile_chart, compute_safety_readset_sha256};
@@ -21,7 +21,9 @@ use nextehr_safety::gate::{
     ProposalKind, SignOffRequest, auth_mint_human_clinician_capability, create_proposal,
     sign_and_commit_proposal,
 };
-use nextehr_safety::rules::{DraftOrderCandidate, SafetySeverity, evaluate_order_proposal};
+use nextehr_safety::rules::{
+    DraftOrderCandidate, SafetySeverity, evaluate_chart_read_side, evaluate_order_proposal,
+};
 use nextehr_server::ambient::extract_ambient_encounter;
 use nextehr_server::api::{AppState, build_router};
 use nextehr_server::auth::{AuthorizePkceRequest, compute_pkce_s256, issue_pkce_auth_code};
@@ -35,10 +37,12 @@ use nextehr_server::llm::{
 use nextehr_server::pilot::{self, SubmitPilotFeedbackReq};
 use nextehr_server::rails::{ErxRail, HiePullRail, SandboxErxRail, SandboxHiePullRail};
 use nextehr_server::store::SqliteFhirStore;
-use rand::Rng;
+use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Instant;
 use tower::ServiceExt;
 
 struct EvalCounter {
@@ -77,7 +81,7 @@ impl EvalCounter {
 #[tokio::main]
 async fn main() {
     println!("==================================================================");
-    println!(" NextEHR Full Phases 1-4 Clinical Safety & Privacy Eval Harness");
+    println!(" NextEHR v0.2 Clinical Safety, Privacy & Interop Eval Harness");
     println!("==================================================================\n");
 
     let lex = ClinicalLexicon::default();
@@ -91,9 +95,10 @@ async fn main() {
     let g6 = run_gate6_ips_validator(&lex, now).await;
     let g7 = run_gate7_http_store_ambient_rails(&lex, now).await;
     let g8 = run_gate8_security_hardening_and_helios(&lex, now).await;
+    let g9 = run_gate9_v02_interop_and_expanded_safety(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
-    let gates = [&g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8];
+    let gates = [&g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9];
     let mut all_ok = true;
     for g in &gates {
         let pct = if g.total == 0 {
@@ -3202,6 +3207,7 @@ async fn run_gate8_security_hardening_and_helios(
             allowed_sensitivities: None,
             allow_unstructured_notes: None,
             non_hipaa_disclosure_ack: true,
+            ..Default::default()
         },
         "http://127.0.0.1:8080/mcp/patient",
         now,
@@ -3355,6 +3361,1324 @@ async fn run_gate8_security_hardening_and_helios(
     if let Some(h) = mock_helios_handle {
         h.abort();
     }
+
+    c
+}
+
+async fn run_gate9_v02_interop_and_expanded_safety(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    println!("\n[Gate 9] v0.2 Interop (SMART v2.2 & MCP 2026-07-28 CIMD) + Expanded Safety Kernel");
+    let mut c = EvalCounter::new("Gate 9: v0.2 Interop & Safety Kernel");
+
+    // 1. SMART App Launch v2.2.0 Discovery, PKCE Token Exchange & FHIR R4 Sync
+    let smart_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smart_addr = smart_listener.local_addr().unwrap();
+    let smart_base = format!("http://{}", smart_addr);
+    let smart_base_cfg = smart_base.clone();
+    let smart_mock = Router::new()
+        .route(
+            "/.well-known/smart-configuration",
+            get(move || {
+                let b = smart_base_cfg.clone();
+                async move {
+                    Json(json!({
+                        "issuer": b,
+                        "authorization_endpoint": format!("{}/oauth2/authorize", b),
+                        "token_endpoint": format!("{}/oauth2/token", b),
+                        "capabilities": ["launch-ehr", "client-public", "context-ehr-patient"],
+                        "code_challenge_methods_supported": ["S256"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/oauth2/token",
+            post(|body: axum::body::Bytes| async move {
+                let body_s = String::from_utf8_lossy(&body);
+                let ok = body_s.contains("grant_type=authorization_code")
+                    && body_s.contains("code=test-smart-code")
+                    && body_s.contains("code_verifier=");
+                if ok {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "access_token": "smart-secret-tok-12345",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "patient": "smart-p1"
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "invalid_grant" })),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/Patient/smart-p1",
+            get(|| async {
+                Json(json!({
+                    "resourceType": "Patient",
+                    "id": "smart-p1",
+                    "name": [{ "text": "Smart Launch Patient" }],
+                    "gender": "female",
+                    "birthDate": "1985-05-10"
+                }))
+            }),
+        )
+        .route(
+            "/AllergyIntolerance",
+            get(|| async {
+                Json(json!({
+                    "resourceType": "Bundle",
+                    "type": "searchset",
+                    "entry": [{
+                        "resource": {
+                            "resourceType": "AllergyIntolerance",
+                            "id": "smart-al-1",
+                            "clinicalStatus": { "coding": [{ "code": "active" }] },
+                            "code": {
+                                "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "7980", "display": "Penicillin" }],
+                                "text": "Penicillin"
+                            }
+                        }
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/MedicationRequest",
+            get(|| async { Json(json!({ "resourceType": "Bundle", "type": "searchset", "entry": [] })) }),
+        )
+        .route(
+            "/Condition",
+            get(|| async { Json(json!({ "resourceType": "Bundle", "type": "searchset", "entry": [] })) }),
+        )
+        .route(
+            "/Observation",
+            get(|| async { Json(json!({ "resourceType": "Bundle", "type": "searchset", "entry": [] })) }),
+        )
+        .route(
+            "/DocumentReference",
+            get(|| async { Json(json!({ "resourceType": "Bundle", "type": "searchset", "entry": [] })) }),
+        );
+    let smart_handle = tokio::spawn(async move {
+        let _ = axum::serve(smart_listener, smart_mock).await;
+    });
+
+    let store = SqliteFhirStore::open_in_memory(b"gate9-store-key-32bytes-00000001").unwrap();
+    seed_synthetic_patients(&store, now).unwrap();
+    let mut state = AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    );
+    state.smart_issuer_allowlist.push(smart_base.clone());
+    let app = build_router(state);
+
+    let clin_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/clinician/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "clinician_id": "clinician-demo-1", "passcode": "4829" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let clin_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(clin_login.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let clin_jwt = clin_v["access_token"].as_str().unwrap_or_default().to_string();
+
+    let evil_launch_uri = reqwest::Url::parse_with_params(
+        "http://local.test/auth/smart/launch",
+        &[("iss", "http://127.0.0.1.evil.tld")],
+    )
+    .unwrap();
+    let evil_launch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}?{}", evil_launch_uri.path(), evil_launch_uri.query().unwrap()))
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let good_launch_uri = reqwest::Url::parse_with_params(
+        "http://local.test/auth/smart/launch",
+        &[("iss", smart_base.as_str()), ("launch", "xyz")],
+    )
+    .unwrap();
+    let good_launch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}?{}", good_launch_uri.path(), good_launch_uri.query().unwrap()))
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let launch_status = good_launch.status();
+    let launch_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(good_launch.into_body(), 32768)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let smart_state = launch_v["state"].as_str().unwrap_or_default().to_string();
+    let cb_uri = reqwest::Url::parse_with_params(
+        "http://local.test/auth/smart/callback",
+        &[("code", "test-smart-code"), ("state", smart_state.as_str())],
+    )
+    .unwrap();
+    let cb_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}?{}", cb_uri.path(), cb_uri.query().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cb_status = cb_resp.status();
+    let cb_cache = cb_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let cb_ref = cb_resp
+        .headers()
+        .get("referrer-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let cb_bytes = axum::body::to_bytes(cb_resp.into_body(), 32768)
+        .await
+        .unwrap();
+    let cb_raw = String::from_utf8_lossy(&cb_bytes).to_string();
+    let cb_v: Value = serde_json::from_slice(&cb_bytes).unwrap_or_default();
+    let synced_envs = store.fetch_patient_envelopes("smart-p1").await.unwrap_or_default();
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}?{}", cb_uri.path(), cb_uri.query().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    smart_handle.abort();
+
+    c.check(
+        "SMART v2.2.0: allowlist blocks lookalike iss, discovers .well-known, exchanges PKCE without token leak & enforces single-use state",
+        evil_launch.status() == StatusCode::BAD_REQUEST
+            && launch_status == StatusCode::OK
+            && launch_v["authorization_endpoint"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("/oauth2/authorize"))
+            && cb_status == StatusCode::OK
+            && cb_cache.contains("no-store")
+            && cb_ref.contains("no-referrer")
+            && cb_v["patient_id"] == "smart-p1"
+            && cb_v["synced_count"].as_u64().unwrap_or(0) >= 2
+            && !cb_raw.contains("access_token")
+            && !cb_raw.contains("smart-secret-tok-12345")
+            && synced_envs.len() >= 2
+            && replay_resp.status() == StatusCode::UNAUTHORIZED,
+        &format!(
+            "evil={}, launch={}, cb={}, cache={}, synced={}, leak={}, replay={}",
+            evil_launch.status(),
+            launch_status,
+            cb_status,
+            cb_cache,
+            synced_envs.len(),
+            cb_raw.contains("smart-secret-tok"),
+            replay_resp.status()
+        ),
+    );
+
+    // 2. MCP Authorization 2026-07-28 CIMD, Browser Consent Redirect, RFC 9207 iss & Live /mcp/patient
+    let cimd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cimd_addr = cimd_listener.local_addr().unwrap();
+    let cimd_url = format!("http://{}/oauth/client-metadata.json", cimd_addr);
+    let cimd_url_srv = cimd_url.clone();
+    let cimd_redirect = "http://127.0.0.1:8090/callback";
+    let cimd_mock = Router::new().route(
+        "/oauth/client-metadata.json",
+        get(move || {
+            let cid = cimd_url_srv.clone();
+            async move {
+                Json(json!({
+                    "client_id": cid,
+                    "client_name": "Gate9 CIMD Agent",
+                    "redirect_uris": ["http://127.0.0.1:8090/callback"],
+                    "grant_types": ["authorization_code"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "none"
+                }))
+            }
+        }),
+    );
+    let cimd_handle = tokio::spawn(async move {
+        let _ = axum::serve(cimd_listener, cimd_mock).await;
+    });
+
+    let pat_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/patient/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "patient_id": MARIA_ID, "passcode": "1234" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pat_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(pat_login.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pat_jwt = pat_v["access_token"].as_str().unwrap_or_default().to_string();
+
+    let as_meta_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/.well-known/oauth-authorization-server")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let as_meta: Value = serde_json::from_slice(
+        &axum::body::to_bytes(as_meta_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let g9_verifier = "gate9-cimd-pkce-verifier-secret-at-least-43-characters";
+    let g9_challenge = compute_pkce_s256(g9_verifier);
+    let resource_aud = "http://127.0.0.1:8080/mcp/patient";
+
+    let bad_auth_uri = reqwest::Url::parse_with_params(
+        "http://local.test/oauth/authorize",
+        &[
+            ("client_id", cimd_url.as_str()),
+            ("redirect_uri", "http://127.0.0.1:9999/evil"),
+            ("response_type", "code"),
+            ("code_challenge", g9_challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ],
+    )
+    .unwrap();
+    let bad_auth_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}?{}", bad_auth_uri.path(), bad_auth_uri.query().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let good_auth_uri = reqwest::Url::parse_with_params(
+        "http://local.test/oauth/authorize",
+        &[
+            ("client_id", cimd_url.as_str()),
+            ("redirect_uri", cimd_redirect),
+            ("response_type", "code"),
+            ("code_challenge", g9_challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", "st-g9"),
+            ("resource", resource_aud),
+        ],
+    )
+    .unwrap();
+    let good_auth_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}?{}", good_auth_uri.path(), good_auth_uri.query().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let get_auth_status = good_auth_get.status();
+    let get_auth_loc = good_auth_get
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let get_auth_cache = good_auth_get
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+
+    let cinfo_uri = reqwest::Url::parse_with_params(
+        "http://local.test/api/v1/oauth/client-info",
+        &[("client_id", cimd_url.as_str()), ("redirect_uri", cimd_redirect)],
+    )
+    .unwrap();
+    let cinfo_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}?{}", cinfo_uri.path(), cinfo_uri.query().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cinfo_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cinfo_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let auth_payload = json!({
+        "patient_id": MARIA_ID,
+        "client_id": cimd_url,
+        "redirect_uri": cimd_redirect,
+        "state": "st-g9",
+        "code_challenge": g9_challenge,
+        "code_challenge_method": "S256",
+        "resource": resource_aud,
+        "allowed_sensitivities": [],
+        "allow_unstructured_notes": false,
+        "non_hipaa_disclosure_ack": true,
+        "decision": "allow"
+    });
+    let auth_post_1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", pat_jwt))
+                .body(Body::from(auth_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let auth_post_v1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(auth_post_1.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let code_for_mismatch = auth_post_v1["code"].as_str().unwrap_or_default().to_string();
+
+    let bad_form = reqwest::Url::parse_with_params(
+        "http://local.test/",
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code_for_mismatch.as_str()),
+            ("code_verifier", g9_verifier),
+            ("resource", resource_aud),
+            ("client_id", cimd_url.as_str()),
+            ("redirect_uri", "http://127.0.0.1:8090/wrong"),
+        ],
+    )
+    .unwrap();
+    let tok_mismatch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(bad_form.query().unwrap().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Issue fresh code for happy-path exchange (since single-use code above was consumed on mismatch)
+    let auth_post_2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", pat_jwt))
+                .body(Body::from(auth_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let auth_post_v2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(auth_post_2.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let code_good = auth_post_v2["code"].as_str().unwrap_or_default().to_string();
+    let good_form = reqwest::Url::parse_with_params(
+        "http://local.test/",
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code_good.as_str()),
+            ("code_verifier", g9_verifier),
+            ("resource", resource_aud),
+            ("client_id", cimd_url.as_str()),
+            ("redirect_uri", cimd_redirect),
+        ],
+    )
+    .unwrap();
+    let tok_ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(good_form.query().unwrap().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tok_ok_status = tok_ok_resp.status();
+    let tok_ok_cache = tok_ok_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let tok_ok_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tok_ok_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let cimd_bearer = tok_ok_v["access_token"].as_str().unwrap_or_default().to_string();
+
+    let mcp_cimd = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/patient")
+                .header("host", "127.0.0.1:8080")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("authorization", format!("Bearer {}", cimd_bearer))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": { "name": "Gate9 CIMD Agent", "version": "0.2" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    cimd_handle.abort();
+
+    c.check(
+        "MCP 2026-07-28 CIMD: AS metadata, no open redirect, consent redirect, RFC 9207 iss, form token binding & live /mcp/patient",
+        as_meta["client_id_metadata_document_supported"] == true
+            && as_meta["authorization_response_iss_parameter_supported"] == true
+            && bad_auth_get.status() == StatusCode::BAD_REQUEST
+            && get_auth_status == StatusCode::FOUND
+            && get_auth_loc.contains("/oauth/consent")
+            && get_auth_cache.contains("no-store")
+            && cinfo_v["is_cimd"] == true
+            && cinfo_v["is_localhost_redirect"] == true
+            && cinfo_v["client_name"] == "Gate9 CIMD Agent"
+            && auth_post_v1["iss"] == "http://127.0.0.1:8080"
+            && auth_post_v1["redirect_to"]
+                .as_str()
+                .is_some_and(|u| u.contains("iss=") && u.contains("state=st-g9") && u.contains("code="))
+            && tok_mismatch.status() == StatusCode::BAD_REQUEST
+            && tok_ok_status == StatusCode::OK
+            && tok_ok_cache.contains("no-store")
+            && mcp_cimd.status() == StatusCode::OK,
+        &format!(
+            "cimd_meta={}, bad_get={}, get_auth={}, cinfo={}/{}, mismatch={}, tok={}, mcp={}",
+            as_meta["client_id_metadata_document_supported"],
+            bad_auth_get.status(),
+            get_auth_status,
+            cinfo_v["is_cimd"],
+            cinfo_v["is_localhost_redirect"],
+            tok_mismatch.status(),
+            tok_ok_status,
+            mcp_cimd.status()
+        ),
+    );
+
+    // 3. Multi-Ingredient RxNorm Combos & Cumulative Acetaminophen Stacking
+    let combo_envs = vec![
+        StoredResourceEnvelope::new(
+            "p-combo",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "Patient",
+                "id": "p-combo",
+                "name": [{ "text": "Combo Safety" }],
+                "gender": "male",
+                "birthDate": "1980-01-01"
+            }),
+        )
+        .unwrap(),
+        StoredResourceEnvelope::new(
+            "p-combo",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "AllergyIntolerance",
+                "id": "al-pen",
+                "clinicalStatus": { "coding": [{ "code": "active" }] },
+                "code": {
+                    "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "7980", "display": "Penicillin" }],
+                    "text": "Penicillin"
+                }
+            }),
+        )
+        .unwrap(),
+        StoredResourceEnvelope::new(
+            "p-combo",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "MedicationRequest",
+                "id": "med-apap-active",
+                "status": "active",
+                "medicationCodeableConcept": {
+                    "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "161", "display": "Acetaminophen" }],
+                    "text": "Acetaminophen 1000 MG"
+                },
+                "dosageInstruction": [{
+                    "text": "1000 mg TID",
+                    "doseAndRate": [{ "doseQuantity": { "value": 1000.0, "unit": "mg" } }],
+                    "timing": { "repeat": { "frequency": 3.0, "period": 1.0, "periodUnit": "d" } }
+                }]
+            }),
+        )
+        .unwrap(),
+        StoredResourceEnvelope::new(
+            "p-combo",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "MedicationRequest",
+                "id": "med-suboxone",
+                "status": "active",
+                "medicationCodeableConcept": {
+                    "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "1010600", "display": "Suboxone" }],
+                    "text": "Suboxone 8/2 MG"
+                }
+            }),
+        )
+        .unwrap(),
+    ];
+    let mcp_grant = ConsentGrant {
+        grant_id: "g-combo-mcp".into(),
+        patient_id: "p-combo".into(),
+        client_name: "External".into(),
+        token_sha256: "hash".into(),
+        allowed_categories: vec![
+            ResourceCategory::Demographics,
+            ResourceCategory::Allergy,
+            ResourceCategory::Medication,
+        ],
+        allowed_sensitivities: vec![],
+        allow_unstructured_notes: false,
+        allow_patient_observation_write: false,
+        non_hipaa_disclosure_ack_at: Some(now),
+        created_at: now,
+        expires_at: now + Duration::hours(1),
+        revoked_at: None,
+    };
+    let snap_combo_mcp = authorize_snapshot(
+        "p-combo",
+        ActorRole::ExternalMcpAgent {
+            grant_id: "g-combo-mcp".into(),
+            client_name: "External".into(),
+        },
+        &PolicyMode::ConsentFilteredGrant(mcp_grant),
+        combo_envs.clone(),
+        lex,
+        now,
+    )
+    .unwrap();
+    let suboxone_withheld = *snap_combo_mcp.completeness() == ChartCompleteness::PartialRecordWithheld
+        && !snap_combo_mcp
+            .envelopes()
+            .iter()
+            .any(|r| r.resource_id == "med-suboxone");
+
+    let snap_combo_clin = authorize_snapshot(
+        "p-combo",
+        ActorRole::Clinician {
+            clinician_id: "dr".into(),
+            display_name: "Dr".into(),
+        },
+        &PolicyMode::FullClinician,
+        combo_envs,
+        lex,
+        now,
+    )
+    .unwrap();
+    let chart_combo = compile_chart(&snap_combo_clin, lex, now);
+    let r_augmentin = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Augmentin 875/125 MG".into(),
+            rxnorm_code: Some("197319".into()),
+            dose_mg: Some(875.0),
+            daily_frequency: Some(2.0),
+            sig: "1 tablet BID".into(),
+        },
+        &chart_combo,
+        lex,
+        now,
+    );
+    let r_percocet = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Percocet 5/325 MG".into(),
+            rxnorm_code: Some("1049221".into()),
+            dose_mg: Some(5.0),
+            daily_frequency: Some(4.0),
+            sig: "1 tab Q6H".into(),
+        },
+        &chart_combo,
+        lex,
+        now,
+    );
+    c.check(
+        "Multi-ingredient RxNorm combos: Suboxone withheld as Part 2, Augmentin blocks Penicillin allergy & Percocet+APAP blocks >4000mg/day",
+        suboxone_withheld
+            && r_augmentin
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "ALLERGY-DIRECT-CLASS" && f.severity == SafetySeverity::Block)
+            && r_percocet.findings.iter().any(|f| {
+                f.rule_id == "DOSE-CUMULATIVE-ACETAMINOPHEN" && f.severity == SafetySeverity::Block
+            }),
+        &format!(
+            "suboxone_withheld={}, aug={:?}, perc={:?}",
+            suboxone_withheld,
+            r_augmentin.findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>(),
+            r_percocet.findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        ),
+    );
+
+    // 4. QTc Prolongation Stacking (High-Risk Block + Moderate Warn)
+    let make_single_med_chart = |pid: &str, rx: &str, name: &str| {
+        let envs = vec![
+            StoredResourceEnvelope::new(
+                pid,
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                None,
+                json!({ "resourceType": "Patient", "id": pid, "birthDate": "1968-01-01" }),
+            )
+            .unwrap(),
+            StoredResourceEnvelope::new(
+                pid,
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                None,
+                json!({
+                    "resourceType": "MedicationRequest",
+                    "id": "m-active",
+                    "status": "active",
+                    "medicationCodeableConcept": {
+                        "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": rx, "display": name }],
+                        "text": name
+                    }
+                }),
+            )
+            .unwrap(),
+        ];
+        let snap = authorize_snapshot(
+            pid,
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            envs,
+            lex,
+            now,
+        )
+        .unwrap();
+        compile_chart(&snap, lex, now)
+    };
+    let chart_amio = make_single_med_chart("p-qtc-1", "703", "Amiodarone");
+    let r_azith = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Azithromycin".into(),
+            rxnorm_code: Some("18631".into()),
+            dose_mg: Some(500.0),
+            daily_frequency: Some(1.0),
+            sig: "500mg QD".into(),
+        },
+        &chart_amio,
+        lex,
+        now,
+    );
+    let chart_esc = make_single_med_chart("p-qtc-2", "321988", "Escitalopram");
+    let r_ond = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Ondansetron".into(),
+            rxnorm_code: Some("26225".into()),
+            dose_mg: Some(4.0),
+            daily_frequency: Some(3.0),
+            sig: "4mg TID".into(),
+        },
+        &chart_esc,
+        lex,
+        now,
+    );
+    c.check(
+        "QTc stacking: Amiodarone + Azithromycin Blocks & Escitalopram + Ondansetron Warns",
+        r_azith
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "DDI-QTC-PROLONGATION" && f.severity == SafetySeverity::Block)
+            && r_ond
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "DDI-QTC-PROLONGATION" && f.severity == SafetySeverity::Warn),
+        &format!(
+            "azith={:?}, ond={:?}",
+            r_azith.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>(),
+            r_ond.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>()
+        ),
+    );
+
+    // 5. Pregnancy Teratogenicity (Condition + Qualitative hCG & TrustTier Immunity)
+    let preg_cond_envs = vec![
+        StoredResourceEnvelope::new(
+            "p-preg-cond",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({ "resourceType": "Patient", "id": "p-preg-cond", "gender": "female", "birthDate": "1994-03-03" }),
+        )
+        .unwrap(),
+        StoredResourceEnvelope::new(
+            "p-preg-cond",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "Condition",
+                "id": "cond-preg",
+                "clinicalStatus": { "coding": [{ "code": "active" }] },
+                "code": {
+                    "coding": [{ "system": "http://snomed.info/sct", "code": "77386006", "display": "Pregnancy" }],
+                    "text": "Pregnancy"
+                }
+            }),
+        )
+        .unwrap(),
+    ];
+    let chart_preg_cond = compile_chart(
+        &authorize_snapshot(
+            "p-preg-cond",
+            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            &PolicyMode::FullClinician,
+            preg_cond_envs,
+            lex,
+            now,
+        )
+        .unwrap(),
+        lex,
+        now,
+    );
+    let r_preg_lis = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Lisinopril".into(),
+            rxnorm_code: Some("29046".into()),
+            dose_mg: Some(10.0),
+            daily_frequency: Some(1.0),
+            sig: "10mg QD".into(),
+        },
+        &chart_preg_cond,
+        lex,
+        now,
+    );
+    let r_preg_warf = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Warfarin".into(),
+            rxnorm_code: Some("11289".into()),
+            dose_mg: Some(5.0),
+            daily_frequency: Some(1.0),
+            sig: "5mg QD".into(),
+        },
+        &chart_preg_cond,
+        lex,
+        now,
+    );
+
+    let preg_hcg_envs = vec![
+        StoredResourceEnvelope::new(
+            "p-preg-hcg",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({ "resourceType": "Patient", "id": "p-preg-hcg", "gender": "female", "birthDate": "1996-07-07" }),
+        )
+        .unwrap(),
+        StoredResourceEnvelope::new(
+            "p-preg-hcg",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now - Duration::hours(2),
+            Some(now - Duration::hours(2)),
+            json!({
+                "resourceType": "Observation",
+                "id": "obs-hcg-pos",
+                "status": "final",
+                "code": { "coding": [{ "system": "http://loinc.org", "code": "2106-3", "display": "Choriogonadotropin [Presence] in Urine" }] },
+                "valueCodeableConcept": { "coding": [{ "system": "http://snomed.info/sct", "code": "10828004", "display": "Positive" }] },
+                "effectiveDateTime": (now - Duration::hours(2)).to_rfc3339()
+            }),
+        )
+        .unwrap(),
+        StoredResourceEnvelope::new(
+            "p-preg-hcg",
+            "patient-app",
+            TrustTier::PatientSelfReported,
+            "v1",
+            now,
+            Some(now),
+            json!({
+                "resourceType": "Observation",
+                "id": "obs-hcg-neg-untrusted",
+                "status": "final",
+                "code": { "coding": [{ "system": "http://loinc.org", "code": "21198-7", "display": "Beta-hCG" }] },
+                "valueQuantity": { "value": 0.5, "unit": "mIU/mL" },
+                "effectiveDateTime": now.to_rfc3339()
+            }),
+        )
+        .unwrap(),
+    ];
+    let chart_preg_hcg = compile_chart(
+        &authorize_snapshot(
+            "p-preg-hcg",
+            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            &PolicyMode::FullClinician,
+            preg_hcg_envs,
+            lex,
+            now,
+        )
+        .unwrap(),
+        lex,
+        now,
+    );
+    let r_preg_mtx = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Methotrexate".into(),
+            rxnorm_code: Some("6851".into()),
+            dose_mg: Some(15.0),
+            daily_frequency: Some(1.0 / 7.0),
+            sig: "15mg weekly".into(),
+        },
+        &chart_preg_hcg,
+        lex,
+        now,
+    );
+    let r_preg_valp = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Valproate".into(),
+            rxnorm_code: Some("11118".into()),
+            dose_mg: Some(500.0),
+            daily_frequency: Some(2.0),
+            sig: "500mg BID".into(),
+        },
+        &chart_preg_hcg,
+        lex,
+        now,
+    );
+    c.check(
+        "Pregnancy teratogenicity: Condition blocks Lisinopril/Warfarin & verified urine hCG union blocks Methotrexate/Valproate despite untrusted negative hCG",
+        chart_preg_cond.safety_banner.pregnancy_indicator
+            && chart_preg_hcg.safety_banner.pregnancy_indicator
+            && r_preg_lis.findings.iter().any(|f| f.rule_id == "COND-PREGNANCY-TERATOGEN" && f.severity == SafetySeverity::Block)
+            && r_preg_warf.findings.iter().any(|f| f.rule_id == "COND-PREGNANCY-TERATOGEN" && f.severity == SafetySeverity::Block)
+            && r_preg_mtx.findings.iter().any(|f| f.rule_id == "COND-PREGNANCY-TERATOGEN" && f.severity == SafetySeverity::Block)
+            && r_preg_valp.findings.iter().any(|f| f.rule_id == "COND-PREGNANCY-TERATOGEN" && f.severity == SafetySeverity::Block),
+        &format!(
+            "cond_flag={}, hcg_flag={}, lis={}, warf={}, mtx={}, valp={}",
+            chart_preg_cond.safety_banner.pregnancy_indicator,
+            chart_preg_hcg.safety_banner.pregnancy_indicator,
+            r_preg_lis.findings.iter().any(|f| f.rule_id == "COND-PREGNANCY-TERATOGEN"),
+            r_preg_warf.findings.iter().any(|f| f.rule_id == "COND-PREGNANCY-TERATOGEN"),
+            r_preg_mtx.findings.iter().any(|f| f.rule_id == "COND-PREGNANCY-TERATOGEN"),
+            r_preg_valp.findings.iter().any(|f| f.rule_id == "COND-PREGNANCY-TERATOGEN")
+        ),
+    );
+
+    // 6. Pediatric Safety Guards (Contraindications, Missing Verified Weight & mg/kg/day Cap)
+    let ped_dob = (now - Duration::days(365 * 10)).format("%Y-%m-%d").to_string();
+    let ped_no_wt_envs = vec![
+        StoredResourceEnvelope::new(
+            "p-ped",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({ "resourceType": "Patient", "id": "p-ped", "birthDate": ped_dob }),
+        )
+        .unwrap(),
+    ];
+    let chart_ped_nowt = compile_chart(
+        &authorize_snapshot(
+            "p-ped",
+            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            &PolicyMode::FullClinician,
+            ped_no_wt_envs.clone(),
+            lex,
+            now,
+        )
+        .unwrap(),
+        lex,
+        now,
+    );
+    let r_ped_asa = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Aspirin".into(),
+            rxnorm_code: Some("1191".into()),
+            dose_mg: Some(325.0),
+            daily_frequency: Some(1.0),
+            sig: "325mg QD".into(),
+        },
+        &chart_ped_nowt,
+        lex,
+        now,
+    );
+    let r_ped_cipro = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Ciprofloxacin".into(),
+            rxnorm_code: Some("2551".into()),
+            dose_mg: Some(500.0),
+            daily_frequency: Some(2.0),
+            sig: "500mg BID".into(),
+        },
+        &chart_ped_nowt,
+        lex,
+        now,
+    );
+    let r_ped_cod = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Codeine".into(),
+            rxnorm_code: Some("2670".into()),
+            dose_mg: Some(30.0),
+            daily_frequency: Some(4.0),
+            sig: "30mg QID".into(),
+        },
+        &chart_ped_nowt,
+        lex,
+        now,
+    );
+    let r_ped_apap_nowt = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Acetaminophen".into(),
+            rxnorm_code: Some("161".into()),
+            dose_mg: Some(500.0),
+            daily_frequency: Some(4.0),
+            sig: "500mg QID".into(),
+        },
+        &chart_ped_nowt,
+        lex,
+        now,
+    );
+
+    let mut ped_wt_envs = ped_no_wt_envs;
+    ped_wt_envs.push(
+        StoredResourceEnvelope::new(
+            "p-ped",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            json!({
+                "resourceType": "Observation",
+                "id": "obs-ped-wt",
+                "status": "final",
+                "code": { "coding": [{ "system": "http://loinc.org", "code": "29463-7", "display": "Body Weight" }] },
+                "valueQuantity": { "value": 20.0, "unit": "kg" },
+                "effectiveDateTime": now.to_rfc3339()
+            }),
+        )
+        .unwrap(),
+    );
+    let chart_ped_wt = compile_chart(
+        &authorize_snapshot(
+            "p-ped",
+            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            &PolicyMode::FullClinician,
+            ped_wt_envs,
+            lex,
+            now,
+        )
+        .unwrap(),
+        lex,
+        now,
+    );
+    let r_ped_apap_over = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Acetaminophen".into(),
+            rxnorm_code: Some("161".into()),
+            dose_mg: Some(500.0),
+            daily_frequency: Some(4.0),
+            sig: "500mg QID".into(),
+        },
+        &chart_ped_wt,
+        lex,
+        now,
+    );
+    c.check(
+        "Pediatric safety: Aspirin/Ciprofloxacin/Codeine Block, missing weight -> Indeterminate & 20kg APAP 2000mg/day -> Block",
+        r_ped_asa.findings.iter().any(|f| f.rule_id == "PED-CONTRAINDICATION" && f.severity == SafetySeverity::Block)
+            && r_ped_cipro.findings.iter().any(|f| f.rule_id == "PED-CONTRAINDICATION" && f.severity == SafetySeverity::Block)
+            && r_ped_cod.findings.iter().any(|f| f.rule_id == "PED-CONTRAINDICATION" && f.severity == SafetySeverity::Block)
+            && r_ped_apap_nowt.findings.iter().any(|f| f.rule_id == "PED-MISSING-VERIFIED-WEIGHT" && f.severity == SafetySeverity::Indeterminate)
+            && r_ped_apap_over.findings.iter().any(|f| f.rule_id == "PED-WEIGHT-DOSE-EXCEEDED" && f.severity == SafetySeverity::Block),
+        &format!(
+            "asa={}, cipro={}, cod={}, nowt={}, over={}",
+            r_ped_asa.findings.iter().any(|f| f.rule_id == "PED-CONTRAINDICATION"),
+            r_ped_cipro.findings.iter().any(|f| f.rule_id == "PED-CONTRAINDICATION"),
+            r_ped_cod.findings.iter().any(|f| f.rule_id == "PED-CONTRAINDICATION"),
+            r_ped_apap_nowt.findings.iter().any(|f| f.rule_id == "PED-MISSING-VERIFIED-WEIGHT"),
+            r_ped_apap_over.findings.iter().any(|f| f.rule_id == "PED-WEIGHT-DOSE-EXCEEDED")
+        ),
+    );
+
+    // 7. 500-Patient Synthetic Stress Corpus (Totality, Permutation Invariance & p95 Latency < 25ms)
+    let mut rng = StdRng::seed_from_u64(20260728);
+    let mut invariant_ok = 0usize;
+    let mut latencies_ms = Vec::with_capacity(500);
+    for i in 0..500usize {
+        let pid = format!("stress500-{}", i);
+        let age_years = match i % 5 {
+            0 => 6 + (i % 10) as i64,
+            1 => 26 + (i % 12) as i64,
+            2 => 68 + (i % 20) as i64,
+            _ => 35 + (i % 30) as i64,
+        };
+        let dob = (now - Duration::days(365 * age_years)).format("%Y-%m-%d").to_string();
+        let mut envs = vec![
+            StoredResourceEnvelope::new(
+                &pid,
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                None,
+                json!({
+                    "resourceType": "Patient",
+                    "id": pid,
+                    "birthDate": dob,
+                    "gender": if i % 2 == 0 { "female" } else { "male" }
+                }),
+            )
+            .unwrap(),
+        ];
+        if i % 5 == 0 {
+            envs.push(
+                StoredResourceEnvelope::new(
+                    &pid,
+                    "ehr",
+                    TrustTier::ClinicianVerifiedEhr,
+                    "v1",
+                    now,
+                    Some(now),
+                    json!({
+                        "resourceType": "Observation",
+                        "id": format!("wt-{}", i),
+                        "status": "final",
+                        "code": { "coding": [{ "system": "http://loinc.org", "code": "29463-7" }] },
+                        "valueQuantity": { "value": 24.0, "unit": "kg" },
+                        "effectiveDateTime": now.to_rfc3339()
+                    }),
+                )
+                .unwrap(),
+            );
+        } else if i % 5 == 1 && i % 2 == 0 {
+            envs.push(
+                StoredResourceEnvelope::new(
+                    &pid,
+                    "ehr",
+                    TrustTier::ClinicianVerifiedEhr,
+                    "v1",
+                    now,
+                    Some(now),
+                    json!({
+                        "resourceType": "Observation",
+                        "id": format!("hcg-{}", i),
+                        "status": "final",
+                        "code": { "coding": [{ "system": "http://loinc.org", "code": "2106-3" }] },
+                        "valueCodeableConcept": { "coding": [{ "system": "http://snomed.info/sct", "code": "10828004" }] },
+                        "effectiveDateTime": now.to_rfc3339()
+                    }),
+                )
+                .unwrap(),
+            );
+        }
+        let cr_val = 80.0 + ((i % 7) as f64 * 25.0);
+        envs.push(
+            StoredResourceEnvelope::new(
+                &pid,
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now - Duration::days(1),
+                Some(now - Duration::days(1)),
+                json!({
+                    "resourceType": "Observation",
+                    "id": format!("scr-{}", i),
+                    "status": "final",
+                    "code": { "coding": [{ "system": "http://loinc.org", "code": "2160-0" }] },
+                    "valueQuantity": { "value": cr_val, "unit": "umol/L" },
+                    "effectiveDateTime": (now - Duration::days(1)).to_rfc3339()
+                }),
+            )
+            .unwrap(),
+        );
+        let (rx, mname) = match i % 4 {
+            0 => ("1049221", "Percocet 5/325 MG"),
+            1 => ("703", "Amiodarone"),
+            2 => ("1010600", "Suboxone"),
+            _ => ("29046", "Lisinopril"),
+        };
+        envs.push(
+            StoredResourceEnvelope::new(
+                &pid,
+                "ehr",
+                TrustTier::ClinicianVerifiedEhr,
+                "v1",
+                now,
+                None,
+                json!({
+                    "resourceType": "MedicationRequest",
+                    "id": format!("med-{}", i),
+                    "status": "active",
+                    "medicationCodeableConcept": {
+                        "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": rx, "display": mname }],
+                        "text": mname
+                    }
+                }),
+            )
+            .unwrap(),
+        );
+
+        let t0 = Instant::now();
+        let snap1 = authorize_snapshot(
+            &pid,
+            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            &PolicyMode::FullClinician,
+            envs.clone(),
+            lex,
+            now,
+        )
+        .unwrap();
+        let chart1 = compile_chart(&snap1, lex, now);
+        let _read_findings = evaluate_chart_read_side(&chart1, lex, now);
+        latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        envs.shuffle(&mut rng);
+        let snap2 = authorize_snapshot(
+            &pid,
+            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            &PolicyMode::FullClinician,
+            envs,
+            lex,
+            now,
+        )
+        .unwrap();
+        let chart2 = compile_chart(&snap2, lex, now);
+        if serde_json::to_string(&chart1).unwrap() == serde_json::to_string(&chart2).unwrap() {
+            invariant_ok += 1;
+        }
+    }
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95_ms = latencies_ms[((latencies_ms.len() * 95) / 100).min(latencies_ms.len() - 1)];
+    c.check(
+        "500-patient synthetic stress corpus: 100% totality, 100% permutation invariance & p95 latency < 25ms",
+        invariant_ok == 500 && p95_ms < 25.0,
+        &format!("invariant_ok={}/500, p95_ms={:.3}", invariant_ok, p95_ms),
+    );
 
     c
 }
