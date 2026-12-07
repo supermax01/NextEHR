@@ -161,7 +161,8 @@ pub fn extract_fhir_effective_time(res: &Value) -> Option<DateTime<Utc>> {
     let candidates = [
         res.get("effectiveDateTime").and_then(|v| v.as_str()),
         res.get("effectiveInstant").and_then(|v| v.as_str()),
-        res.pointer("/effectivePeriod/start").and_then(|v| v.as_str()),
+        res.pointer("/effectivePeriod/start")
+            .and_then(|v| v.as_str()),
         res.get("authoredOn").and_then(|v| v.as_str()),
         res.get("recordedDate").and_then(|v| v.as_str()),
     ];
@@ -219,25 +220,23 @@ pub fn detect_explicit_sensitivity(raw: &Value) -> (Vec<SensitivityTag>, bool) {
                     tags.push(SensitivityTag::SubstanceUsePart2);
                 }
             }
-            if code == "PSY" || code == "BH" || code == "PSYTHPN" {
-                if !tags.contains(&SensitivityTag::BehavioralHealth) {
-                    tags.push(SensitivityTag::BehavioralHealth);
-                }
+            if (code == "PSY" || code == "BH" || code == "PSYTHPN")
+                && !tags.contains(&SensitivityTag::BehavioralHealth)
+            {
+                tags.push(SensitivityTag::BehavioralHealth);
             }
-            if code == "HIV" || code == "STI" || code == "SEX" {
-                if !tags.contains(&SensitivityTag::HivSti) {
-                    tags.push(SensitivityTag::HivSti);
-                }
+            if (code == "HIV" || code == "STI" || code == "SEX")
+                && !tags.contains(&SensitivityTag::HivSti)
+            {
+                tags.push(SensitivityTag::HivSti);
             }
-            if code == "REPRO" || code == "PREG" {
-                if !tags.contains(&SensitivityTag::ReproductiveHealth) {
-                    tags.push(SensitivityTag::ReproductiveHealth);
-                }
+            if (code == "REPRO" || code == "PREG")
+                && !tags.contains(&SensitivityTag::ReproductiveHealth)
+            {
+                tags.push(SensitivityTag::ReproductiveHealth);
             }
-            if code == "GEN" || code == "GDIS" {
-                if !tags.contains(&SensitivityTag::Genetic) {
-                    tags.push(SensitivityTag::Genetic);
-                }
+            if (code == "GEN" || code == "GDIS") && !tags.contains(&SensitivityTag::Genetic) {
+                tags.push(SensitivityTag::Genetic);
             }
         }
     }

@@ -8,7 +8,9 @@ use nextehr_server::llm::{
     AnthropicProvider, DeterministicMockProvider, GeminiProvider, LlmProvider,
     OpenAiCompatibleProvider,
 };
-use nextehr_server::rails::{PhotonHealthAdapter, SandboxErxRail, SandboxHiePullRail, SandboxLabRail};
+use nextehr_server::rails::{
+    PhotonHealthAdapter, SandboxErxRail, SandboxHiePullRail, SandboxLabRail,
+};
 use nextehr_server::store::SqliteFhirStore;
 use std::path::Path;
 use std::sync::Arc;
@@ -116,24 +118,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(DeterministicMockProvider)
     };
 
-    let erx_rail: Arc<dyn nextehr_server::rails::ErxRail> =
-        if let (Ok(url), Ok(tok)) = (
-            std::env::var("NEXTEHR_PHOTON_URL"),
-            std::env::var("NEXTEHR_PHOTON_TOKEN"),
-        ) {
-            Arc::new(PhotonHealthAdapter {
-                api_url: url,
-                api_token: tok,
-                client: reqwest::Client::new(),
-            })
-        } else {
-            Arc::new(SandboxErxRail)
-        };
+    let erx_rail: Arc<dyn nextehr_server::rails::ErxRail> = if let (Ok(url), Ok(tok)) = (
+        std::env::var("NEXTEHR_PHOTON_URL"),
+        std::env::var("NEXTEHR_PHOTON_TOKEN"),
+    ) {
+        Arc::new(PhotonHealthAdapter {
+            api_url: url,
+            api_token: tok,
+            client: reqwest::Client::new(),
+        })
+    } else {
+        Arc::new(SandboxErxRail)
+    };
 
     let public_base_url = std::env::var("NEXTEHR_PUBLIC_BASE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
-    let frontend_base_url = std::env::var("NEXTEHR_FRONTEND_BASE_URL")
-        .unwrap_or_else(|_| public_base_url.clone());
+    let frontend_base_url =
+        std::env::var("NEXTEHR_FRONTEND_BASE_URL").unwrap_or_else(|_| public_base_url.clone());
     let smart_issuer_allowlist = match std::env::var("NEXTEHR_SMART_ALLOWED_ISSUERS") {
         Ok(raw) if !raw.trim().is_empty() => raw
             .split(',')
@@ -148,25 +149,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(|base_url| {
-        let vendor = match std::env::var("NEXTEHR_FHIR_VENDOR")
-            .unwrap_or_else(|_| "helios_hfs".to_string())
-            .to_lowercase()
-            .as_str()
-        {
-            "medplum" => VendorProfile::Medplum,
-            "epic_smart" => VendorProfile::EpicSmart,
-            "oracle_smart" => VendorProfile::OracleSmart,
-            "generic_fhir_r4" => VendorProfile::GenericFhirR4,
-            _ => VendorProfile::HeliosHfs,
-        };
-        tracing::info!("Configured live external FHIR store ({}) at {}", vendor.as_str(), base_url);
-        HttpFhirStore::new(
-            base_url,
-            std::env::var("NEXTEHR_FHIR_TOKEN").ok(),
-            vendor,
-            Some(store.clone()),
-        )
-    });
+            let vendor = match std::env::var("NEXTEHR_FHIR_VENDOR")
+                .unwrap_or_else(|_| "helios_hfs".to_string())
+                .to_lowercase()
+                .as_str()
+            {
+                "medplum" => VendorProfile::Medplum,
+                "epic_smart" => VendorProfile::EpicSmart,
+                "oracle_smart" => VendorProfile::OracleSmart,
+                "generic_fhir_r4" => VendorProfile::GenericFhirR4,
+                _ => VendorProfile::HeliosHfs,
+            };
+            tracing::info!(
+                "Configured live external FHIR store ({}) at {}",
+                vendor.as_str(),
+                base_url
+            );
+            HttpFhirStore::new(
+                base_url,
+                std::env::var("NEXTEHR_FHIR_TOKEN").ok(),
+                vendor,
+                Some(store.clone()),
+            )
+        });
 
     let state = AppState {
         store,

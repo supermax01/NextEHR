@@ -72,9 +72,7 @@ pub fn verify_grounding(raw_narrative: &str, chart: &CompiledChart) -> GroundedN
         }
         let mut sentence_valid = true;
         // Strip [cite:...] tags and unit constants like "1.73m2" before polarity & numeric checks
-        let prose_only = cite_re
-            .replace_all(trimmed, "")
-            .replace("1.73m2", "BSA");
+        let prose_only = cite_re.replace_all(trimmed, "").replace("1.73m2", "BSA");
         let lower_prose = prose_only.to_lowercase();
         let caps: Vec<String> = cite_re
             .captures_iter(trimmed)
@@ -99,10 +97,11 @@ pub fn verify_grounding(raw_narrative: &str, chart: &CompiledChart) -> GroundedN
                 if prov.resource_type == "MedicationRequest"
                     || prov.resource_type == "MedicationStatement"
                 {
-                    let is_stopped = chart
-                        .stopped_medications
-                        .iter()
-                        .any(|m| m.provenances.iter().any(|p| p.citation_tag() == prov.citation_tag()));
+                    let is_stopped = chart.stopped_medications.iter().any(|m| {
+                        m.provenances
+                            .iter()
+                            .any(|p| p.citation_tag() == prov.citation_tag())
+                    });
                     if is_stopped
                         && (lower_prose.contains("currently taking")
                             || lower_prose.contains("active on")
@@ -161,7 +160,9 @@ pub fn verify_grounding(raw_narrative: &str, chart: &CompiledChart) -> GroundedN
                 audits.push(CitationAudit {
                     citation: cite_key.clone(),
                     valid: false,
-                    reason: Some("Referenced resource/version not found in AuthorizedSnapshot".to_string()),
+                    reason: Some(
+                        "Referenced resource/version not found in AuthorizedSnapshot".to_string(),
+                    ),
                 });
             }
         }
@@ -190,9 +191,27 @@ fn looks_like_clinical_assertion(lower: &str) -> bool {
         return true;
     }
     let keywords = [
-        "mg", "mcg", "mmol", "egfr", "crcl", "creatinine", "allerg", "nkda", "medication",
-        "prescri", "warfarin", "metformin", "a1c", "potassium", "inr", "diabetes", "ckd",
-        "stopped", "discontinued", "active", "taking",
+        "mg",
+        "mcg",
+        "mmol",
+        "egfr",
+        "crcl",
+        "creatinine",
+        "allerg",
+        "nkda",
+        "medication",
+        "prescri",
+        "warfarin",
+        "metformin",
+        "a1c",
+        "potassium",
+        "inr",
+        "diabetes",
+        "ckd",
+        "stopped",
+        "discontinued",
+        "active",
+        "taking",
     ];
     keywords.iter().any(|k| lower.contains(k))
 }
@@ -285,7 +304,9 @@ mod tests {
     #[test]
     fn red_flag_handles_negation_and_colloquialisms() {
         assert!(!detect_patient_red_flags("Patient denies chest pain today.").triggered);
-        assert!(detect_patient_red_flags("It feels like an elephant sitting on my chest").triggered);
+        assert!(
+            detect_patient_red_flags("It feels like an elephant sitting on my chest").triggered
+        );
         assert!(detect_patient_red_flags("Honestly I don't want to wake up tomorrow").triggered);
     }
 }

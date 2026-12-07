@@ -236,7 +236,9 @@ impl PatientMcpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(filter): Parameters<LabFilterInput>,
     ) -> Result<String, McpError> {
-        let (_grant, chart) = self.compile_authorized(&parts, "MCP_READ_LAB_TRENDS").await?;
+        let (_grant, chart) = self
+            .compile_authorized(&parts, "MCP_READ_LAB_TRENDS")
+            .await?;
         let q = filter.query.unwrap_or_default().to_lowercase();
         let trends: Vec<_> = chart
             .lab_trends

@@ -52,7 +52,7 @@ export function HomePage() {
             <Shield size={16} style={{ verticalAlign: "text-bottom", marginRight: 8 }} />
             Rust Kernel Invariants Active
           </h3>
-          <span className="badge badge-pass">9/9 Eval Gates (65/65 Checks)</span>
+          <span className="badge badge-pass">10/10 Eval Gates (71/71 Checks)</span>
         </div>
         <div className="muted" style={{ lineHeight: 1.6 }}>
           Consent precedes compilation (<code>AuthorizedSnapshot</code>) • Asymmetric{" "}

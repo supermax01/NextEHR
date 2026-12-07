@@ -256,8 +256,8 @@ pub fn append_query_params(base_uri: &str, params: &[(&str, &str)]) -> Result<St
 }
 
 fn validate_redirect_uri_structure(redirect_uri: &str) -> Result<(Url, bool), String> {
-    let rurl = Url::parse(redirect_uri.trim())
-        .map_err(|e| format!("Invalid redirect_uri: {}", e))?;
+    let rurl =
+        Url::parse(redirect_uri.trim()).map_err(|e| format!("Invalid redirect_uri: {}", e))?;
     if rurl.fragment().is_some() {
         return Err("redirect_uri must not contain a fragment".to_string());
     }
@@ -323,7 +323,12 @@ pub async fn resolve_oauth_client(
         let name = doc
             .client_name
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| client_url.host_str().unwrap_or("External Agent").to_string());
+            .unwrap_or_else(|| {
+                client_url
+                    .host_str()
+                    .unwrap_or("External Agent")
+                    .to_string()
+            });
         return Ok(VerifiedOAuthClient {
             client_id: doc.client_id,
             client_name: name,
@@ -397,7 +402,10 @@ pub fn is_smart_issuer_allowed(
         "https" => {}
         "http" if data_class == DataClass::SyntheticOnly && iss_is_loopback => {}
         _ => {
-            return Err("SMART iss must use HTTPS (loopback HTTP allowed only in synthetic_only mode)".to_string());
+            return Err(
+                "SMART iss must use HTTPS (loopback HTTP allowed only in synthetic_only mode)"
+                    .to_string(),
+            );
         }
     }
 
@@ -470,7 +478,10 @@ pub fn issue_pkce_auth_code(
     }
     let expected_aud = expected_resource_audience.trim_end_matches('/');
     if req.resource.trim_end_matches('/') != expected_aud {
-        return Err(format!("Invalid resource audience; expected {}", expected_aud));
+        return Err(format!(
+            "Invalid resource audience; expected {}",
+            expected_aud
+        ));
     }
     if !req.non_hipaa_disclosure_ack {
         return Err("Explicit non-HIPAA disclosure acknowledgment required".to_string());
@@ -581,7 +592,9 @@ pub fn exchange_pkce_token(
         revoked_at: None,
     };
 
-    store.save_consent_grant(&grant).map_err(|e| e.to_string())?;
+    store
+        .save_consent_grant(&grant)
+        .map_err(|e| e.to_string())?;
     store
         .append_audit_event(
             &rec.patient_id,

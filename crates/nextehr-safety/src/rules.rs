@@ -88,8 +88,7 @@ pub fn evaluate_chart_read_side(
             daily_frequency: med.daily_frequency,
             sig: med.sig_text.clone(),
         };
-        let mut med_findings =
-            evaluate_candidate_internal(&candidate, chart, lexicon, as_of, true);
+        let mut med_findings = evaluate_candidate_internal(&candidate, chart, lexicon, as_of, true);
         findings.append(&mut med_findings);
     }
 
@@ -125,8 +124,8 @@ fn evaluate_candidate_internal(
     is_existing_active: bool,
 ) -> Vec<SafetyFinding> {
     let mut findings = Vec::new();
-    let cand_components =
-        lexicon.lookup_drug_components(candidate.rxnorm_code.as_deref(), &candidate.medication_name);
+    let cand_components = lexicon
+        .lookup_drug_components(candidate.rxnorm_code.as_deref(), &candidate.medication_name);
     let primary_drug = cand_components.first().copied();
 
     for q in &chart.unprocessed_quarantine {
@@ -183,11 +182,15 @@ fn evaluate_candidate_internal(
                             ),
                             evidence_refs: vec![allergy.provenance.citation_tag()],
                         });
-                    } else if let Some(cand_comps) = (!cand_components.is_empty()).then_some(&cand_components)
-                        && !lexicon.lookup_drug_components(None, &allergy.substance).is_empty()
+                    } else if let Some(cand_comps) =
+                        (!cand_components.is_empty()).then_some(&cand_components)
+                        && !lexicon
+                            .lookup_drug_components(None, &allergy.substance)
+                            .is_empty()
                     {
                         for &cand_comp in cand_comps.iter() {
-                            for al_comp in lexicon.lookup_drug_components(None, &allergy.substance) {
+                            for al_comp in lexicon.lookup_drug_components(None, &allergy.substance)
+                            {
                                 check_drug_vs_allergy_entry(
                                     cand_comp,
                                     al_comp,
@@ -254,7 +257,8 @@ fn evaluate_candidate_internal(
             rule_id: "DOSE-INVALID-NONPOSITIVE".to_string(),
             severity: SafetySeverity::Block,
             title: "Invalid Non-Positive Dose or Frequency".to_string(),
-            rationale: "Proposed medication dose and frequency must be strictly positive.".to_string(),
+            rationale: "Proposed medication dose and frequency must be strictly positive."
+                .to_string(),
             evidence_refs: Vec::new(),
         });
     }
@@ -270,11 +274,79 @@ fn evaluate_candidate_internal(
     }
 
     let Some(cand_drug) = primary_drug else {
+        if let Some(ov) = lexicon
+            .lookup_overlay_drug(candidate.rxnorm_code.as_deref(), &candidate.medication_name)
+        {
+            if chart.safety_banner.pregnancy_indicator && ov.teratogenic_in_pregnancy {
+                findings.push(SafetyFinding {
+                    rule_id: "COND-PREGNANCY-TERATOGEN".to_string(),
+                    severity: SafetySeverity::Block,
+                    title: format!("Contraindicated in Pregnancy ({})", ov.generic_name),
+                    rationale: format!(
+                        "Active pregnancy condition or positive hCG documented; {} carries teratogenic risk.",
+                        ov.generic_name
+                    ),
+                    evidence_refs: Vec::new(),
+                });
+            }
+            if chart.safety_banner.hepatic_impairment_indicator && ov.hepatic_contraindicated {
+                findings.push(SafetyFinding {
+                    rule_id: "HEPATIC-CONTRAINDICATION".to_string(),
+                    severity: SafetySeverity::Block,
+                    title: format!("Hepatic Contraindication ({})", ov.generic_name),
+                    rationale: format!(
+                        "Documented cirrhosis/hepatic impairment or elevated transaminases/bilirubin; {} is contraindicated.",
+                        ov.generic_name
+                    ),
+                    evidence_refs: Vec::new(),
+                });
+            }
+            if let Some(reason) = &ov.beers_geriatric_avoid
+                && chart.safety_banner.age_years.is_some_and(|a| a >= 65.0)
+            {
+                let severity = if has_high_risk_geriatric_vulnerability(chart) {
+                    SafetySeverity::Block
+                } else {
+                    SafetySeverity::Warn
+                };
+                findings.push(SafetyFinding {
+                    rule_id: "GERIATRIC-BEERS-HIGH-RISK".to_string(),
+                    severity,
+                    title: format!("AGS Beers Criteria Alert ({})", ov.generic_name),
+                    rationale: reason.clone(),
+                    evidence_refs: Vec::new(),
+                });
+            }
+            if let Some(dose) = candidate.dose_mg
+                && dose > 0.0
+                && !candidate.daily_frequency.is_some_and(|f| f <= 0.0)
+                && let Some(max_daily) = ov.max_daily_dose_mg
+            {
+                let freq = candidate.daily_frequency.unwrap_or(1.0).max(1.0);
+                let daily_total = dose * freq;
+                if daily_total > max_daily {
+                    findings.push(SafetyFinding {
+                        rule_id: "DOSE-EXCEEDS-MAX".to_string(),
+                        severity: SafetySeverity::Block,
+                        title: format!(
+                            "Daily Dose Exceeds Cap ({} mg/day > {} mg/day)",
+                            daily_total, max_daily
+                        ),
+                        rationale: format!(
+                            "Proposed total daily dose for {} ({} mg/day) exceeds safe adult maximum ({} mg/day).",
+                            ov.generic_name, daily_total, max_daily
+                        ),
+                        evidence_refs: Vec::new(),
+                    });
+                }
+            }
+            return findings;
+        }
         findings.push(SafetyFinding {
             rule_id: "LEXICON-UNCODED-DRUG".to_string(),
             severity: SafetySeverity::Indeterminate,
             title: format!("Unrecognized Medication: {}", candidate.medication_name),
-            rationale: "Medication is not in the v0.2 deterministic formulary micro-lexicon; clinician must manually verify DDI and renal dosing.".to_string(),
+            rationale: "Medication is not in the deterministic formulary terminology pack; clinician must manually verify DDI and organ dosing.".to_string(),
             evidence_refs: Vec::new(),
         });
         return findings;
@@ -285,8 +357,8 @@ fn evaluate_candidate_internal(
         if is_existing_active && active.medication_name == candidate.medication_name {
             continue;
         }
-        let active_components = lexicon
-            .lookup_drug_components(active.rxnorm_code.as_deref(), &active.medication_name);
+        let active_components =
+            lexicon.lookup_drug_components(active.rxnorm_code.as_deref(), &active.medication_name);
         if !active_components.is_empty() {
             let refs: Vec<String> = active
                 .provenances
@@ -339,13 +411,22 @@ fn evaluate_candidate_internal(
         }
     }
 
-    // 3. Renal Dosing, Condition Contraindications, Pregnancy Teratogenicity & Pediatric Guards
+    // 3. Renal, Hepatic, Condition, Pregnancy, Pediatric & AGS Beers Geriatric Guards
     for &cand_comp in &cand_components {
         check_renal_rule(cand_comp, chart, as_of, &mut findings);
+        check_hepatic_guards(cand_comp, chart, &mut findings);
+        check_geriatric_beers(cand_comp, chart, &mut findings);
         check_drug_condition_contraindications(cand_comp, chart, &mut findings);
     }
     check_pediatric_guards(cand_drug, candidate, chart, &mut findings);
-    check_cumulative_acetaminophen(candidate, &cand_components, chart, lexicon, is_existing_active, &mut findings);
+    check_cumulative_acetaminophen(
+        candidate,
+        &cand_components,
+        chart,
+        lexicon,
+        is_existing_active,
+        &mut findings,
+    );
 
     // 5. Dose Sanity Bounds (primary active component cap)
     if let Some(dose) = candidate.dose_mg
@@ -415,10 +496,7 @@ fn check_drug_vs_allergy_entry(
                 findings.push(SafetyFinding {
                     rule_id: "ALLERGY-BETA-LACTAM-R1-CROSS".to_string(),
                     severity: SafetySeverity::Block,
-                    title: format!(
-                        "Shared Beta-Lactam R1 Side-Chain ({})",
-                        cand.generic_name
-                    ),
+                    title: format!("Shared Beta-Lactam R1 Side-Chain ({})", cand.generic_name),
                     rationale: format!(
                         "{} shares an R1 side-chain with '{}'; high cross-reactivity risk.",
                         cand.generic_name, allergy_label
@@ -491,7 +569,10 @@ fn check_ddi_pair(
         });
     }
 
-    if has_pair(DrugClass::VitaminKAntagonist, DrugClass::SulfonamideAntibiotic) {
+    if has_pair(
+        DrugClass::VitaminKAntagonist,
+        DrugClass::SulfonamideAntibiotic,
+    ) {
         findings.push(SafetyFinding {
             rule_id: "DDI-WARFARIN-TMPSMX".to_string(),
             severity: SafetySeverity::Block,
@@ -572,7 +653,10 @@ fn check_ddi_pair(
         });
     }
 
-    if has_pair(DrugClass::OpioidPartialAgonistSud, DrugClass::OpioidAnalgesic) {
+    if has_pair(
+        DrugClass::OpioidPartialAgonistSud,
+        DrugClass::OpioidAnalgesic,
+    ) {
         findings.push(SafetyFinding {
             rule_id: "DDI-OPIOID-PRECIPITATED-WITHDRAWAL".to_string(),
             severity: SafetySeverity::Warn,
@@ -586,7 +670,10 @@ fn check_ddi_pair(
     }
 
     if has_pair(DrugClass::OpioidAntagonist, DrugClass::OpioidAnalgesic)
-        || has_pair(DrugClass::OpioidAntagonist, DrugClass::OpioidPartialAgonistSud)
+        || has_pair(
+            DrugClass::OpioidAntagonist,
+            DrugClass::OpioidPartialAgonistSud,
+        )
     {
         findings.push(SafetyFinding {
             rule_id: "DDI-OPIOID-ANTAGONIST".to_string(),
@@ -602,7 +689,10 @@ fn check_ddi_pair(
 
     // FDA Black Box: Opioid + Benzodiazepine fatal respiratory depression
     if has_pair(DrugClass::OpioidAnalgesic, DrugClass::Benzodiazepine)
-        || has_pair(DrugClass::OpioidPartialAgonistSud, DrugClass::Benzodiazepine)
+        || has_pair(
+            DrugClass::OpioidPartialAgonistSud,
+            DrugClass::Benzodiazepine,
+        )
     {
         findings.push(SafetyFinding {
             rule_id: "DDI-OPIOID-BENZO-BLACKBOX".to_string(),
@@ -617,8 +707,12 @@ fn check_ddi_pair(
     }
 
     // Methotrexate + NSAID / TMP-SMX severe toxicity
-    if (cand.rxnorm == "6851" && (active.classes.contains(&DrugClass::Nsaid) || active.classes.contains(&DrugClass::SulfonamideAntibiotic)))
-        || (active.rxnorm == "6851" && (cand.classes.contains(&DrugClass::Nsaid) || cand.classes.contains(&DrugClass::SulfonamideAntibiotic)))
+    if (cand.rxnorm == "6851"
+        && (active.classes.contains(&DrugClass::Nsaid)
+            || active.classes.contains(&DrugClass::SulfonamideAntibiotic)))
+        || (active.rxnorm == "6851"
+            && (cand.classes.contains(&DrugClass::Nsaid)
+                || cand.classes.contains(&DrugClass::SulfonamideAntibiotic)))
     {
         findings.push(SafetyFinding {
             rule_id: "DDI-MTX-TOXICITY".to_string(),
@@ -649,7 +743,10 @@ fn check_ddi_pair(
     if has_pair(DrugClass::MoodStabilizerLithium, DrugClass::Nsaid)
         || has_pair(DrugClass::MoodStabilizerLithium, DrugClass::AceInhibitor)
         || has_pair(DrugClass::MoodStabilizerLithium, DrugClass::Arni)
-        || has_pair(DrugClass::MoodStabilizerLithium, DrugClass::ThiazideDiuretic)
+        || has_pair(
+            DrugClass::MoodStabilizerLithium,
+            DrugClass::ThiazideDiuretic,
+        )
     {
         findings.push(SafetyFinding {
             rule_id: "DDI-LITHIUM-TOXICITY".to_string(),
@@ -664,8 +761,12 @@ fn check_ddi_pair(
     }
 
     // Clarithromycin CYP3A4 inhibition with Statin / Warfarin
-    if (cand.rxnorm == "21212" && (active.classes.contains(&DrugClass::Statin) || active.classes.contains(&DrugClass::VitaminKAntagonist)))
-        || (active.rxnorm == "21212" && (cand.classes.contains(&DrugClass::Statin) || cand.classes.contains(&DrugClass::VitaminKAntagonist)))
+    if (cand.rxnorm == "21212"
+        && (active.classes.contains(&DrugClass::Statin)
+            || active.classes.contains(&DrugClass::VitaminKAntagonist)))
+        || (active.rxnorm == "21212"
+            && (cand.classes.contains(&DrugClass::Statin)
+                || cand.classes.contains(&DrugClass::VitaminKAntagonist)))
     {
         findings.push(SafetyFinding {
             rule_id: "DDI-CYP3A4-INHIBITION".to_string(),
@@ -687,7 +788,9 @@ fn check_ddi_pair(
             rule_id: "DDI-CLOPIDOGREL-PPI".to_string(),
             severity: SafetySeverity::Warn,
             title: "Reduced Antiplatelet Effect: Clopidogrel + Omeprazole".to_string(),
-            rationale: "Omeprazole inhibits CYP2C19 activation of clopidogrel; consider pantoprazole.".to_string(),
+            rationale:
+                "Omeprazole inhibits CYP2C19 activation of clopidogrel; consider pantoprazole."
+                    .to_string(),
             evidence_refs: refs.to_vec(),
         });
     }
@@ -757,9 +860,10 @@ fn check_drug_condition_contraindications(
         });
     }
 
-    let has_asthma = chart.conditions.iter().any(|c| {
-        c.clinical_status == "active" && c.display.to_lowercase().contains("asthma")
-    });
+    let has_asthma = chart
+        .conditions
+        .iter()
+        .any(|c| c.clinical_status == "active" && c.display.to_lowercase().contains("asthma"));
     if has_asthma && cand.classes.contains(&DrugClass::NonSelectiveBetaBlocker) {
         findings.push(SafetyFinding {
             rule_id: "COND-BB-ASTHMA".to_string(),
@@ -783,6 +887,71 @@ fn check_drug_condition_contraindications(
             ),
             rationale: format!(
                 "Active pregnancy condition or positive hCG documented; {} carries teratogenic or fetal toxicity risk.",
+                cand.generic_name
+            ),
+            evidence_refs: Vec::new(),
+        });
+    }
+}
+
+fn has_high_risk_geriatric_vulnerability(chart: &CompiledChart) -> bool {
+    chart.conditions.iter().any(|c| {
+        if c.clinical_status != "active" {
+            return false;
+        }
+        let low = c.display.to_lowercase();
+        low.contains("dementia")
+            || low.contains("delirium")
+            || low.contains("fall")
+            || low.contains("syncope")
+            || low.contains("hip fracture")
+            || low.contains("cognitive impairment")
+    })
+}
+
+fn check_geriatric_beers(
+    cand: &DrugEntry,
+    chart: &CompiledChart,
+    findings: &mut Vec<SafetyFinding>,
+) {
+    let Some(age) = chart.safety_banner.age_years else {
+        return;
+    };
+    if age < 65.0 {
+        return;
+    }
+    let Some(reason) = cand.beers_geriatric_avoid else {
+        return;
+    };
+    let severity = if has_high_risk_geriatric_vulnerability(chart) {
+        SafetySeverity::Block
+    } else {
+        SafetySeverity::Warn
+    };
+    findings.push(SafetyFinding {
+        rule_id: "GERIATRIC-BEERS-HIGH-RISK".to_string(),
+        severity,
+        title: format!(
+            "AGS Beers Criteria Alert: {} (Age {}y >= 65y)",
+            cand.generic_name, age
+        ),
+        rationale: reason.to_string(),
+        evidence_refs: Vec::new(),
+    });
+}
+
+fn check_hepatic_guards(
+    cand: &DrugEntry,
+    chart: &CompiledChart,
+    findings: &mut Vec<SafetyFinding>,
+) {
+    if chart.safety_banner.hepatic_impairment_indicator && cand.hepatic_contraindicated {
+        findings.push(SafetyFinding {
+            rule_id: "HEPATIC-CONTRAINDICATION".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!("Contraindicated in Hepatic Impairment ({})", cand.generic_name),
+            rationale: format!(
+                "Documented cirrhosis/liver failure or elevated transaminases/bilirubin; {} carries severe hepatotoxicity or accumulation risk.",
                 cand.generic_name
             ),
             evidence_refs: Vec::new(),
@@ -903,7 +1072,8 @@ fn check_cumulative_acetaminophen(
         if is_existing_active && active.medication_name == candidate.medication_name {
             continue;
         }
-        let comps = lexicon.lookup_drug_components(active.rxnorm_code.as_deref(), &active.medication_name);
+        let comps =
+            lexicon.lookup_drug_components(active.rxnorm_code.as_deref(), &active.medication_name);
         if let Some(mg) = acetaminophen_daily_mg(
             active.rxnorm_code.as_deref(),
             &active.medication_name,
@@ -918,7 +1088,21 @@ fn check_cumulative_acetaminophen(
     }
 
     let total_apap = cand_apap + active_apap;
-    if total_apap > 4000.0 && active_apap > 0.0 {
+    if chart.safety_banner.hepatic_impairment_indicator && total_apap > 2000.0 {
+        findings.push(SafetyFinding {
+            rule_id: "DOSE-HEPATIC-ACETAMINOPHEN".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "Hepatic Acetaminophen Cap Exceeded ({} mg/day > 2000 mg/day)",
+                total_apap
+            ),
+            rationale: format!(
+                "Patient has documented cirrhosis or hepatic impairment; cumulative acetaminophen ({} mg/day) exceeds the 2000 mg/day hepatic ceiling.",
+                total_apap
+            ),
+            evidence_refs: refs.clone(),
+        });
+    } else if total_apap > 4000.0 && active_apap > 0.0 {
         findings.push(SafetyFinding {
             rule_id: "DOSE-CUMULATIVE-ACETAMINOPHEN".to_string(),
             severity: SafetySeverity::Block,
@@ -946,7 +1130,10 @@ fn check_renal_rule(
         .lab_trends
         .iter()
         .find(|t| t.kind == AnalyteKind::Creatinine);
-    let egfr_trend = chart.lab_trends.iter().find(|t| t.kind == AnalyteKind::Egfr);
+    let egfr_trend = chart
+        .lab_trends
+        .iter()
+        .find(|t| t.kind == AnalyteKind::Egfr);
 
     let is_fresh = |pt: &&nextehr_core::compiler::LabPoint| -> bool {
         pt.provenance.effective_time.is_some()
@@ -991,7 +1178,7 @@ fn check_renal_rule(
 
     let renal_refs: Vec<String> = verified_egfr_fresh
         .into_iter()
-        .chain(verified_scr_fresh.into_iter())
+        .chain(verified_scr_fresh)
         .map(|p| p.provenance.citation_tag())
         .collect();
 

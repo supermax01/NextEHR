@@ -16,7 +16,10 @@ pub const DEMO_MCP_TOKEN: &str = "nextehr-demo-patient-token";
 ///    + 42 CFR Part 2-protected SUD counseling note + Buprenorphine 8mg (sensitive inference!)
 ///    + quarantined modifierExtension resource
 /// 2. Marcus Vance: Hypertension + Unknown allergy status (no NKDA) + missing SCr + self-reported BP
-pub fn seed_synthetic_patients(store: &SqliteFhirStore, now: DateTime<Utc>) -> Result<(), StoreError> {
+pub fn seed_synthetic_patients(
+    store: &SqliteFhirStore,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
     seed_maria(store, now)?;
     seed_marcus(store, now)?;
 

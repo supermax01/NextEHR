@@ -10,15 +10,21 @@ env:
 
 jobs:
   rust:
-    name: Rust Tests & 9-Gate Eval
+    name: Rust Fmt, Clippy, Tests & 10-Gate Eval
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace unit tests
         run: cargo test --workspace --locked
-      - name: Run 9-gate safety & security eval harness
+      - name: Run 10-gate safety, security & interop eval harness
         run: cargo run --locked -p nextehr-eval
 
   frontend:

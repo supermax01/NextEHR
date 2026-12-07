@@ -63,7 +63,11 @@ pub fn validate_us_core_resource(raw: &Value) -> ValidationResult {
 
     let profile = match rtype.as_str() {
         "Patient" => {
-            if !raw.get("name").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
+            if !raw
+                .get("name")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
                 issues.push(ValidationIssue {
                     path: "Patient.name".into(),
                     code: "US-CORE-1".into(),
@@ -106,7 +110,9 @@ pub fn validate_us_core_resource(raw: &Value) -> ValidationResult {
                     path: "AllergyIntolerance.clinicalStatus".into(),
                     code: "US-CORE-ALLERGY-STATUS".into(),
                     severity: ValidationSeverity::Warning,
-                    message: "US Core AllergyIntolerance expects clinicalStatus or verificationStatus.".into(),
+                    message:
+                        "US Core AllergyIntolerance expects clinicalStatus or verificationStatus."
+                            .into(),
                 });
             }
             "http://hl7.org/fhir/us/core/StructureDefinition/us-core-allergyintolerance"
@@ -125,10 +131,13 @@ pub fn validate_us_core_resource(raw: &Value) -> ValidationResult {
                     path: "MedicationRequest.intent".into(),
                     code: "US-CORE-MED-INTENT".into(),
                     severity: ValidationSeverity::Warning,
-                    message: "US Core MedicationRequest requires intent (e.g. order/proposal).".into(),
+                    message: "US Core MedicationRequest requires intent (e.g. order/proposal)."
+                        .into(),
                 });
             }
-            if raw.get("medicationCodeableConcept").is_none() && raw.get("medicationReference").is_none() {
+            if raw.get("medicationCodeableConcept").is_none()
+                && raw.get("medicationReference").is_none()
+            {
                 issues.push(ValidationIssue {
                     path: "MedicationRequest.medication[x]".into(),
                     code: "US-CORE-MED-CODE".into(),
@@ -182,12 +191,16 @@ pub fn validate_us_core_resource(raw: &Value) -> ValidationResult {
                     message: "US Core Observation requires LOINC Observation.code.".into(),
                 });
             }
-            if raw.get("valueQuantity").is_none() && raw.get("component").is_none() && raw.get("dataAbsentReason").is_none() {
+            if raw.get("valueQuantity").is_none()
+                && raw.get("component").is_none()
+                && raw.get("dataAbsentReason").is_none()
+            {
                 issues.push(ValidationIssue {
                     path: "Observation.value[x]".into(),
                     code: "US-CORE-OBS-VALUE".into(),
                     severity: ValidationSeverity::Warning,
-                    message: "Observation lacks valueQuantity, component, or dataAbsentReason.".into(),
+                    message: "Observation lacks valueQuantity, component, or dataAbsentReason."
+                        .into(),
                 });
             }
             "http://hl7.org/fhir/us/core/StructureDefinition/us-core-observation-lab"
@@ -201,12 +214,17 @@ pub fn validate_us_core_resource(raw: &Value) -> ValidationResult {
                     message: "US Core DocumentReference requires status.".into(),
                 });
             }
-            if !raw.get("content").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
+            if !raw
+                .get("content")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
                 issues.push(ValidationIssue {
                     path: "DocumentReference.content".into(),
                     code: "US-CORE-DOC-CONTENT".into(),
                     severity: ValidationSeverity::Error,
-                    message: "US Core DocumentReference requires at least one content attachment.".into(),
+                    message: "US Core DocumentReference requires at least one content attachment."
+                        .into(),
                 });
             }
             "http://hl7.org/fhir/us/core/StructureDefinition/us-core-documentreference"

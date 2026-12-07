@@ -225,13 +225,18 @@ export function PatientPage() {
     setUploadStatus(null);
     setBusy(true);
     try {
-      const parsed = JSON.parse(uploadText) as { resourceType?: string; entry?: unknown[] };
-      const bundle =
-        parsed.resourceType === "Bundle" && Array.isArray(parsed.entry)
-          ? parsed
-          : { resourceType: "Bundle", type: "collection", entry: [{ resource: parsed }] };
-      const res = await api.importBundle(patientId, bundle, patientJwt);
-      setUploadStatus(`Imported ${res.imported_count} FHIR resource(s) as PatientSelfReported.`);
+      const trimmed = uploadText.trim();
+      if (trimmed.startsWith("<")) {
+        const res = await api.importCcda(patientId, trimmed, patientJwt);
+        const warnText = res.warnings.length > 0 ? ` (${res.warnings.join("; ")})` : "";
+        setUploadStatus(
+          `Imported ${res.imported_count} C-CDA resource(s) as PatientSelfReported${warnText}.`
+        );
+      } else {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const res = await api.importBundle(patientId, parsed, patientJwt);
+        setUploadStatus(`Imported ${res.imported_count} FHIR resource(s) as PatientSelfReported.`);
+      }
       await refreshAll(patientId, patientJwt);
     } catch (err) {
       setActionErr(err instanceof Error ? err.message : String(err));
@@ -632,18 +637,19 @@ export function PatientPage() {
               <div className="card-header">
                 <h3 className="card-title">
                   <Upload size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                  Upload Apple Health / USCDI FHIR R4 JSON
+                  Upload Apple Health / USCDI FHIR R4 JSON or C-CDA XML
                 </h3>
                 <span className="badge badge-info">Monotonic Trust Protected</span>
               </div>
               <p className="muted" style={{ marginTop: 0 }}>
-                Import a patient-exported FHIR R4 Bundle or individual resource JSON into your encrypted vault
-                (stored at <code>PatientSelfReported</code> tier; never overwrites verified EHR records).
+                Import a FHIR R4 Bundle, Apple Health Clinical Record JSON, or HL7 C-CDA R2.1 XML
+                portal export into your encrypted vault (stored at <code>PatientSelfReported</code>{" "}
+                tier; never overwrites verified EHR records).
               </p>
               <div style={{ display: "grid", gap: 8 }}>
                 <input
                   type="file"
-                  accept=".json,application/json,application/fhir+json"
+                  accept=".json,.xml,application/json,application/fhir+json,application/xml,text/xml"
                   onChange={handleFhirUploadFile}
                 />
                 <textarea
@@ -651,7 +657,7 @@ export function PatientPage() {
                   rows={4}
                   value={uploadText}
                   onChange={(e) => setUploadText(e.target.value)}
-                  placeholder='Paste FHIR R4 Bundle or Resource JSON (e.g. {"resourceType": "Bundle", "entry": [...]})'
+                  placeholder='Paste FHIR R4 JSON (Bundle, Resource, or Apple Health array) OR HL7 C-CDA XML (<ClinicalDocument ...>)'
                 />
                 <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
                   <button
@@ -660,7 +666,7 @@ export function PatientPage() {
                     disabled={busy || !uploadText.trim()}
                     onClick={handleFhirUploadImport}
                   >
-                    <Upload size={14} /> Import FHIR JSON into Vault
+                    <Upload size={14} /> Import JSON / C-CDA into Vault
                   </button>
                   {uploadStatus && <span className="badge badge-pass">{uploadStatus}</span>}
                 </div>

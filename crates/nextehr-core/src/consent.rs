@@ -248,13 +248,15 @@ pub fn authorize_snapshot(
                 withheld_any = true;
                 continue;
             }
-            if effective_tags.contains(&SensitivityTag::UnstructuredNarrative) && !allow_unstructured
+            if effective_tags.contains(&SensitivityTag::UnstructuredNarrative)
+                && !allow_unstructured
             {
                 withheld_any = true;
                 continue;
             }
             let blocked_by_sensitivity = effective_tags.iter().any(|tag| {
-                *tag != SensitivityTag::UnstructuredNarrative && !allowed_sensitivities.contains(tag)
+                *tag != SensitivityTag::UnstructuredNarrative
+                    && !allowed_sensitivities.contains(tag)
             });
             if blocked_by_sensitivity {
                 withheld_any = true;

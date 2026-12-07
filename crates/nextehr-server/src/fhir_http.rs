@@ -108,18 +108,20 @@ impl HttpFhirStore {
     fn resolve_same_origin_url(&self, path_or_url: &str) -> Result<Url, StoreError> {
         let base = Url::parse(&self.base_url)
             .map_err(|e| StoreError::Backend(format!("Invalid FHIR base_url: {}", e)))?;
-        let candidate =
-            if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
-                Url::parse(path_or_url)
-                    .map_err(|e| StoreError::Backend(format!("Invalid FHIR URL: {}", e)))?
-            } else {
-                let rel = path_or_url.trim_start_matches('/');
-                if rel.contains("://") || rel.contains('@') {
-                    return Err(StoreError::Backend("Refused malformed relative FHIR path".to_string()));
-                }
-                Url::parse(&format!("{}/{}", self.base_url, rel))
-                    .map_err(|e| StoreError::Backend(format!("Invalid FHIR path: {}", e)))?
-            };
+        let candidate = if path_or_url.starts_with("http://") || path_or_url.starts_with("https://")
+        {
+            Url::parse(path_or_url)
+                .map_err(|e| StoreError::Backend(format!("Invalid FHIR URL: {}", e)))?
+        } else {
+            let rel = path_or_url.trim_start_matches('/');
+            if rel.contains("://") || rel.contains('@') {
+                return Err(StoreError::Backend(
+                    "Refused malformed relative FHIR path".to_string(),
+                ));
+            }
+            Url::parse(&format!("{}/{}", self.base_url, rel))
+                .map_err(|e| StoreError::Backend(format!("Invalid FHIR path: {}", e)))?
+        };
 
         if !candidate.username().is_empty() || candidate.password().is_some() {
             return Err(StoreError::Backend(
@@ -284,7 +286,10 @@ impl ProposalCommitTarget for HttpFhirStore {
         }]);
         let (rtype, body) = match &proposal.kind {
             ProposalKind::DraftNote(note) => {
-                let full_note = format!("{}\n\nAssessment: {}", note.note_text, note.assessment_summary);
+                let full_note = format!(
+                    "{}\n\nAssessment: {}",
+                    note.note_text, note.assessment_summary
+                );
                 (
                     "DocumentReference",
                     json!({
@@ -358,7 +363,10 @@ impl ProposalCommitTarget for HttpFhirStore {
             .header("Content-Type", "application/fhir+json")
             .header(
                 "If-None-Exist",
-                format!("identifier=urn:nextehr:proposal-sha256|{}", proposal.payload_sha256),
+                format!(
+                    "identifier=urn:nextehr:proposal-sha256|{}",
+                    proposal.payload_sha256
+                ),
             )
             .json(&body)
             .send()

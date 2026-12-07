@@ -26,7 +26,9 @@ impl CountryPack {
     pub fn profile_uri(&self) -> &'static str {
         match self {
             Self::UsCore => "http://hl7.org/fhir/uv/ips/StructureDefinition/Bundle-uv-ips",
-            Self::IndiaAbdm => "https://nrces.in/ndhm/fhir/r4/StructureDefinition/PatientSummaryBundle",
+            Self::IndiaAbdm => {
+                "https://nrces.in/ndhm/fhir/r4/StructureDefinition/PatientSummaryBundle"
+            }
             Self::EuEhds => "http://hl7.eu/fhir/eps/StructureDefinition/bundle-eu-eps",
         }
     }
@@ -201,7 +203,10 @@ pub fn extract_ips_entries(bundle: &Value) -> Result<Vec<Value>, String> {
         let Some(res) = entry.get("resource") else {
             continue;
         };
-        let rtype = res.get("resourceType").and_then(|v| v.as_str()).unwrap_or_default();
+        let rtype = res
+            .get("resourceType")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         if rtype == "Composition" || rtype.is_empty() {
             continue;
         }

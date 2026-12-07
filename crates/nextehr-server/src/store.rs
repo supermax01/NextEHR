@@ -1,4 +1,4 @@
-use crate::crypto::{EnvelopeCipher, ct_eq, derive_passcode_hash, derive_subkey_hkdf};
+use crate::crypto::{EnvelopeCipher, KeyProvider, ct_eq, derive_passcode_hash, derive_subkey_hkdf};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -18,8 +18,38 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
+
+type EnvelopeRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    bool,
+    String,
+);
+
+type SmartStateRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+type StepUpVerifyRow = (String, String, Option<String>, String, Option<String>);
+type StepUpConsumeRow = (String, String, String, String, String, Option<String>);
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -141,11 +171,21 @@ pub struct PilotDashboardSummary {
     pub avg_nasa_tlx: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepUpChallengeRecord {
+    pub challenge_id: String,
+    pub clinician_id: String,
+    pub proposal_id: String,
+    pub payload_sha256: String,
+    pub nonce: String,
+    pub expires_at: DateTime<Utc>,
+}
+
 #[derive(Clone)]
 pub struct SqliteFhirStore {
     conn: Arc<Mutex<Connection>>,
     audit_hmac_key: Vec<u8>,
-    cipher: EnvelopeCipher,
+    key_provider: Arc<RwLock<Arc<dyn KeyProvider>>>,
 }
 
 impl SqliteFhirStore {
@@ -359,6 +399,17 @@ impl SqliteFhirStore {
                 expires_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS step_up_challenges (
+                challenge_id TEXT PRIMARY KEY,
+                clinician_id TEXT NOT NULL,
+                proposal_id TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                verified_token_sha256 TEXT,
+                expires_at TEXT NOT NULL,
+                consumed_at TEXT
+            );
+
             CREATE TABLE IF NOT EXISTS audit_events (
                 seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 audit_id TEXT NOT NULL UNIQUE,
@@ -403,11 +454,82 @@ impl SqliteFhirStore {
             }
         }
 
+        let kp: Arc<dyn KeyProvider> = Arc::new(cipher);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             audit_hmac_key,
-            cipher,
+            key_provider: Arc::new(RwLock::new(kp)),
         })
+    }
+
+    fn current_key_provider(&self) -> Arc<dyn KeyProvider> {
+        self.key_provider.read().expect("key_provider lock").clone()
+    }
+
+    pub fn active_kek_id(&self) -> String {
+        self.current_key_provider().active_kek_id().to_string()
+    }
+
+    /// Re-wraps every non-shredded per-patient DEK atomically under a new `KeyProvider` without rewriting resource ciphertexts.
+    pub fn rotate_master_kek(
+        &self,
+        new_provider: Arc<dyn KeyProvider>,
+        now: DateTime<Utc>,
+    ) -> Result<usize, StoreError> {
+        let cur = self.current_key_provider();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT patient_id, wrapped_dek FROM patient_keys WHERE shredded_at IS NULL AND wrapped_dek IS NOT NULL",
+                )
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let mut v = Vec::new();
+            for row in mapped {
+                v.push(row.map_err(|e| StoreError::Backend(e.to_string()))?);
+            }
+            v
+        };
+        let mut rotated = 0usize;
+        for (pid, old_wrapped) in &rows {
+            let dek = cur
+                .unwrap_dek(pid, old_wrapped)
+                .map_err(StoreError::Backend)?;
+            let new_wrapped = new_provider
+                .wrap_dek(pid, &dek)
+                .map_err(StoreError::Backend)?;
+            tx.execute(
+                "UPDATE patient_keys SET wrapped_dek = ?1 WHERE patient_id = ?2",
+                params![new_wrapped, pid],
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+            rotated += 1;
+        }
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        drop(conn);
+
+        let new_kid = new_provider.active_kek_id().to_string();
+        {
+            let mut w = self.key_provider.write().expect("key_provider lock");
+            *w = new_provider;
+        }
+        self.append_audit_event(
+            "SYSTEM",
+            "system_kms",
+            &new_kid,
+            "KMS_KEK_ROTATED",
+            vec![format!("KeyProvider/{}", new_kid)],
+            &sha256_hex(format!("{}|{}", new_kid, rotated).as_bytes()),
+            now,
+        )?;
+        Ok(rotated)
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
@@ -419,7 +541,9 @@ impl SqliteFhirStore {
     fn parse_rfc3339(s: &str, field: &str) -> Result<DateTime<Utc>, StoreError> {
         DateTime::parse_from_rfc3339(s)
             .map(|d| d.with_timezone(&Utc))
-            .map_err(|e| StoreError::Backend(format!("Invalid RFC3339 timestamp for {}: {}", field, e)))
+            .map_err(|e| {
+                StoreError::Backend(format!("Invalid RFC3339 timestamp for {}: {}", field, e))
+            })
     }
 
     fn trust_tier_rank(tier: TrustTier) -> u8 {
@@ -526,7 +650,7 @@ impl SqliteFhirStore {
 
     fn get_or_create_patient_dek(
         conn: &Connection,
-        cipher: &EnvelopeCipher,
+        kp: &dyn KeyProvider,
         patient_id: &str,
     ) -> Result<[u8; 32], StoreError> {
         let existing: Option<(Option<String>, Option<String>)> = conn
@@ -542,14 +666,12 @@ impl SqliteFhirStore {
             Some((_, Some(_))) => Err(StoreError::Backend(
                 "Patient vault was crypto-shredded".to_string(),
             )),
-            Some((Some(wrapped), None)) => cipher
+            Some((Some(wrapped), None)) => kp
                 .unwrap_dek(patient_id, &wrapped)
                 .map_err(StoreError::Backend),
             _ => {
                 let dek = EnvelopeCipher::generate_dek();
-                let wrapped = cipher
-                    .wrap_dek(patient_id, &dek)
-                    .map_err(StoreError::Backend)?;
+                let wrapped = kp.wrap_dek(patient_id, &dek).map_err(StoreError::Backend)?;
                 conn.execute(
                     "INSERT INTO patient_keys (patient_id, wrapped_dek, shredded_at)
                      VALUES (?1, ?2, NULL)",
@@ -563,7 +685,7 @@ impl SqliteFhirStore {
 
     fn fetch_patient_dek(
         conn: &Connection,
-        cipher: &EnvelopeCipher,
+        kp: &dyn KeyProvider,
         patient_id: &str,
     ) -> Result<Option<[u8; 32]>, StoreError> {
         let existing: Option<(Option<String>, Option<String>)> = conn
@@ -579,7 +701,7 @@ impl SqliteFhirStore {
             Some((_, Some(_))) => Err(StoreError::Backend(
                 "Patient vault was crypto-shredded".to_string(),
             )),
-            Some((Some(wrapped), None)) => cipher
+            Some((Some(wrapped), None)) => kp
                 .unwrap_dek(patient_id, &wrapped)
                 .map(Some)
                 .map_err(StoreError::Backend),
@@ -589,7 +711,6 @@ impl SqliteFhirStore {
 
     fn upsert_envelope_locked(
         conn: &Connection,
-        cipher: &EnvelopeCipher,
         dek: &[u8; 32],
         env: &StoredResourceEnvelope,
     ) -> Result<(), StoreError> {
@@ -688,14 +809,14 @@ impl SqliteFhirStore {
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
 
-        let _ = cipher;
         Ok(())
     }
 
     pub fn upsert_envelope(&self, env: &StoredResourceEnvelope) -> Result<(), StoreError> {
+        let kp = self.current_key_provider();
         let conn = self.lock_conn()?;
-        let dek = Self::get_or_create_patient_dek(&conn, &self.cipher, &env.patient_id)?;
-        Self::upsert_envelope_locked(&conn, &self.cipher, &dek, env)
+        let dek = Self::get_or_create_patient_dek(&conn, kp.as_ref(), &env.patient_id)?;
+        Self::upsert_envelope_locked(&conn, &dek, env)
     }
 
     pub fn list_patients(&self) -> Result<Vec<PatientListEntry>, StoreError> {
@@ -706,7 +827,9 @@ impl SqliteFhirStore {
             )
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+            })
             .map_err(|e| StoreError::Backend(e.to_string()))?;
 
         let mut list = Vec::new();
@@ -743,7 +866,10 @@ impl SqliteFhirStore {
                 )
                 .optional()
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
-            let dek_opt = Self::fetch_patient_dek(&conn, &self.cipher, &pid).ok().flatten();
+            let kp = self.current_key_provider();
+            let dek_opt = Self::fetch_patient_dek(&conn, kp.as_ref(), &pid)
+                .ok()
+                .flatten();
             let display_name = patient_json
                 .and_then(|(rid, vid, tier_s, tags_s, part2, sha, raw)| {
                     dek_opt.and_then(|dek| {
@@ -823,15 +949,17 @@ impl SqliteFhirStore {
             envelopes.push(env);
         }
 
+        let kp = self.current_key_provider();
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StoreError::Backend(e.to_string()))?;
-        let dek = Self::get_or_create_patient_dek(&tx, &self.cipher, patient_id)?;
+        let dek = Self::get_or_create_patient_dek(&tx, kp.as_ref(), patient_id)?;
         for env in &envelopes {
-            Self::upsert_envelope_locked(&tx, &self.cipher, &dek, env)?;
+            Self::upsert_envelope_locked(&tx, &dek, env)?;
         }
-        tx.commit().map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(envelopes.len())
     }
 
@@ -858,10 +986,15 @@ impl SqliteFhirStore {
         Ok(())
     }
 
-    pub fn list_grants_for_patient(&self, patient_id: &str) -> Result<Vec<ConsentGrant>, StoreError> {
+    pub fn list_grants_for_patient(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<ConsentGrant>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT grant_json FROM consent_grants WHERE patient_id = ?1 ORDER BY rowid DESC")
+            .prepare(
+                "SELECT grant_json FROM consent_grants WHERE patient_id = ?1 ORDER BY rowid DESC",
+            )
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         let rows = stmt
             .query_map(params![patient_id], |r| r.get::<_, String>(0))
@@ -941,8 +1074,9 @@ impl SqliteFhirStore {
     // ---- Proposals ----
 
     pub fn save_proposal(&self, proposal: &ClinicalProposal) -> Result<(), StoreError> {
+        let kp = self.current_key_provider();
         let conn = self.lock_conn()?;
-        let dek = Self::get_or_create_patient_dek(&conn, &self.cipher, &proposal.patient_id)?;
+        let dek = Self::get_or_create_patient_dek(&conn, kp.as_ref(), &proposal.patient_id)?;
         let json_s = serde_json::to_string(proposal).unwrap();
         let aad = format!("{}|Proposal|{}", proposal.patient_id, proposal.proposal_id);
         let enc_json = EnvelopeCipher::encrypt_resource_json(&dek, &aad, &json_s)
@@ -954,7 +1088,12 @@ impl SqliteFhirStore {
              ON CONFLICT(proposal_id) DO UPDATE SET
                status = excluded.status,
                proposal_json = excluded.proposal_json",
-            params![proposal.proposal_id, proposal.patient_id, status_s, enc_json],
+            params![
+                proposal.proposal_id,
+                proposal.patient_id,
+                status_s,
+                enc_json
+            ],
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(())
@@ -973,8 +1112,11 @@ impl SqliteFhirStore {
         let Some((pid, enc_s)) = row else {
             return Ok(None);
         };
-        let Some(dek) = Self::fetch_patient_dek(&conn, &self.cipher, &pid)? else {
-            return Err(StoreError::Backend("Missing patient DEK for proposal".to_string()));
+        let kp = self.current_key_provider();
+        let Some(dek) = Self::fetch_patient_dek(&conn, kp.as_ref(), &pid)? else {
+            return Err(StoreError::Backend(
+                "Missing patient DEK for proposal".to_string(),
+            ));
         };
         let aad = format!("{}|Proposal|{}", pid, proposal_id);
         let plain_s = EnvelopeCipher::decrypt_resource_json(&dek, &aad, &enc_s)
@@ -988,8 +1130,9 @@ impl SqliteFhirStore {
         &self,
         patient_id: &str,
     ) -> Result<Vec<ClinicalProposal>, StoreError> {
+        let kp = self.current_key_provider();
         let conn = self.lock_conn()?;
-        let dek_opt = Self::fetch_patient_dek(&conn, &self.cipher, patient_id)?;
+        let dek_opt = Self::fetch_patient_dek(&conn, kp.as_ref(), patient_id)?;
         let mut stmt = conn
             .prepare("SELECT proposal_id, proposal_json FROM proposals WHERE patient_id = ?1 ORDER BY rowid DESC")
             .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -1002,7 +1145,9 @@ impl SqliteFhirStore {
         for row in rows {
             let (prop_id, enc_s) = row.map_err(|e| StoreError::Backend(e.to_string()))?;
             let Some(ref dek) = dek_opt else {
-                return Err(StoreError::Backend("Missing patient DEK for proposals".to_string()));
+                return Err(StoreError::Backend(
+                    "Missing patient DEK for proposals".to_string(),
+                ));
             };
             let aad = format!("{}|Proposal|{}", patient_id, prop_id);
             let plain_s = EnvelopeCipher::decrypt_resource_json(dek, &aad, &enc_s)
@@ -1062,7 +1207,10 @@ impl SqliteFhirStore {
         Ok(rec)
     }
 
-    pub fn get_share_link_meta(&self, share_id: &str) -> Result<Option<ShareLinkRecord>, StoreError> {
+    pub fn get_share_link_meta(
+        &self,
+        share_id: &str,
+    ) -> Result<Option<ShareLinkRecord>, StoreError> {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
@@ -1159,7 +1307,11 @@ impl SqliteFhirStore {
                 session.patient_id,
                 session.clinician_name,
                 if session.include_sensitive { 1 } else { 0 },
-                if session.include_unstructured_notes { 1 } else { 0 },
+                if session.include_unstructured_notes {
+                    1
+                } else {
+                    0
+                },
                 session.expires_at.to_rfc3339(),
             ],
         )
@@ -1188,7 +1340,8 @@ impl SqliteFhirStore {
             params![share_id, patient_id],
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
-        tx.commit().map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(updated > 0)
     }
 
@@ -1240,6 +1393,7 @@ impl SqliteFhirStore {
 
     // ---- Signed Hash-Chained Audit Log (Zero Raw PHI) ----
 
+    #[allow(clippy::too_many_arguments)]
     pub fn append_audit_event(
         &self,
         patient_id: &str,
@@ -1502,7 +1656,11 @@ impl SqliteFhirStore {
     }
 
     /// Crypto-shreds a patient's DEK (Right to Delete) and purges plaintext metadata + tokens while preserving the zero-PHI HMAC audit chain.
-    pub fn shred_patient_vault(&self, patient_id: &str, now: DateTime<Utc>) -> Result<(), StoreError> {
+    pub fn shred_patient_vault(
+        &self,
+        patient_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1581,7 +1739,8 @@ impl SqliteFhirStore {
             &sha256_hex(patient_id.as_bytes()),
             now,
         )?;
-        tx.commit().map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(())
     }
 
@@ -1638,8 +1797,9 @@ impl SqliteFhirStore {
         patient_id: &str,
         as_of: DateTime<Utc>,
     ) -> Result<Vec<StoredResourceEnvelope>, StoreError> {
+        let kp = self.current_key_provider();
         let conn = self.conn.lock().unwrap();
-        let dek = Self::fetch_patient_dek(&conn, &self.cipher, patient_id)?;
+        let dek = Self::fetch_patient_dek(&conn, kp.as_ref(), patient_id)?;
         let as_of_s = as_of.to_rfc3339();
         let mut stmt = conn
             .prepare(
@@ -1746,7 +1906,8 @@ impl SqliteFhirStore {
             params![now.to_rfc3339(), code],
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
-        tx.commit().map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Some(rec))
     }
 
@@ -1784,7 +1945,7 @@ impl SqliteFhirStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| StoreError::Backend(e.to_string()))?;
-        let row: Option<(String, String, String, String, String, String, String, String)> = tx
+        let row: Option<SmartStateRow> = tx
             .query_row(
                 "SELECT iss, token_endpoint, client_id, redirect_uri, code_verifier,
                         clinician_id, created_at, expires_at
@@ -1810,7 +1971,8 @@ impl SqliteFhirStore {
             params![state],
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
-        tx.commit().map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         let Some((iss, token_endpoint, client_id, redirect_uri, verifier, cid, created_s, exp_s)) =
             row
         else {
@@ -1832,6 +1994,139 @@ impl SqliteFhirStore {
             created_at,
             expires_at,
         }))
+    }
+
+    // ---- Cryptographic Step-Up Override Challenges ----
+
+    pub fn create_step_up_challenge(
+        &self,
+        clinician_id: &str,
+        proposal_id: &str,
+        payload_sha256: &str,
+        now: DateTime<Utc>,
+    ) -> Result<StepUpChallengeRecord, StoreError> {
+        let rec = StepUpChallengeRecord {
+            challenge_id: format!("sup-{}", Uuid::new_v4()),
+            clinician_id: clinician_id.to_string(),
+            proposal_id: proposal_id.to_string(),
+            payload_sha256: payload_sha256.to_string(),
+            nonce: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            expires_at: now + chrono::Duration::minutes(5),
+        };
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO step_up_challenges (
+                challenge_id, clinician_id, proposal_id, payload_sha256,
+                nonce, verified_token_sha256, expires_at, consumed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, NULL)",
+            params![
+                rec.challenge_id,
+                rec.clinician_id,
+                rec.proposal_id,
+                rec.payload_sha256,
+                rec.nonce,
+                rec.expires_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(rec)
+    }
+
+    pub fn verify_step_up_challenge(
+        &self,
+        challenge_id: &str,
+        clinician_id: &str,
+        nonce: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(String, DateTime<Utc>)>, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let row: Option<StepUpVerifyRow> = tx
+            .query_row(
+                "SELECT clinician_id, nonce, verified_token_sha256, expires_at, consumed_at
+                 FROM step_up_challenges WHERE challenge_id = ?1",
+                params![challenge_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let Some((cid, expected_nonce, existing_tok, exp_s, consumed_at)) = row else {
+            return Ok(None);
+        };
+        let expires_at = Self::parse_rfc3339(&exp_s, "step_up_challenges.expires_at")?;
+        if cid != clinician_id
+            || !ct_eq(nonce.trim().as_bytes(), expected_nonce.as_bytes())
+            || existing_tok.is_some()
+            || consumed_at.is_some()
+            || now >= expires_at
+        {
+            return Ok(None);
+        }
+        let raw_token = format!("nx_stepup_{}", Uuid::new_v4().simple());
+        let tok_hash = sha256_hex(raw_token.as_bytes());
+        tx.execute(
+            "UPDATE step_up_challenges SET verified_token_sha256 = ?1 WHERE challenge_id = ?2",
+            params![tok_hash, challenge_id],
+        )
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(Some((raw_token, expires_at)))
+    }
+
+    pub fn consume_step_up_token(
+        &self,
+        raw_token: &str,
+        clinician_id: &str,
+        proposal_id: &str,
+        payload_sha256: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let tok_hash = sha256_hex(raw_token.trim().as_bytes());
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let row: Option<StepUpConsumeRow> = tx
+            .query_row(
+                "SELECT challenge_id, clinician_id, proposal_id, payload_sha256, expires_at, consumed_at
+                 FROM step_up_challenges WHERE verified_token_sha256 = ?1",
+                params![tok_hash],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let Some((cid_row, cid, pid, psha, exp_s, consumed_at)) = row else {
+            return Ok(false);
+        };
+        let expires_at = Self::parse_rfc3339(&exp_s, "step_up_challenges.expires_at")?;
+        if cid != clinician_id
+            || pid != proposal_id
+            || psha != payload_sha256
+            || consumed_at.is_some()
+            || now >= expires_at
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE step_up_challenges SET consumed_at = ?1 WHERE challenge_id = ?2 AND consumed_at IS NULL",
+            params![now.to_rfc3339(), cid_row],
+        )
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(true)
     }
 
     // ---- Atomic Remote Commit Claims (Prevents Double-Submit TOCTOU) ----
@@ -1867,7 +2162,8 @@ impl SqliteFhirStore {
                 params![proposal_id, intent_id, now.to_rfc3339()],
             )
             .map_err(|e| StoreError::Backend(e.to_string()))?;
-        tx.commit().map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(inserted == 1)
     }
 
@@ -1975,14 +2271,15 @@ impl SqliteFhirStore {
             .optional()
             .map_err(|e| StoreError::Backend(e.to_string()))?;
 
+        let kp = self.current_key_provider();
         if let Some((pid, enc_prop)) = prop_row
-            && let Some(dek) = Self::fetch_patient_dek(&tx, &self.cipher, &pid)?
+            && let Some(dek) = Self::fetch_patient_dek(&tx, kp.as_ref(), &pid)?
         {
             let prop_aad = format!("{}|Proposal|{}", pid, proposal_id);
             let plain_prop = EnvelopeCipher::decrypt_resource_json(&dek, &prop_aad, &enc_prop)
                 .map_err(StoreError::Backend)?;
-            let prop: ClinicalProposal =
-                serde_json::from_str(&plain_prop).map_err(|e| StoreError::Backend(e.to_string()))?;
+            let prop: ClinicalProposal = serde_json::from_str(&plain_prop)
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
             if let Some(CommitOutcome::CommittedAtomic {
                 resource_type,
                 resource_id,
@@ -2024,9 +2321,8 @@ impl SqliteFhirStore {
                         old_part2,
                         &old_sha,
                     );
-                    let plain_res =
-                        EnvelopeCipher::decrypt_resource_json(&dek, &old_aad, &old_enc)
-                            .map_err(StoreError::Backend)?;
+                    let plain_res = EnvelopeCipher::decrypt_resource_json(&dek, &old_aad, &old_enc)
+                        .map_err(StoreError::Backend)?;
                     let mut raw: Value = serde_json::from_str(&plain_res)
                         .map_err(|e| StoreError::Backend(e.to_string()))?;
                     if let Some(obj) = raw.as_object_mut() {
@@ -2107,7 +2403,8 @@ impl SqliteFhirStore {
                 }
             }
         }
-        tx.commit().map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(())
     }
 
@@ -2309,11 +2606,11 @@ impl SqliteFhirStore {
             }
         }
 
-        let total_proposals: usize = conn
-            .query_row("SELECT COUNT(*) FROM proposals", [], |r| r.get::<_, i64>(0))
-            .map_err(|e| StoreError::Backend(e.to_string()))? as usize;
-        let committed_proposals: usize = conn
-            .query_row(
+        let total_proposals: usize =
+            conn.query_row("SELECT COUNT(*) FROM proposals", [], |r| r.get::<_, i64>(0))
+                .map_err(|e| StoreError::Backend(e.to_string()))? as usize;
+        let committed_proposals: usize =
+            conn.query_row(
                 "SELECT COUNT(*) FROM proposals WHERE status = '\"committed\"'",
                 [],
                 |r| r.get::<_, i64>(0),
@@ -2363,10 +2660,10 @@ impl SqliteFhirStore {
 
     fn fetch_envelopes_locked(
         conn: &Connection,
-        cipher: &EnvelopeCipher,
+        kp: &dyn KeyProvider,
         patient_id: &str,
     ) -> Result<Vec<StoredResourceEnvelope>, StoreError> {
-        let dek = Self::fetch_patient_dek(conn, cipher, patient_id)?;
+        let dek = Self::fetch_patient_dek(conn, kp, patient_id)?;
         let mut stmt = conn
             .prepare(
                 "SELECT patient_id, resource_type, resource_id, version_id, content_sha256,
@@ -2403,23 +2700,7 @@ impl SqliteFhirStore {
         dek: Option<[u8; 32]>,
     ) -> Result<Vec<StoredResourceEnvelope>, StoreError>
     where
-        I: FnMut(
-            &rusqlite::Row<'_>,
-        ) -> rusqlite::Result<(
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            bool,
-            String,
-        )>,
+        I: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<EnvelopeRow>,
     {
         let mut out = Vec::new();
         for row in rows {
@@ -2432,9 +2713,8 @@ impl SqliteFhirStore {
 
             let plain_s = match dek {
                 Some(ref key) => {
-                    let aad = Self::envelope_aad(
-                        &pid, &rtype, &rid, &vid, &tier_s, &tags_s, part2, &sha,
-                    );
+                    let aad =
+                        Self::envelope_aad(&pid, &rtype, &rid, &vid, &tier_s, &tags_s, part2, &sha);
                     EnvelopeCipher::decrypt_resource_json(key, &aad, &raw_s)
                         .map_err(StoreError::Backend)?
                 }
@@ -2502,7 +2782,15 @@ fn compute_audit_hmac(
     mac.update(
         format!(
             "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            audit_id, patient_id, actor_kind, actor_id, action, refs_json, payload_sha256, prev_hash, created_s
+            audit_id,
+            patient_id,
+            actor_kind,
+            actor_id,
+            action,
+            refs_json,
+            payload_sha256,
+            prev_hash,
+            created_s
         )
         .as_bytes(),
     );
@@ -2515,8 +2803,9 @@ impl ClinicalReadStore for SqliteFhirStore {
         &self,
         patient_id: &str,
     ) -> Result<Vec<StoredResourceEnvelope>, StoreError> {
+        let kp = self.current_key_provider();
         let conn = self.conn.lock().unwrap();
-        let envs = Self::fetch_envelopes_locked(&conn, &self.cipher, patient_id)?;
+        let envs = Self::fetch_envelopes_locked(&conn, kp.as_ref(), patient_id)?;
         if envs.is_empty() {
             return Err(StoreError::PatientNotFound(patient_id.to_string()));
         }
@@ -2534,13 +2823,14 @@ impl ProposalCommitTarget for SqliteFhirStore {
         sign_req: &SignOffRequest,
         now: DateTime<Utc>,
     ) -> Result<CommitOutcome, GateError> {
+        let kp = self.current_key_provider();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| GateError::Storage(e.to_string()))?;
 
         // 1. Re-verify inside BEGIN IMMEDIATE that proposal is still pending
-        let dek = Self::get_or_create_patient_dek(&tx, &self.cipher, &proposal.patient_id)
+        let dek = Self::get_or_create_patient_dek(&tx, kp.as_ref(), &proposal.patient_id)
             .map_err(|e| GateError::Storage(e.to_string()))?;
         let prop_row: Option<String> = tx
             .query_row(
@@ -2574,7 +2864,7 @@ impl ProposalCommitTarget for SqliteFhirStore {
         }
 
         // 2. Re-verify safety read-set inside SQLite write lock (eliminates TOCTOU race)
-        let current_envs = Self::fetch_envelopes_locked(&tx, &self.cipher, &proposal.patient_id)
+        let current_envs = Self::fetch_envelopes_locked(&tx, kp.as_ref(), &proposal.patient_id)
             .map_err(|e| GateError::Storage(e.to_string()))?;
         let current_readset_sha = compute_safety_readset_sha256(current_envs.iter());
         if current_readset_sha != proposal.base_safety_readset_sha256 {
@@ -2803,7 +3093,7 @@ impl ProposalCommitTarget for SqliteFhirStore {
         stored_prop.commit_outcome = Some(outcome.clone());
         stored_prop.signed_by_clinician_id = Some(clinician.clinician_id().to_string());
         stored_prop.signed_by_name = Some(clinician.display_name().to_string());
-        stored_prop.override_rationale = sign_req.override_rationale.clone();
+        stored_prop.override_rationale = sign_req.override_rationale;
         stored_prop.override_comment = sign_req.override_comment.clone();
         let enc_stored_prop = EnvelopeCipher::encrypt_resource_json(
             &dek,

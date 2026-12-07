@@ -11,7 +11,11 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// RFC 5869 HKDF-SHA256 domain-separated key derivation (single 32-byte block).
 pub fn derive_subkey_hkdf(secret: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
-    let actual_salt = if salt.is_empty() { &[0u8; 32][..] } else { salt };
+    let actual_salt = if salt.is_empty() {
+        &[0u8; 32][..]
+    } else {
+        salt
+    };
     let mut prk_mac = <HmacSha256 as Mac>::new_from_slice(actual_salt).expect("HMAC salt valid");
     prk_mac.update(secret);
     let prk = prk_mac.finalize().into_bytes();
@@ -58,6 +62,13 @@ pub fn derive_passcode_hash(salt: &str, passcode: &str) -> String {
     hex::encode(acc)
 }
 
+/// Master Key Encryption Key (KEK) abstraction supporting local HKDF ciphers and cloud KMS wrappers.
+pub trait KeyProvider: Send + Sync {
+    fn active_kek_id(&self) -> &str;
+    fn wrap_dek(&self, patient_id: &str, dek: &[u8; 32]) -> Result<String, String>;
+    fn unwrap_dek(&self, patient_id: &str, wrapped: &str) -> Result<[u8; 32], String>;
+}
+
 /// Master Key Encryption Key (KEK) wrapper for per-patient envelope encryption (AES-256-GCM).
 #[derive(Clone)]
 pub struct EnvelopeCipher {
@@ -67,7 +78,11 @@ pub struct EnvelopeCipher {
 impl EnvelopeCipher {
     pub fn from_secret(secret: &[u8]) -> Self {
         Self {
-            master_kek: derive_subkey_hkdf(secret, b"nextehr-kek-salt-v1", b"nextehr-master-kek-v1"),
+            master_kek: derive_subkey_hkdf(
+                secret,
+                b"nextehr-kek-salt-v1",
+                b"nextehr-master-kek-v1",
+            ),
         }
     }
 
@@ -117,6 +132,62 @@ impl EnvelopeCipher {
         }
         let plain = decrypt_with_key(dek, aad.as_bytes(), stored)?;
         String::from_utf8(plain).map_err(|e| format!("UTF-8 decode error: {}", e))
+    }
+}
+
+impl KeyProvider for EnvelopeCipher {
+    fn active_kek_id(&self) -> &str {
+        "local-kek-v1"
+    }
+
+    fn wrap_dek(&self, patient_id: &str, dek: &[u8; 32]) -> Result<String, String> {
+        EnvelopeCipher::wrap_dek(self, patient_id, dek)
+    }
+
+    fn unwrap_dek(&self, patient_id: &str, wrapped: &str) -> Result<[u8; 32], String> {
+        EnvelopeCipher::unwrap_dek(self, patient_id, wrapped)
+    }
+}
+
+/// Versioned local KEK provider supporting zero-downtime key rotation (`kek:<id>:enc:v1:...`).
+#[derive(Clone)]
+pub struct VersionedLocalKeyProvider {
+    kek_id: String,
+    active_cipher: EnvelopeCipher,
+}
+
+impl VersionedLocalKeyProvider {
+    pub fn new(kek_id: impl Into<String>, secret: &[u8]) -> Self {
+        Self {
+            kek_id: kek_id.into(),
+            active_cipher: EnvelopeCipher::from_secret(secret),
+        }
+    }
+}
+
+impl KeyProvider for VersionedLocalKeyProvider {
+    fn active_kek_id(&self) -> &str {
+        &self.kek_id
+    }
+
+    fn wrap_dek(&self, patient_id: &str, dek: &[u8; 32]) -> Result<String, String> {
+        let inner = self.active_cipher.wrap_dek(patient_id, dek)?;
+        Ok(format!("kek:{}:{}", self.kek_id, inner))
+    }
+
+    fn unwrap_dek(&self, patient_id: &str, wrapped: &str) -> Result<[u8; 32], String> {
+        if let Some(rest) = wrapped.strip_prefix("kek:")
+            && let Some((kid, inner)) = rest.split_once(':')
+        {
+            if kid != self.kek_id {
+                return Err(format!(
+                    "KEK version mismatch (expected '{}', got '{}')",
+                    self.kek_id, kid
+                ));
+            }
+            return self.active_cipher.unwrap_dek(patient_id, inner);
+        }
+        self.active_cipher.unwrap_dek(patient_id, wrapped)
     }
 }
 
@@ -181,7 +252,8 @@ mod tests {
         let unwrapped = cipher.unwrap_dek("p1", &wrapped).unwrap();
         assert_eq!(dek, unwrapped);
 
-        let enc = EnvelopeCipher::encrypt_resource_json(&dek, "p1|Patient|p1", r#"{"a":1}"#).unwrap();
+        let enc =
+            EnvelopeCipher::encrypt_resource_json(&dek, "p1|Patient|p1", r#"{"a":1}"#).unwrap();
         assert!(enc.starts_with("enc:v1:"));
         let dec = EnvelopeCipher::decrypt_resource_json(&dek, "p1|Patient|p1", &enc).unwrap();
         assert_eq!(dec, r#"{"a":1}"#);

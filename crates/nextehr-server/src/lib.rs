@@ -8,5 +8,7 @@ pub mod llm;
 pub mod mcp;
 pub mod pilot;
 pub mod rails;
+pub mod smart_backend;
 pub mod ssrf;
 pub mod store;
+pub mod vault;

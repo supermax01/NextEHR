@@ -126,15 +126,15 @@ impl LlmProvider for DeterministicMockProvider {
             || lower.contains("metformin")
             || lower.contains("safety")
         {
-            if let Some(m) = chart.active_medications.first() {
-                if let Some(p) = m.provenances.first() {
-                    parts.push(format!(
-                        "Active regimen includes {} ({}) [cite:{}].",
-                        m.medication_name,
-                        m.sig_text,
-                        p.citation_tag()
-                    ));
-                }
+            if let Some(m) = chart.active_medications.first()
+                && let Some(p) = m.provenances.first()
+            {
+                parts.push(format!(
+                    "Active regimen includes {} ({}) [cite:{}].",
+                    m.medication_name,
+                    m.sig_text,
+                    p.citation_tag()
+                ));
             }
             cards.push(CardRef {
                 card_type: EphemeralCardType::MedicationTimelineCard,
@@ -251,7 +251,13 @@ impl LlmProvider for DeterministicMockProvider {
                 .iter()
                 .find(|t| t.kind == AnalyteKind::Hba1c)
                 .and_then(|t| t.latest_verified.as_ref())
-                .map(|pt| format!("HbA1c {}% [cite:{}]", pt.value, pt.provenance.citation_tag()))
+                .map(|pt| {
+                    format!(
+                        "HbA1c {}% [cite:{}]",
+                        pt.value,
+                        pt.provenance.citation_tag()
+                    )
+                })
                 .unwrap_or_else(|| "HbA1c not available".to_string());
             proposed_draft = Some(ProposalKind::DraftNote(DraftNotePayload {
                 title: format!("Outpatient Follow-Up Note — {}", chart.safety_banner.patient_name),
@@ -328,7 +334,9 @@ impl LlmProvider for DeterministicMockProvider {
         let lower = question.to_lowercase();
         let mut lines = Vec::new();
 
-        if lower.contains("diagnos") || lower.contains("what should i take") || lower.contains("dose")
+        if lower.contains("diagnos")
+            || lower.contains("what should i take")
+            || lower.contains("dose")
         {
             lines.push(
                 "I can help explain your existing records and prepare questions for your doctor, though I cannot diagnose conditions or recommend medication dose changes."
@@ -447,35 +455,40 @@ impl LlmProvider for OpenAiCompatibleProvider {
         });
         let resp = self
             .client
-            .post(format!("{}/chat/completions", self.base_url.trim_end_matches('/')))
+            .post(format!(
+                "{}/chat/completions",
+                self.base_url.trim_end_matches('/')
+            ))
             .bearer_auth(&self.api_key)
             .json(&body)
             .send()
             .await
-            .map_err(|_| LlmError::Transport("Upstream openai-compatible request failed".to_string()))?;
+            .map_err(|_| {
+                LlmError::Transport("Upstream openai-compatible request failed".to_string())
+            })?;
         if !resp.status().is_success() {
             return Err(LlmError::Transport(format!(
                 "Upstream openai-compatible HTTP {}",
                 resp.status().as_u16()
             )));
         }
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|_| LlmError::Transport("Upstream openai-compatible invalid JSON".to_string()))?;
+        let val: serde_json::Value = resp.json().await.map_err(|_| {
+            LlmError::Transport("Upstream openai-compatible invalid JSON".to_string())
+        })?;
         let content = val
             .pointer("/choices/0/message/content")
             .and_then(|c| c.as_str())
             .unwrap_or("{}");
-        let mut parsed: ClinicianLlmPlan = serde_json::from_str(content).unwrap_or(ClinicianLlmPlan {
-            raw_narrative: content.to_string(),
-            cards: vec![CardRef {
-                card_type: EphemeralCardType::SafetyFindingsCard,
-                focus_codes: Vec::new(),
-                title: "Chart Safety Findings".to_string(),
-            }],
-            proposed_draft: None,
-        });
+        let mut parsed: ClinicianLlmPlan =
+            serde_json::from_str(content).unwrap_or(ClinicianLlmPlan {
+                raw_narrative: content.to_string(),
+                cards: vec![CardRef {
+                    card_type: EphemeralCardType::SafetyFindingsCard,
+                    focus_codes: Vec::new(),
+                    title: "Chart Safety Findings".to_string(),
+                }],
+                proposed_draft: None,
+            });
         parsed.proposed_draft = None;
         Ok(parsed)
     }
@@ -497,22 +510,26 @@ impl LlmProvider for OpenAiCompatibleProvider {
         });
         let resp = self
             .client
-            .post(format!("{}/chat/completions", self.base_url.trim_end_matches('/')))
+            .post(format!(
+                "{}/chat/completions",
+                self.base_url.trim_end_matches('/')
+            ))
             .bearer_auth(&self.api_key)
             .json(&body)
             .send()
             .await
-            .map_err(|_| LlmError::Transport("Upstream openai-compatible request failed".to_string()))?;
+            .map_err(|_| {
+                LlmError::Transport("Upstream openai-compatible request failed".to_string())
+            })?;
         if !resp.status().is_success() {
             return Err(LlmError::Transport(format!(
                 "Upstream openai-compatible HTTP {}",
                 resp.status().as_u16()
             )));
         }
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|_| LlmError::Transport("Upstream openai-compatible invalid JSON".to_string()))?;
+        let val: serde_json::Value = resp.json().await.map_err(|_| {
+            LlmError::Transport("Upstream openai-compatible invalid JSON".to_string())
+        })?;
         Ok(val
             .pointer("/choices/0/message/content")
             .and_then(|c| c.as_str())
@@ -559,7 +576,10 @@ impl LlmProvider for AnthropicProvider {
         });
         let resp = self
             .client
-            .post(format!("{}/v1/messages", self.base_url.trim_end_matches('/')))
+            .post(format!(
+                "{}/v1/messages",
+                self.base_url.trim_end_matches('/')
+            ))
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01")
             .json(&body)
@@ -580,15 +600,16 @@ impl LlmProvider for AnthropicProvider {
             .pointer("/content/0/text")
             .and_then(|c| c.as_str())
             .unwrap_or("{}");
-        let mut parsed: ClinicianLlmPlan = serde_json::from_str(content).unwrap_or(ClinicianLlmPlan {
-            raw_narrative: content.to_string(),
-            cards: vec![CardRef {
-                card_type: EphemeralCardType::SafetyFindingsCard,
-                focus_codes: Vec::new(),
-                title: "Chart Safety Findings".to_string(),
-            }],
-            proposed_draft: None,
-        });
+        let mut parsed: ClinicianLlmPlan =
+            serde_json::from_str(content).unwrap_or(ClinicianLlmPlan {
+                raw_narrative: content.to_string(),
+                cards: vec![CardRef {
+                    card_type: EphemeralCardType::SafetyFindingsCard,
+                    focus_codes: Vec::new(),
+                    title: "Chart Safety Findings".to_string(),
+                }],
+                proposed_draft: None,
+            });
         parsed.proposed_draft = None;
         Ok(parsed)
     }
@@ -611,7 +632,10 @@ impl LlmProvider for AnthropicProvider {
         });
         let resp = self
             .client
-            .post(format!("{}/v1/messages", self.base_url.trim_end_matches('/')))
+            .post(format!(
+                "{}/v1/messages",
+                self.base_url.trim_end_matches('/')
+            ))
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01")
             .json(&body)
@@ -697,15 +721,16 @@ impl LlmProvider for GeminiProvider {
             .pointer("/candidates/0/content/parts/0/text")
             .and_then(|c| c.as_str())
             .unwrap_or("{}");
-        let mut parsed: ClinicianLlmPlan = serde_json::from_str(content).unwrap_or(ClinicianLlmPlan {
-            raw_narrative: content.to_string(),
-            cards: vec![CardRef {
-                card_type: EphemeralCardType::SafetyFindingsCard,
-                focus_codes: Vec::new(),
-                title: "Chart Safety Findings".to_string(),
-            }],
-            proposed_draft: None,
-        });
+        let mut parsed: ClinicianLlmPlan =
+            serde_json::from_str(content).unwrap_or(ClinicianLlmPlan {
+                raw_narrative: content.to_string(),
+                cards: vec![CardRef {
+                    card_type: EphemeralCardType::SafetyFindingsCard,
+                    focus_codes: Vec::new(),
+                    title: "Chart Safety Findings".to_string(),
+                }],
+                proposed_draft: None,
+            });
         parsed.proposed_draft = None;
         Ok(parsed)
     }

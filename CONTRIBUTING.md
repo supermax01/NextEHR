@@ -22,17 +22,21 @@ Before opening a pull request, please ensure your changes preserve NextEHR's cor
 ### Running the Full Test & Evaluation Suite
 
 ```bash
-# 1. Run workspace unit tests
+# 1. Verify formatting & zero Clippy warnings
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 2. Run workspace unit tests
 cargo test --workspace --locked
 
-# 2. Run the 9-gate clinical safety, privacy, cryptography & interop evaluation harness
+# 3. Run the 10-gate clinical safety, privacy, cryptography & interop evaluation harness
 cargo run --locked -p nextehr-eval
 
-# 3. Verify frontend TypeScript & Vite production build
+# 4. Verify frontend TypeScript & Vite production build
 cd frontend && npm ci && npm run build
 ```
 
-All 9 evaluation gates (`65/65` checks) and workspace unit tests must pass without regressions before merging.
+All 10 evaluation gates (`71/71` checks), formatting/Clippy checks, and workspace unit tests must pass without regressions before merging.
 
 ## Reporting Security Issues
 

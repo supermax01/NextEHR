@@ -139,7 +139,10 @@ impl ErxRail for PhotonHealthAdapter {
             .await
             .map_err(|e| RailError::Transport(e.to_string()))?;
         if !resp.status().is_success() {
-            return Err(RailError::Transport(format!("Photon HTTP {}", resp.status())));
+            return Err(RailError::Transport(format!(
+                "Photon HTTP {}",
+                resp.status()
+            )));
         }
         let body: serde_json::Value = resp
             .json()
@@ -152,7 +155,10 @@ impl ErxRail for PhotonHealthAdapter {
                 .get("message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("GraphQL error");
-            return Err(RailError::Transport(format!("Photon GraphQL error: {}", msg)));
+            return Err(RailError::Transport(format!(
+                "Photon GraphQL error: {}",
+                msg
+            )));
         }
         let ext_id = body
             .pointer("/data/createPrescription/id")

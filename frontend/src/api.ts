@@ -274,6 +274,19 @@ export const api = {
       }
     ),
 
+  importCcda: (patientId: string, xml: string, jwt?: string) =>
+    jsonReq<{ imported_count: number; resource_counts: Record<string, number>; warnings: string[] }>(
+      `/api/v1/patients/${encodeURIComponent(patientId)}/import-ccda`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(jwt),
+        },
+        body: JSON.stringify({ xml }),
+      }
+    ),
+
   ambientExtract: (
     patient_id: string,
     transcript: string,

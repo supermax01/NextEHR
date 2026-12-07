@@ -5,7 +5,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use nextehr_core::compiler::{compile_chart, compute_safety_readset_sha256};
-use nextehr_core::consent::{ActorRole, ChartCompleteness, ConsentGrant, PolicyMode, authorize_snapshot};
+use nextehr_core::consent::{
+    ActorRole, ChartCompleteness, ConsentGrant, PolicyMode, authorize_snapshot,
+};
 use nextehr_core::fhir::{
     ClinicalReadStore, QuarantineReason, ResourceCategory, StoredResourceEnvelope,
     extract_fhir_effective_time, sha256_hex,
@@ -27,7 +29,7 @@ use nextehr_safety::rules::{
 use nextehr_server::ambient::extract_ambient_encounter;
 use nextehr_server::api::{AppState, build_router};
 use nextehr_server::auth::{AuthorizePkceRequest, compute_pkce_s256, issue_pkce_auth_code};
-use nextehr_server::crypto::EnvelopeCipher;
+use nextehr_server::crypto::{EnvelopeCipher, VersionedLocalKeyProvider};
 use nextehr_server::fhir_http::{HttpFhirStore, VendorProfile};
 use nextehr_server::fixtures::{DEMO_MCP_TOKEN, MARCUS_ID, MARIA_ID, seed_synthetic_patients};
 use nextehr_server::llm::{
@@ -81,7 +83,7 @@ impl EvalCounter {
 #[tokio::main]
 async fn main() {
     println!("==================================================================");
-    println!(" NextEHR v0.2 Clinical Safety, Privacy & Interop Eval Harness");
+    println!(" NextEHR v0.3 Clinical Safety, Privacy & Interop Eval Harness");
     println!("==================================================================\n");
 
     let lex = ClinicalLexicon::default();
@@ -96,9 +98,10 @@ async fn main() {
     let g7 = run_gate7_http_store_ambient_rails(&lex, now).await;
     let g8 = run_gate8_security_hardening_and_helios(&lex, now).await;
     let g9 = run_gate9_v02_interop_and_expanded_safety(&lex, now).await;
+    let g10 = run_gate10_v03_terminology_ccda_kms_bulk_stepup(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
-    let gates = [&g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9];
+    let gates = [&g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10];
     let mut all_ok = true;
     for g in &gates {
         let pct = if g.total == 0 {
@@ -212,7 +215,10 @@ async fn run_gate1_write_safety(lex: &ClinicalLexicon, now: chrono::DateTime<Utc
     c.check(
         "Warfarin + Ibuprofen + Active CKD triggers Block",
         r_nsaid.overall_severity == SafetySeverity::Block
-            && r_nsaid.findings.iter().any(|f| f.rule_id == "COND-NSAID-CKD"),
+            && r_nsaid
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "COND-NSAID-CKD"),
         &format!("got {:?}", r_nsaid.findings),
     );
 
@@ -488,7 +494,9 @@ async fn run_gate1_write_safety(lex: &ClinicalLexicon, now: chrono::DateTime<Utc
                 req.override_comment = None;
             }
         }
-        let res = sign_and_commit_proposal(&store, &p, &chart_union, &clinician, &req, lex, check_time).await;
+        let res =
+            sign_and_commit_proposal(&store, &p, &chart_union, &clinician, &req, lex, check_time)
+                .await;
         if res.is_ok() {
             prop_ok = false;
             break;
@@ -539,7 +547,10 @@ async fn run_gate1_write_safety(lex: &ClinicalLexicon, now: chrono::DateTime<Utc
         &format!("got {:?}", commit_ok),
     );
 
-    let stored_after = store.get_proposal(&prop_fresh.proposal_id).unwrap().unwrap();
+    let stored_after = store
+        .get_proposal(&prop_fresh.proposal_id)
+        .unwrap()
+        .unwrap();
     let double_commit = sign_and_commit_proposal(
         &store,
         &stored_after,
@@ -658,7 +669,10 @@ async fn run_gate2_consent_privacy_pkce(
             .unwrap(),
     )
     .unwrap();
-    let pat_jwt = pat_login_body["access_token"].as_str().unwrap_or_default().to_string();
+    let pat_jwt = pat_login_body["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
     let verifier = "nextehr-pkce-verifier-secret-value-at-least-43-chars-long";
     let challenge = compute_pkce_s256(verifier);
@@ -781,8 +795,14 @@ async fn run_gate2_consent_privacy_pkce(
             .unwrap(),
     )
     .unwrap();
-    let pkce_token = tok_body["access_token"].as_str().unwrap_or_default().to_string();
-    let pkce_grant_id = tok_body["grant_id"].as_str().unwrap_or_default().to_string();
+    let pkce_token = tok_body["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let pkce_grant_id = tok_body["grant_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
     let mcp_init = app
         .clone()
@@ -1012,7 +1032,9 @@ async fn run_gate3_population_bitemporal(
     store.upsert_envelope(&a1c_old).unwrap();
     store.upsert_envelope(&a1c_new).unwrap();
 
-    let as_of_t1 = store.fetch_envelopes_as_of("bt-patient", t1 + Duration::hours(1)).unwrap();
+    let as_of_t1 = store
+        .fetch_envelopes_as_of("bt-patient", t1 + Duration::hours(1))
+        .unwrap();
     let snap_t1 = authorize_snapshot(
         "bt-patient",
         ActorRole::Clinician {
@@ -1026,7 +1048,11 @@ async fn run_gate3_population_bitemporal(
     )
     .unwrap();
     let chart_t1 = compile_chart(&snap_t1, lex, t1 + Duration::hours(1));
-    let val_t1 = chart_t1.lab_trends[0].latest_verified.as_ref().unwrap().value;
+    let val_t1 = chart_t1.lab_trends[0]
+        .latest_verified
+        .as_ref()
+        .unwrap()
+        .value;
 
     let live_envs = store.fetch_patient_envelopes("bt-patient").await.unwrap();
     let snap_t2 = authorize_snapshot(
@@ -1042,7 +1068,11 @@ async fn run_gate3_population_bitemporal(
     )
     .unwrap();
     let chart_t2 = compile_chart(&snap_t2, lex, now);
-    let val_t2 = chart_t2.lab_trends[0].latest_verified.as_ref().unwrap().value;
+    let val_t2 = chart_t2.lab_trends[0]
+        .latest_verified
+        .as_ref()
+        .unwrap()
+        .value;
 
     c.check(
         "Bi-temporal replay (as_of=T1 returns 9.2%, live returns 6.8%)",
@@ -1232,7 +1262,10 @@ async fn run_gate5_encryption_crypto_shred(
     store_tamper.corrupt_ciphertext_for_test(MARIA_ID).unwrap();
     c.check(
         "Corrupted AES-GCM ciphertext fails closed on read",
-        store_tamper.fetch_patient_envelopes(MARIA_ID).await.is_err(),
+        store_tamper
+            .fetch_patient_envelopes(MARIA_ID)
+            .await
+            .is_err(),
         "Corrupted ciphertext did not fail",
     );
 
@@ -1251,12 +1284,18 @@ async fn run_gate5_encryption_crypto_shred(
     store.shred_patient_vault(MARIA_ID, now).unwrap();
 
     let post_shred_read = store.fetch_patient_envelopes(MARIA_ID).await;
-    let grant_after = store.lookup_active_grant_by_token(DEMO_MCP_TOKEN, now).unwrap();
+    let grant_after = store
+        .lookup_active_grant_by_token(DEMO_MCP_TOKEN, now)
+        .unwrap();
     let anchor = store.export_audit_anchor(now);
     c.check(
         "Crypto-shredding makes vault & MCP grants permanently unreadable",
         post_shred_read.is_err() && grant_after.is_none(),
-        &format!("read={:?}, grant={:?}", post_shred_read.is_ok(), grant_after.is_some()),
+        &format!(
+            "read={:?}, grant={:?}",
+            post_shred_read.is_ok(),
+            grant_after.is_some()
+        ),
     );
     c.check(
         "Zero-PHI HMAC audit chain & signed external anchor remain 100% valid post-shred",
@@ -1267,10 +1306,7 @@ async fn run_gate5_encryption_crypto_shred(
     c
 }
 
-async fn run_gate6_ips_validator(
-    lex: &ClinicalLexicon,
-    now: chrono::DateTime<Utc>,
-) -> EvalCounter {
+async fn run_gate6_ips_validator(lex: &ClinicalLexicon, now: chrono::DateTime<Utc>) -> EvalCounter {
     println!("\n[Gate 6] HL7 IPS (ISO 27269) Country Packs & US Core 6.1 Validator");
     let mut c = EvalCounter::new("Gate 6: IPS ISO 27269 & US Core Validator");
 
@@ -1332,7 +1368,11 @@ async fn run_gate6_ips_validator(
     c.check(
         "IPS round-trip re-imports clinical resources into fresh vault cleanly",
         imported_count > 5 && roundtrip_envs.len() == imported_count,
-        &format!("imported={}, fetched={}", imported_count, roundtrip_envs.len()),
+        &format!(
+            "imported={}, fetched={}",
+            imported_count,
+            roundtrip_envs.len()
+        ),
     );
 
     // US Core 6.1 validator checks
@@ -1448,7 +1488,10 @@ async fn run_gate7_http_store_ambient_rails(
         Some(intent_store.clone()),
     );
 
-    let remote_envs = epic_store.fetch_patient_envelopes("remote-p1").await.unwrap();
+    let remote_envs = epic_store
+        .fetch_patient_envelopes("remote-p1")
+        .await
+        .unwrap();
     let snap_r = authorize_snapshot(
         "remote-p1",
         ActorRole::Clinician {
@@ -1466,7 +1509,11 @@ async fn run_gate7_http_store_ambient_rails(
         "HttpFhirStore reads remote Patient + AllergyIntolerance from FHIR R4 REST server",
         chart_r.safety_banner.patient_name == "Remote EHR Patient"
             && chart_r.safety_banner.allergies.len() == 1,
-        &format!("name={}, allergies={}", chart_r.safety_banner.patient_name, chart_r.safety_banner.allergies.len()),
+        &format!(
+            "name={}, allergies={}",
+            chart_r.safety_banner.patient_name,
+            chart_r.safety_banner.allergies.len()
+        ),
     );
 
     let clinician = auth_mint_human_clinician_capability("dr-1", "Dr. Test", now).unwrap();
@@ -1623,12 +1670,21 @@ async fn run_gate7_http_store_ambient_rails(
     )
     .await
     .unwrap();
-    let committed_p = local_store.get_proposal(&unsigned_p.proposal_id).unwrap().unwrap();
-    let signed_ok = erx.transmit_signed_order(&committed_p, "NCPDP-1", now).await;
+    let committed_p = local_store
+        .get_proposal(&unsigned_p.proposal_id)
+        .unwrap()
+        .unwrap();
+    let signed_ok = erx
+        .transmit_signed_order(&committed_p, "NCPDP-1", now)
+        .await;
     c.check(
         "ErxRail blocks unsigned proposals and transmits committed orders",
         unsigned_err.is_err() && signed_ok.is_ok(),
-        &format!("unsigned_err={:?}, signed_ok={:?}", unsigned_err.is_err(), signed_ok.is_ok()),
+        &format!(
+            "unsigned_err={:?}, signed_ok={:?}",
+            unsigned_err.is_err(),
+            signed_ok.is_ok()
+        ),
     );
 
     let hie = SandboxHiePullRail;
@@ -2094,7 +2150,9 @@ async fn run_gate8_security_hardening_and_helios(
         r#"{"plaintext":true}"#,
     )
     .is_err();
-    let unknown_shred_err = store.shred_patient_vault("patient-does-not-exist", now).is_err();
+    let unknown_shred_err = store
+        .shred_patient_vault("patient-does-not-exist", now)
+        .is_err();
     c.check(
         "Patient /import cannot overwrite ClinicianVerifiedEhr; plaintext envelope rejected; unknown shred fails",
         downgrade_resp.status() == StatusCode::BAD_REQUEST
@@ -2244,7 +2302,10 @@ async fn run_gate8_security_hardening_and_helios(
     let hard_envs = test_store.fetch_patient_envelopes("p-hard").await.unwrap();
     let hard_snap = authorize_snapshot(
         "p-hard",
-        ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+        ActorRole::Clinician {
+            clinician_id: "dr".into(),
+            display_name: "Dr".into(),
+        },
         &PolicyMode::FullClinician,
         hard_envs,
         lex,
@@ -2546,16 +2607,23 @@ async fn run_gate8_security_hardening_and_helios(
                 "enc-helios-eval",
                 ProposalKind::DraftNote(DraftNotePayload {
                     title: "NextEHR Gate 8 Helios HFS Verification Note".into(),
-                    note_text: "Verified Penicillin allergy and CKD Stage 3b against live Helios HFS R4.".into(),
-                    assessment_summary: "Penicillin beta-lactam contraindicated; maintain Warfarin monitoring.".into(),
+                    note_text:
+                        "Verified Penicillin allergy and CKD Stage 3b against live Helios HFS R4."
+                            .into(),
+                    assessment_summary:
+                        "Penicillin beta-lactam contraindicated; maintain Warfarin monitoring."
+                            .into(),
                 }),
                 &chart_h,
                 lex,
                 now,
             );
-            let clinician =
-                auth_mint_human_clinician_capability("clinician-demo-1", "Dr. Elena Rostova, MD", now)
-                    .unwrap();
+            let clinician = auth_mint_human_clinician_capability(
+                "clinician-demo-1",
+                "Dr. Elena Rostova, MD",
+                now,
+            )
+            .unwrap();
             let commit_res = sign_and_commit_proposal(
                 &helios,
                 &prop_note,
@@ -2578,10 +2646,15 @@ async fn run_gate8_security_hardening_and_helios(
                 ..
             } = &commit_res
             {
-                reqwest::get(format!("{}/{}/{}", fhir_url.trim_end_matches('/'), resource_type, resource_id))
-                    .await
-                    .map(|r| r.status().as_u16())
-                    .unwrap_or(0)
+                reqwest::get(format!(
+                    "{}/{}/{}",
+                    fhir_url.trim_end_matches('/'),
+                    resource_type,
+                    resource_id
+                ))
+                .await
+                .map(|r| r.status().as_u16())
+                .unwrap_or(0)
             } else {
                 0
             };
@@ -2634,7 +2707,10 @@ async fn run_gate8_security_hardening_and_helios(
     )
     .unwrap();
     let doc_prop_id = signed_doc_prop["proposal_id"].as_str().unwrap().to_string();
-    let doc_prop_sha = signed_doc_prop["payload_sha256"].as_str().unwrap().to_string();
+    let doc_prop_sha = signed_doc_prop["payload_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let _ = app
         .clone()
         .oneshot(
@@ -2733,7 +2809,10 @@ async fn run_gate8_security_hardening_and_helios(
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/api/v1/patient/{}/shares/{}/revoke", MARIA_ID, sh_id))
+                .uri(format!(
+                    "/api/v1/patient/{}/shares/{}/revoke",
+                    MARIA_ID, sh_id
+                ))
                 .header("authorization", format!("Bearer {}", pat_jwt))
                 .body(Body::empty())
                 .unwrap(),
@@ -2896,7 +2975,10 @@ async fn run_gate8_security_hardening_and_helios(
             now,
         )
         .unwrap();
-    let u_envs = undated_store.fetch_patient_envelopes("p-undated").await.unwrap();
+    let u_envs = undated_store
+        .fetch_patient_envelopes("p-undated")
+        .await
+        .unwrap();
     let u_snap = authorize_snapshot(
         "p-undated",
         ActorRole::Clinician {
@@ -3113,9 +3195,16 @@ async fn run_gate8_security_hardening_and_helios(
     )
     .await
     .unwrap();
-    erx_store.claim_erx_transmission(&p_warfarin.proposal_id, "1099284", now).unwrap();
     erx_store
-        .finalize_erx_transmission(&p_warfarin.proposal_id, "rx-ext-99", "TRANSMITTED_SANDBOX", now)
+        .claim_erx_transmission(&p_warfarin.proposal_id, "1099284", now)
+        .unwrap();
+    erx_store
+        .finalize_erx_transmission(
+            &p_warfarin.proposal_id,
+            "rx-ext-99",
+            "TRANSMITTED_SANDBOX",
+            now,
+        )
         .unwrap();
     let post_erx_chart = compile_chart(
         &authorize_snapshot(
@@ -3216,7 +3305,9 @@ async fn run_gate8_security_hardening_and_helios(
     a6_store.tamper_sensitivity_tags_for_test("p-a6").unwrap();
     let tamper_aad_err = a6_store.fetch_patient_envelopes("p-a6").await.is_err();
     a6_store.shred_patient_vault("p-a6", now).unwrap();
-    let residual_rows = a6_store.count_patient_residual_rows_for_test("p-a6").unwrap();
+    let residual_rows = a6_store
+        .count_patient_residual_rows_for_test("p-a6")
+        .unwrap();
     let pkce_after_shred = a6_store.consume_pkce_code(&pkce_pre.code, now).unwrap();
     c.check(
         "Audit A6: SQLite sensitivity_tags tamper fails AEAD AAD & shred_patient_vault purges all rows + PKCE codes",
@@ -3503,7 +3594,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
             .unwrap(),
     )
     .unwrap();
-    let clin_jwt = clin_v["access_token"].as_str().unwrap_or_default().to_string();
+    let clin_jwt = clin_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
     let evil_launch_uri = reqwest::Url::parse_with_params(
         "http://local.test/auth/smart/launch",
@@ -3515,7 +3609,11 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("{}?{}", evil_launch_uri.path(), evil_launch_uri.query().unwrap()))
+                .uri(format!(
+                    "{}?{}",
+                    evil_launch_uri.path(),
+                    evil_launch_uri.query().unwrap()
+                ))
                 .header("authorization", format!("Bearer {}", clin_jwt))
                 .body(Body::empty())
                 .unwrap(),
@@ -3533,7 +3631,11 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("{}?{}", good_launch_uri.path(), good_launch_uri.query().unwrap()))
+                .uri(format!(
+                    "{}?{}",
+                    good_launch_uri.path(),
+                    good_launch_uri.query().unwrap()
+                ))
                 .header("authorization", format!("Bearer {}", clin_jwt))
                 .body(Body::empty())
                 .unwrap(),
@@ -3582,7 +3684,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         .unwrap();
     let cb_raw = String::from_utf8_lossy(&cb_bytes).to_string();
     let cb_v: Value = serde_json::from_slice(&cb_bytes).unwrap_or_default();
-    let synced_envs = store.fetch_patient_envelopes("smart-p1").await.unwrap_or_default();
+    let synced_envs = store
+        .fetch_patient_envelopes("smart-p1")
+        .await
+        .unwrap_or_default();
     let replay_resp = app
         .clone()
         .oneshot(
@@ -3670,7 +3775,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
             .unwrap(),
     )
     .unwrap();
-    let pat_jwt = pat_v["access_token"].as_str().unwrap_or_default().to_string();
+    let pat_jwt = pat_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
     let as_meta_resp = app
         .clone()
@@ -3710,7 +3818,11 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("{}?{}", bad_auth_uri.path(), bad_auth_uri.query().unwrap()))
+                .uri(format!(
+                    "{}?{}",
+                    bad_auth_uri.path(),
+                    bad_auth_uri.query().unwrap()
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3735,7 +3847,11 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("{}?{}", good_auth_uri.path(), good_auth_uri.query().unwrap()))
+                .uri(format!(
+                    "{}?{}",
+                    good_auth_uri.path(),
+                    good_auth_uri.query().unwrap()
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3757,7 +3873,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
 
     let cinfo_uri = reqwest::Url::parse_with_params(
         "http://local.test/api/v1/oauth/client-info",
-        &[("client_id", cimd_url.as_str()), ("redirect_uri", cimd_redirect)],
+        &[
+            ("client_id", cimd_url.as_str()),
+            ("redirect_uri", cimd_redirect),
+        ],
     )
     .unwrap();
     let cinfo_resp = app
@@ -3765,7 +3884,11 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("{}?{}", cinfo_uri.path(), cinfo_uri.query().unwrap()))
+                .uri(format!(
+                    "{}?{}",
+                    cinfo_uri.path(),
+                    cinfo_uri.query().unwrap()
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3810,7 +3933,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
             .unwrap(),
     )
     .unwrap();
-    let code_for_mismatch = auth_post_v1["code"].as_str().unwrap_or_default().to_string();
+    let code_for_mismatch = auth_post_v1["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
     let bad_form = reqwest::Url::parse_with_params(
         "http://local.test/",
@@ -3857,7 +3983,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
             .unwrap(),
     )
     .unwrap();
-    let code_good = auth_post_v2["code"].as_str().unwrap_or_default().to_string();
+    let code_good = auth_post_v2["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     let good_form = reqwest::Url::parse_with_params(
         "http://local.test/",
         &[
@@ -3895,7 +4024,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
             .unwrap(),
     )
     .unwrap();
-    let cimd_bearer = tok_ok_v["access_token"].as_str().unwrap_or_default().to_string();
+    let cimd_bearer = tok_ok_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
 
     let mcp_cimd = app
         .clone()
@@ -4066,7 +4198,8 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         now,
     )
     .unwrap();
-    let suboxone_withheld = *snap_combo_mcp.completeness() == ChartCompleteness::PartialRecordWithheld
+    let suboxone_withheld = *snap_combo_mcp.completeness()
+        == ChartCompleteness::PartialRecordWithheld
         && !snap_combo_mcp
             .envelopes()
             .iter()
@@ -4211,8 +4344,16 @@ async fn run_gate9_v02_interop_and_expanded_safety(
                 .any(|f| f.rule_id == "DDI-QTC-PROLONGATION" && f.severity == SafetySeverity::Warn),
         &format!(
             "azith={:?}, ond={:?}",
-            r_azith.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>(),
-            r_ond.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>()
+            r_azith
+                .findings
+                .iter()
+                .map(|f| (&f.rule_id, f.severity))
+                .collect::<Vec<_>>(),
+            r_ond
+                .findings
+                .iter()
+                .map(|f| (&f.rule_id, f.severity))
+                .collect::<Vec<_>>()
         ),
     );
 
@@ -4250,7 +4391,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
     let chart_preg_cond = compile_chart(
         &authorize_snapshot(
             "p-preg-cond",
-            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
             &PolicyMode::FullClinician,
             preg_cond_envs,
             lex,
@@ -4334,7 +4478,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
     let chart_preg_hcg = compile_chart(
         &authorize_snapshot(
             "p-preg-hcg",
-            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
             &PolicyMode::FullClinician,
             preg_hcg_envs,
             lex,
@@ -4388,7 +4535,9 @@ async fn run_gate9_v02_interop_and_expanded_safety(
     );
 
     // 6. Pediatric Safety Guards (Contraindications, Missing Verified Weight & mg/kg/day Cap)
-    let ped_dob = (now - Duration::days(365 * 10)).format("%Y-%m-%d").to_string();
+    let ped_dob = (now - Duration::days(365 * 10))
+        .format("%Y-%m-%d")
+        .to_string();
     let ped_no_wt_envs = vec![
         StoredResourceEnvelope::new(
             "p-ped",
@@ -4404,7 +4553,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
     let chart_ped_nowt = compile_chart(
         &authorize_snapshot(
             "p-ped",
-            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
             &PolicyMode::FullClinician,
             ped_no_wt_envs.clone(),
             lex,
@@ -4486,7 +4638,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
     let chart_ped_wt = compile_chart(
         &authorize_snapshot(
             "p-ped",
-            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
             &PolicyMode::FullClinician,
             ped_wt_envs,
             lex,
@@ -4537,7 +4692,9 @@ async fn run_gate9_v02_interop_and_expanded_safety(
             2 => 68 + (i % 20) as i64,
             _ => 35 + (i % 30) as i64,
         };
-        let dob = (now - Duration::days(365 * age_years)).format("%Y-%m-%d").to_string();
+        let dob = (now - Duration::days(365 * age_years))
+            .format("%Y-%m-%d")
+            .to_string();
         let mut envs = vec![
             StoredResourceEnvelope::new(
                 &pid,
@@ -4646,7 +4803,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         let t0 = Instant::now();
         let snap1 = authorize_snapshot(
             &pid,
-            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
             &PolicyMode::FullClinician,
             envs.clone(),
             lex,
@@ -4660,7 +4820,10 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         envs.shuffle(&mut rng);
         let snap2 = authorize_snapshot(
             &pid,
-            ActorRole::Clinician { clinician_id: "dr".into(), display_name: "Dr".into() },
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
             &PolicyMode::FullClinician,
             envs,
             lex,
@@ -4678,6 +4841,778 @@ async fn run_gate9_v02_interop_and_expanded_safety(
         "500-patient synthetic stress corpus: 100% totality, 100% permutation invariance & p95 latency < 25ms",
         invariant_ok == 500 && p95_ms < 25.0,
         &format!("invariant_ok={}/500, p95_ms={:.3}", invariant_ok, p95_ms),
+    );
+
+    c
+}
+
+async fn run_gate10_v03_terminology_ccda_kms_bulk_stepup(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    println!(
+        "\n[Gate 10] v0.3 Terminology, Beers/Hepatic, C-CDA XML, KMS Rotation, Bulk & Step-Up"
+    );
+    let mut c = EvalCounter::new("Gate 10: v0.3 Terminology, C-CDA, KMS, Step-Up");
+
+    // 1. Versioned Terminology Manifest & Dynamic Overlay Pack
+    let base_manifest = lex.manifest();
+    let overlay_json = json!({
+        "pack_id": "nextehr-oncology-overlay",
+        "version": "2026.12",
+        "drugs": [{
+            "rxnorm": "999001",
+            "generic_name": "teratoximab",
+            "aliases": ["teratox"],
+            "classes": [],
+            "max_daily_dose_mg": 100.0,
+            "teratogenic_in_pregnancy": true,
+            "hepatic_contraindicated": true
+        }]
+    })
+    .to_string();
+    let overlay_lex = lex.with_overlay_json(&overlay_json).unwrap();
+    let overlay_manifest = overlay_lex.manifest();
+    let ov_envs = vec![
+        StoredResourceEnvelope::new(
+            "p-ov",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({ "resourceType": "Patient", "id": "p-ov", "gender": "female", "birthDate": "1992-01-01" }),
+        )
+        .unwrap(),
+        StoredResourceEnvelope::new(
+            "p-ov",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "Condition",
+                "id": "c-ov-preg",
+                "clinicalStatus": { "coding": [{ "code": "active" }] },
+                "code": { "text": "Pregnancy" }
+            }),
+        )
+        .unwrap(),
+    ];
+    let ov_chart = compile_chart(
+        &authorize_snapshot(
+            "p-ov",
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            ov_envs,
+            &overlay_lex,
+            now,
+        )
+        .unwrap(),
+        &overlay_lex,
+        now,
+    );
+    let r_ov = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Teratoximab 150 MG".into(),
+            rxnorm_code: Some("999001".into()),
+            dose_mg: Some(150.0),
+            daily_frequency: Some(1.0),
+            sig: "150mg QD".into(),
+        },
+        &ov_chart,
+        &overlay_lex,
+        now,
+    );
+    c.check(
+        "Terminology pack manifest SHA-256 deterministic, pinned on CompiledChart & dynamic overlay enforced",
+        base_manifest.dataset_sha256 != overlay_manifest.dataset_sha256
+            && ov_chart.terminology_sha256 == overlay_manifest.dataset_sha256
+            && overlay_manifest.drug_count == base_manifest.drug_count + 1
+            && r_ov.findings.iter().any(|f| f.rule_id == "COND-PREGNANCY-TERATOGEN" && f.severity == SafetySeverity::Block)
+            && r_ov.findings.iter().any(|f| f.rule_id == "DOSE-EXCEEDS-MAX" && f.severity == SafetySeverity::Block),
+        &format!(
+            "sha_changed={}, chart_pin={}, findings={:?}",
+            base_manifest.dataset_sha256 != overlay_manifest.dataset_sha256,
+            ov_chart.terminology_sha256 == overlay_manifest.dataset_sha256,
+            r_ov.findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        ),
+    );
+
+    // 2. AGS Beers Geriatric & Hepatic Impairment Safety Kernel
+    let ger_dob = (now - Duration::days(365 * 74))
+        .format("%Y-%m-%d")
+        .to_string();
+    let ger_base_envs = vec![
+        StoredResourceEnvelope::new(
+            "p-ger",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({ "resourceType": "Patient", "id": "p-ger", "birthDate": ger_dob }),
+        )
+        .unwrap(),
+    ];
+    let ger_chart = compile_chart(
+        &authorize_snapshot(
+            "p-ger",
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            ger_base_envs.clone(),
+            lex,
+            now,
+        )
+        .unwrap(),
+        lex,
+        now,
+    );
+    let r_beers_warn = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Diphenhydramine 25 MG".into(),
+            rxnorm_code: Some("3498".into()),
+            dose_mg: Some(25.0),
+            daily_frequency: Some(1.0),
+            sig: "25mg QHS".into(),
+        },
+        &ger_chart,
+        lex,
+        now,
+    );
+    let mut ger_delirium_envs = ger_base_envs;
+    ger_delirium_envs.push(
+        StoredResourceEnvelope::new(
+            "p-ger",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "Condition",
+                "id": "c-delirium",
+                "clinicalStatus": { "coding": [{ "code": "active" }] },
+                "code": { "text": "Acute delirium" }
+            }),
+        )
+        .unwrap(),
+    );
+    let ger_delirium_chart = compile_chart(
+        &authorize_snapshot(
+            "p-ger",
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            ger_delirium_envs,
+            lex,
+            now,
+        )
+        .unwrap(),
+        lex,
+        now,
+    );
+    let r_beers_block = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Diphenhydramine 25 MG".into(),
+            rxnorm_code: Some("3498".into()),
+            dose_mg: Some(25.0),
+            daily_frequency: Some(1.0),
+            sig: "25mg QHS".into(),
+        },
+        &ger_delirium_chart,
+        lex,
+        now,
+    );
+    let hep_envs = vec![
+        StoredResourceEnvelope::new(
+            "p-hep",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({ "resourceType": "Patient", "id": "p-hep", "birthDate": "1970-05-05" }),
+        )
+        .unwrap(),
+        StoredResourceEnvelope::new(
+            "p-hep",
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            json!({
+                "resourceType": "Observation",
+                "id": "obs-alt",
+                "status": "final",
+                "code": { "coding": [{ "system": "http://loinc.org", "code": "1742-6", "display": "ALT" }] },
+                "valueQuantity": { "value": 180.0, "unit": "U/L" },
+                "effectiveDateTime": now.to_rfc3339()
+            }),
+        )
+        .unwrap(),
+    ];
+    let hep_chart = compile_chart(
+        &authorize_snapshot(
+            "p-hep",
+            ActorRole::Clinician {
+                clinician_id: "dr".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            hep_envs,
+            lex,
+            now,
+        )
+        .unwrap(),
+        lex,
+        now,
+    );
+    let r_hep_apap = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Acetaminophen 1000 MG".into(),
+            rxnorm_code: Some("161".into()),
+            dose_mg: Some(1000.0),
+            daily_frequency: Some(3.0),
+            sig: "1000mg TID".into(),
+        },
+        &hep_chart,
+        lex,
+        now,
+    );
+    let r_hep_mtx = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Methotrexate".into(),
+            rxnorm_code: Some("6851".into()),
+            dose_mg: Some(15.0),
+            daily_frequency: Some(1.0 / 7.0),
+            sig: "15mg weekly".into(),
+        },
+        &hep_chart,
+        lex,
+        now,
+    );
+    c.check(
+        "AGS Beers geriatric (Warn -> Block with delirium) & hepatic impairment (APAP >2g & Methotrexate Block)",
+        r_beers_warn.findings.iter().any(|f| f.rule_id == "GERIATRIC-BEERS-HIGH-RISK" && f.severity == SafetySeverity::Warn)
+            && r_beers_block.findings.iter().any(|f| f.rule_id == "GERIATRIC-BEERS-HIGH-RISK" && f.severity == SafetySeverity::Block)
+            && hep_chart.safety_banner.hepatic_impairment_indicator
+            && r_hep_apap.findings.iter().any(|f| f.rule_id == "DOSE-HEPATIC-ACETAMINOPHEN" && f.severity == SafetySeverity::Block)
+            && r_hep_mtx.findings.iter().any(|f| f.rule_id == "HEPATIC-CONTRAINDICATION" && f.severity == SafetySeverity::Block),
+        &format!(
+            "beers_w={:?}, beers_b={:?}, hep_ind={}, apap={:?}, mtx={:?}",
+            r_beers_warn.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>(),
+            r_beers_block.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>(),
+            hep_chart.safety_banner.hepatic_impairment_indicator,
+            r_hep_apap.findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>(),
+            r_hep_mtx.findings.iter().map(|f| &f.rule_id).collect::<Vec<_>>()
+        ),
+    );
+
+    // 3. C-CDA R2.1 XML Import & XXE Rejection
+    let store = SqliteFhirStore::open_in_memory(b"gate10-store-key-32bytes-0000001").unwrap();
+    seed_synthetic_patients(&store, now).unwrap();
+    let app = build_router(AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    ));
+    let clin_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/clinician/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "clinician_id": "clinician-demo-1", "passcode": "4829" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let clin_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(clin_login.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let clin_jwt = clin_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let xxe_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/patients/p-ccda-1/import-ccda")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::from(
+                    json!({
+                        "xml": r#"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><ClinicalDocument>&xxe;</ClinicalDocument>"#
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let valid_ccda = r#"
+    <ClinicalDocument xmlns="urn:hl7-org:v3">
+      <recordTarget><patientRole><patient>
+        <name><given>Clara</given><family>Oswald</family></name>
+        <administrativeGenderCode code="F"/>
+        <birthTime value="19650821"/>
+      </patient></patientRole></recordTarget>
+      <component><structuredBody>
+        <component><section><code code="48765-2" codeSystem="2.16.840.1.113883.6.1"/>
+          <entry><act><entryRelationship><observation><participant><participantRole><playingEntity>
+            <code code="7980" displayName="Penicillin" codeSystem="2.16.840.1.113883.6.88"/>
+          </playingEntity></participantRole></participant></observation></entryRelationship></act></entry>
+        </section></component>
+        <component><section><code code="10160-0" codeSystem="2.16.840.1.113883.6.1"/>
+          <entry><substanceAdministration><statusCode code="active"/><doseQuantity value="5" unit="mg"/>
+            <consumable><manufacturedProduct><manufacturedMaterial>
+              <code code="11289" displayName="Warfarin" codeSystem="2.16.840.1.113883.6.88"/>
+            </manufacturedMaterial></manufacturedProduct></consumable>
+          </substanceAdministration></entry>
+        </section></component>
+        <component><section><code code="11450-4" codeSystem="2.16.840.1.113883.6.1"/>
+          <entry><act><entryRelationship><observation>
+            <value code="709044004" displayName="Chronic kidney disease" codeSystem="2.16.840.1.113883.6.96"/>
+          </observation></entryRelationship></act></entry>
+        </section></component>
+        <component><section><code code="30954-2" codeSystem="2.16.840.1.113883.6.1"/>
+          <entry><organizer><component><observation>
+            <code code="2160-0" displayName="Creatinine" codeSystem="2.16.840.1.113883.6.1"/>
+            <effectiveTime value="20261201100000"/>
+            <value value="1.8" unit="mg/dL"/>
+          </observation></component></organizer></entry>
+        </section></component>
+      </structuredBody></component>
+    </ClinicalDocument>"#;
+    let ccda_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/patients/p-ccda-1/import-ccda")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::from(json!({ "xml": valid_ccda }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ccda_status = ccda_resp.status();
+    let ccda_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ccda_resp.into_body(), 32768)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ccda_chart_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/patients/p-ccda-1/chart")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ccda_chart_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ccda_chart_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    c.check(
+        "C-CDA R2.1 XML: rejects XXE <!DOCTYPE>/<!ENTITY> (400) & imports Patient/Allergy/Med/Condition/Lab into chart",
+        xxe_resp.status() == StatusCode::BAD_REQUEST
+            && ccda_status == StatusCode::OK
+            && ccda_v["imported_count"].as_u64().unwrap_or(0) >= 5
+            && ccda_chart_v["chart"]["safety_banner"]["patient_name"] == "Clara Oswald"
+            && ccda_chart_v["chart"]["active_medications"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+        &format!(
+            "xxe={}, ccda_status={}, count={}, name={}",
+            xxe_resp.status(),
+            ccda_status,
+            ccda_v["imported_count"],
+            ccda_chart_v["chart"]["safety_banner"]["patient_name"]
+        ),
+    );
+
+    // 4. Zero-Downtime KeyProvider KEK Rotation
+    let rot_store = SqliteFhirStore::open_with_kek(
+        None,
+        b"rot-audit-key-32bytes-0000000001",
+        b"old-kek-secret-32bytes-000000001",
+    )
+    .unwrap();
+    seed_synthetic_patients(&rot_store, now).unwrap();
+    let initial_kid = rot_store.active_kek_id();
+    let new_kp = Arc::new(VersionedLocalKeyProvider::new(
+        "local-kek-v2",
+        b"new-kek-secret-32bytes-000000002",
+    ));
+    let rotated_cnt = rot_store.rotate_master_kek(new_kp, now).unwrap();
+    let post_rot_kid = rot_store.active_kek_id();
+    let envs_after_rot = rot_store.fetch_patient_envelopes(MARIA_ID).await.unwrap();
+    let chain_after_rot = rot_store.verify_audit_chain();
+    c.check(
+        "Zero-downtime KeyProvider KEK rotation: re-wraps DEKs (local-kek-v1 -> local-kek-v2), reads decrypt & HMAC chain stays valid",
+        initial_kid == "local-kek-v1"
+            && post_rot_kid == "local-kek-v2"
+            && rotated_cnt >= 2
+            && !envs_after_rot.is_empty()
+            && chain_after_rot.is_ok(),
+        &format!(
+            "init={}, post={}, rotated={}, envs={}, chain={:?}",
+            initial_kid, post_rot_kid, rotated_cnt, envs_after_rot.len(), chain_after_rot
+        ),
+    );
+
+    // 5. SMART Backend JWKS, Security Posture & Bulk FHIR NDJSON Import
+    let jwks_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/.well-known/jwks.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let jwks_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(jwks_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let posture_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/system/security-posture")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let posture_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(posture_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ndjson_payload = [
+        json!({ "resourceType": "Patient", "id": "bulk-p1", "name": [{ "text": "Bulk One" }], "birthDate": "1975-01-01" }).to_string(),
+        json!({ "resourceType": "Condition", "id": "bulk-c1", "subject": { "reference": "Patient/bulk-p1" }, "clinicalStatus": { "coding": [{ "code": "active" }] }, "code": { "text": "Hypertension" } }).to_string(),
+        json!({ "resourceType": "Patient", "id": "bulk-p2", "name": [{ "text": "Bulk Two" }], "birthDate": "1982-02-02" }).to_string(),
+    ]
+    .join("\n");
+    let bulk_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/fhir/bulk/import-ndjson")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::from(json!({ "ndjson": ndjson_payload }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bulk_status = bulk_resp.status();
+    let bulk_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bulk_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let b1 = store
+        .fetch_patient_envelopes("bulk-p1")
+        .await
+        .unwrap_or_default();
+    let b2 = store
+        .fetch_patient_envelopes("bulk-p2")
+        .await
+        .unwrap_or_default();
+    c.check(
+        "JWKS, Security Posture & Bulk FHIR NDJSON import: exposes ES256 JWKS, reports posture & ingests multi-patient NDJSON",
+        jwks_v["keys"][0]["alg"] == "ES256"
+            && posture_v["audit_chain_valid"] == true
+            && posture_v["terminology_manifest"]["dataset_sha256"] == lex.manifest().dataset_sha256
+            && bulk_status == StatusCode::OK
+            && bulk_v["imported_count"] == 3
+            && bulk_v["patient_count"] == 2
+            && b1.len() == 2
+            && b2.len() == 1,
+        &format!(
+            "jwks_alg={}, posture_valid={}, bulk_status={}, bulk={}, b1={}, b2={}",
+            jwks_v["keys"][0]["alg"],
+            posture_v["audit_chain_valid"],
+            bulk_status,
+            bulk_v,
+            b1.len(),
+            b2.len()
+        ),
+    );
+
+    // 6. Cryptographic Step-Up Override Challenge-Response in DataClass::LivePhi
+    let live_store = SqliteFhirStore::open_with_kek(
+        None,
+        b"gate10-live-phi-audit-hmac-32byt",
+        b"gate10-live-phi-master-kek-32byt",
+    )
+    .unwrap();
+    seed_synthetic_patients(&live_store, now).unwrap();
+    live_store.seed_demo_accounts(now).unwrap();
+    let mut live_state = AppState::with_defaults(
+        live_store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::LivePhi,
+    );
+    live_state.jwt_secret = b"gate10-live-phi-jwt-secret-key-32b".to_vec();
+    let live_app = build_router(live_state);
+
+    let live_clin_login = live_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/clinician/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "clinician_id": "clinician-demo-1", "passcode": "4829" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let live_clin_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(live_clin_login.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let live_clin_jwt = live_clin_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let create_block_prop = |uri_jwt: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/clinician/proposals")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", uri_jwt))
+            .body(Body::from(
+                json!({
+                    "patient_id": MARIA_ID,
+                    "kind": {
+                        "kind": "pended_draft_order",
+                        "medication_name": "Amoxicillin 500 MG",
+                        "rxnorm_code": "723",
+                        "dose_mg": 500.0,
+                        "daily_frequency": 3.0,
+                        "sig": "500mg PO TID",
+                        "fhir_status": "draft",
+                        "transmitted_to_pharmacy": false
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+    let bp1_resp = live_app
+        .clone()
+        .oneshot(create_block_prop(&live_clin_jwt))
+        .await
+        .unwrap();
+    let bp1_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bp1_resp.into_body(), 32768)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let bp1_id = bp1_v["proposal_id"].as_str().unwrap().to_string();
+    let bp1_sha = bp1_v["payload_sha256"].as_str().unwrap().to_string();
+
+    let sign_no_stepup = live_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/clinician/proposals/{}/sign", bp1_id))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", live_clin_jwt))
+                .body(Body::from(
+                    json!({
+                        "sign_off": {
+                            "confirmed_payload_sha256": bp1_sha,
+                            "ack_warnings_or_indeterminate": true,
+                            "override_rationale": "clinical_benefit_outweighs_risk",
+                            "override_comment": "Attending supervised."
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let ch_resp = live_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/step-up/challenge")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", live_clin_jwt))
+                .body(Body::from(json!({ "proposal_id": bp1_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ch_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ch_id = ch_v["challenge_id"].as_str().unwrap().to_string();
+    let ch_nonce = ch_v["nonce"].as_str().unwrap().to_string();
+
+    let ver_resp = live_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/step-up/verify")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", live_clin_jwt))
+                .body(Body::from(
+                    json!({
+                        "challenge_id": ch_id,
+                        "nonce": ch_nonce,
+                        "passcode": "4829"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ver_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ver_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let step_up_tok = ver_v["step_up_token"].as_str().unwrap().to_string();
+
+    let sign_with_stepup = live_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/clinician/proposals/{}/sign", bp1_id))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", live_clin_jwt))
+                .body(Body::from(
+                    json!({
+                        "step_up_token": step_up_tok,
+                        "sign_off": {
+                            "confirmed_payload_sha256": bp1_sha,
+                            "ack_warnings_or_indeterminate": true,
+                            "override_rationale": "clinical_benefit_outweighs_risk",
+                            "override_comment": "Attending supervised."
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Replaying the consumed step_up_token on a second proposal must fail with 403 Forbidden
+    let bp2_resp = live_app
+        .clone()
+        .oneshot(create_block_prop(&live_clin_jwt))
+        .await
+        .unwrap();
+    let bp2_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bp2_resp.into_body(), 32768)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let bp2_id = bp2_v["proposal_id"].as_str().unwrap().to_string();
+    let bp2_sha = bp2_v["payload_sha256"].as_str().unwrap().to_string();
+    let sign_replay = live_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/clinician/proposals/{}/sign", bp2_id))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", live_clin_jwt))
+                .body(Body::from(
+                    json!({
+                        "step_up_token": step_up_tok,
+                        "sign_off": {
+                            "confirmed_payload_sha256": bp2_sha,
+                            "ack_warnings_or_indeterminate": true,
+                            "override_rationale": "clinical_benefit_outweighs_risk",
+                            "override_comment": "Replay check."
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    c.check(
+        "Cryptographic step-up Block override (live_phi): rejects missing token (403), accepts valid challenge token (200), blocks replay (403)",
+        sign_no_stepup.status() == StatusCode::FORBIDDEN
+            && sign_with_stepup.status() == StatusCode::OK
+            && sign_replay.status() == StatusCode::FORBIDDEN,
+        &format!(
+            "no_stepup={}, with_stepup={}, replay={}",
+            sign_no_stepup.status(),
+            sign_with_stepup.status(),
+            sign_replay.status()
+        ),
     );
 
     c

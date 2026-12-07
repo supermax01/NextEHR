@@ -1,4 +1,6 @@
-use crate::consent::{AuthorizedSnapshot, ChartCompleteness, DisclosureNotice, extract_code_and_text};
+use crate::consent::{
+    AuthorizedSnapshot, ChartCompleteness, DisclosureNotice, extract_code_and_text,
+};
 use crate::fhir::{QuarantineReason, StoredResourceEnvelope, sha256_hex};
 use crate::lexicon::{
     AnalyteKind, BiologicalSex, ClinicalLexicon, calc_crcl_cockcroft_gault, calc_egfr_ckd_epi_2021,
@@ -124,6 +126,8 @@ pub struct SafetyBanner {
     pub verified_scr_mg_dl: Option<f64>,
     #[serde(default)]
     pub pregnancy_indicator: bool,
+    #[serde(default)]
+    pub hepatic_impairment_indicator: bool,
     pub completeness: ChartCompleteness,
 }
 
@@ -144,6 +148,8 @@ pub struct CompiledChart {
     pub unprocessed_quarantine: Vec<QuarantinedResource>,
     /// Canonical SHA-256 digest of all safety-relevant resources in this chart snapshot.
     pub safety_readset_sha256: String,
+    #[serde(default)]
+    pub terminology_sha256: String,
 }
 
 /// Shared deterministic read-set digest across all non-quarantined safety-relevant envelopes.
@@ -393,7 +399,10 @@ pub fn compile_chart(
                     .and_then(|r| r.get("manifestation"))
                     .and_then(|m| m.as_array())
                     .and_then(|a| a.first())
-                    .and_then(|m| m.get("text").or_else(|| m.get("coding")?.get(0)?.get("display")))
+                    .and_then(|m| {
+                        m.get("text")
+                            .or_else(|| m.get("coding")?.get(0)?.get("display"))
+                    })
                     .and_then(|s| s.as_str())
                     .map(|s| s.to_string());
 
@@ -447,7 +456,13 @@ pub fn compile_chart(
 
                 let target_map = if matches!(
                     status.as_str(),
-                    "stopped" | "cancelled" | "completed" | "inactive" | "draft" | "not-taken" | "unknown"
+                    "stopped"
+                        | "cancelled"
+                        | "completed"
+                        | "inactive"
+                        | "draft"
+                        | "not-taken"
+                        | "unknown"
                 ) {
                     &mut stopped_med_groups
                 } else {
@@ -533,7 +548,10 @@ pub fn compile_chart(
                     .and_then(|s| s.as_str())
                     .unwrap_or("final")
                     .to_lowercase();
-                if matches!(obs_status.as_str(), "preliminary" | "cancelled" | "registered") {
+                if matches!(
+                    obs_status.as_str(),
+                    "preliminary" | "cancelled" | "registered"
+                ) {
                     quarantine.push(QuarantinedResource {
                         resource_type: env.resource_type.clone(),
                         resource_id: env.resource_id.clone(),
@@ -836,10 +854,13 @@ pub fn compile_chart(
         (None, _, Some(calc_val)) => Some(calc_val),
         _ => None,
     };
-    let verified_crcl = match (verified_scr_mg_dl, age_years, verified_weight_kg, biological_sex) {
-        (Some(scr), Some(age), Some(wt), Some(sex)) => {
-            calc_crcl_cockcroft_gault(scr, age, wt, sex)
-        }
+    let verified_crcl = match (
+        verified_scr_mg_dl,
+        age_years,
+        verified_weight_kg,
+        biological_sex,
+    ) {
+        (Some(scr), Some(age), Some(wt), Some(sex)) => calc_crcl_cockcroft_gault(scr, age, wt, sex),
         _ => None,
     };
 
@@ -876,8 +897,7 @@ pub fn compile_chart(
     readset_entries.sort();
     let safety_readset_sha256 = sha256_hex(readset_entries.join("\n").as_bytes());
 
-    let mut active_medications: Vec<CompiledMedication> =
-        active_med_groups.into_values().collect();
+    let mut active_medications: Vec<CompiledMedication> = active_med_groups.into_values().collect();
     active_medications.sort_by(|a, b| a.medication_name.cmp(&b.medication_name));
     let mut stopped_medications: Vec<CompiledMedication> =
         stopped_med_groups.into_values().collect();
@@ -903,6 +923,31 @@ pub fn compile_chart(
                     && pt.value > 5.0)
         });
     let pregnancy_indicator = active_pregnancy_condition || positive_hcg_lab;
+    let active_hepatic_condition = conditions.iter().any(|c| {
+        if c.clinical_status != "active" {
+            return false;
+        }
+        let low = c.display.to_lowercase();
+        low.contains("cirrhosis")
+            || low.contains("hepatic failure")
+            || low.contains("liver failure")
+            || low.contains("child-pugh")
+            || low.contains("decompensated liver")
+    });
+    let elevated_hepatic_lab = lab_trends.iter().any(|t| {
+        let threshold = match t.kind {
+            AnalyteKind::Alt | AnalyteKind::Ast => 120.0,
+            AnalyteKind::Bilirubin => 2.0,
+            _ => return false,
+        };
+        t.points
+            .iter()
+            .rev()
+            .find(|p| p.trust_tier.is_clinician_verified() && is_fresh(p))
+            .is_some_and(|p| p.value > threshold)
+    });
+    let hepatic_impairment_indicator = active_hepatic_condition || elevated_hepatic_lab;
+    let terminology_sha256 = lexicon.manifest().dataset_sha256;
     encounters.sort_by(|a, b| a.period_start.cmp(&b.period_start).then(a.id.cmp(&b.id)));
     documents.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     allergies.sort_by(|a, b| {
@@ -933,6 +978,7 @@ pub fn compile_chart(
             verified_weight_kg,
             verified_scr_mg_dl,
             pregnancy_indicator,
+            hepatic_impairment_indicator,
             completeness,
         },
         active_medications,
@@ -944,6 +990,7 @@ pub fn compile_chart(
         contradiction_flags: contradictions,
         unprocessed_quarantine: quarantine,
         safety_readset_sha256,
+        terminology_sha256,
     }
 }
 
@@ -1220,7 +1267,10 @@ mod tests {
 
         let c_a = compile_chart(&snap_a, &lex, now);
         let c_b = compile_chart(&snap_b, &lex, now);
-        assert_eq!(serde_json::to_string(&c_a).unwrap(), serde_json::to_string(&c_b).unwrap());
+        assert_eq!(
+            serde_json::to_string(&c_a).unwrap(),
+            serde_json::to_string(&c_b).unwrap()
+        );
         assert_eq!(c_a.safety_readset_sha256, c_b.safety_readset_sha256);
     }
 }

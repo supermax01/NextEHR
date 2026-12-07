@@ -1,4 +1,4 @@
-use crate::fhir::SensitivityTag;
+use crate::fhir::{SensitivityTag, sha256_hex};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,6 +52,9 @@ pub enum DrugClass {
     AnticonvulsantTeratogen,
     Retinoid,
     BetaLactamaseInhibitor,
+    FirstGenAntihistamine,
+    TricyclicAntidepressant,
+    ZDrugHypnotic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +106,8 @@ pub struct DrugEntry {
     pub teratogenic_in_pregnancy: bool,
     pub pediatric_min_age_years: Option<f64>,
     pub pediatric_max_mg_per_kg_day: Option<f64>,
+    pub beers_geriatric_avoid: Option<&'static str>,
+    pub hepatic_contraindicated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +132,9 @@ pub enum AnalyteKind {
     DiastolicBp,
     HivViralLoad,
     BetaHcg,
+    Alt,
+    Ast,
+    Bilirubin,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,11 +150,62 @@ pub struct LoincAnalyte {
     pub inferred_sensitivity: Option<SensitivityTag>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminologyManifest {
+    pub pack_id: String,
+    pub version: String,
+    pub dataset_sha256: String,
+    pub drug_count: usize,
+    pub combo_count: usize,
+    pub analyte_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalDrugOverlay {
+    pub rxnorm: String,
+    pub generic_name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub classes: Vec<DrugClass>,
+    #[serde(default)]
+    pub max_daily_dose_mg: Option<f64>,
+    #[serde(default)]
+    pub high_interaction_risk: bool,
+    #[serde(default = "default_qtc_none")]
+    pub qtc_risk: QtcRisk,
+    #[serde(default)]
+    pub teratogenic_in_pregnancy: bool,
+    #[serde(default)]
+    pub hepatic_contraindicated: bool,
+    #[serde(default)]
+    pub beers_geriatric_avoid: Option<String>,
+    #[serde(default)]
+    pub pediatric_min_age_years: Option<f64>,
+    #[serde(default)]
+    pub pediatric_max_mg_per_kg_day: Option<f64>,
+}
+
+fn default_qtc_none() -> QtcRisk {
+    QtcRisk::None
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalTerminologyPack {
+    pub pack_id: String,
+    pub version: String,
+    #[serde(default)]
+    pub drugs: Vec<ExternalDrugOverlay>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClinicalLexicon {
     pub drugs: &'static [DrugEntry],
     pub combos: &'static [ComboProduct],
     pub analytes: &'static [LoincAnalyte],
+    pub overlay_pack_id: String,
+    pub overlay_version: String,
+    pub overlay_drugs: Vec<ExternalDrugOverlay>,
 }
 
 impl Default for ClinicalLexicon {
@@ -155,11 +214,98 @@ impl Default for ClinicalLexicon {
             drugs: DRUG_TABLE,
             combos: COMBO_TABLE,
             analytes: LOINC_TABLE,
+            overlay_pack_id: "nextehr-builtin-core".to_string(),
+            overlay_version: env!("CARGO_PKG_VERSION").to_string(),
+            overlay_drugs: Vec::new(),
         }
     }
 }
 
 impl ClinicalLexicon {
+    pub fn manifest(&self) -> TerminologyManifest {
+        let mut digest_input = format!(
+            "{}|{}|{}|{}|{}\n",
+            self.overlay_pack_id,
+            self.overlay_version,
+            self.drugs.len(),
+            self.combos.len(),
+            self.analytes.len()
+        );
+        for d in self.drugs {
+            digest_input.push_str(d.rxnorm);
+            digest_input.push(':');
+            digest_input.push_str(d.generic_name);
+            digest_input.push(';');
+        }
+        for c in self.combos {
+            for code in c.rxnorm_codes {
+                digest_input.push_str(code);
+                digest_input.push(',');
+            }
+            digest_input.push(';');
+        }
+        for a in self.analytes {
+            digest_input.push_str(a.loinc);
+            digest_input.push(';');
+        }
+        if !self.overlay_drugs.is_empty()
+            && let Ok(overlay_json) = serde_json::to_string(&self.overlay_drugs)
+        {
+            digest_input.push_str(&overlay_json);
+        }
+        TerminologyManifest {
+            pack_id: self.overlay_pack_id.clone(),
+            version: self.overlay_version.clone(),
+            dataset_sha256: sha256_hex(digest_input.as_bytes()),
+            drug_count: self.drugs.len() + self.overlay_drugs.len(),
+            combo_count: self.combos.len(),
+            analyte_count: self.analytes.len(),
+        }
+    }
+
+    pub fn with_overlay_json(&self, json: &str) -> Result<Self, String> {
+        let pack: ExternalTerminologyPack = serde_json::from_str(json)
+            .map_err(|e| format!("Invalid terminology pack JSON: {}", e))?;
+        if pack.pack_id.trim().is_empty() || pack.version.trim().is_empty() {
+            return Err("Terminology pack must include non-empty pack_id and version".to_string());
+        }
+        if pack.drugs.len() > 5000 {
+            return Err("Terminology pack exceeds 5000 overlay entries".to_string());
+        }
+        for d in &pack.drugs {
+            if d.rxnorm.trim().is_empty() || d.generic_name.trim().is_empty() {
+                return Err("Every overlay drug requires rxnorm and generic_name".to_string());
+            }
+        }
+        let mut next = self.clone();
+        next.overlay_pack_id = pack.pack_id;
+        next.overlay_version = pack.version;
+        next.overlay_drugs = pack.drugs;
+        Ok(next)
+    }
+
+    pub fn lookup_overlay_drug(
+        &self,
+        rxnorm: Option<&str>,
+        text: &str,
+    ) -> Option<&ExternalDrugOverlay> {
+        if let Some(code) = rxnorm {
+            let trimmed = code.trim();
+            if !trimmed.is_empty()
+                && let Some(entry) = self.overlay_drugs.iter().find(|d| d.rxnorm == trimmed)
+            {
+                return Some(entry);
+            }
+        }
+        let lower = text.to_lowercase();
+        self.overlay_drugs.iter().find(|d| {
+            Self::matches_term(&lower, &d.generic_name.to_lowercase())
+                || d.aliases
+                    .iter()
+                    .any(|a| Self::matches_term(&lower, &a.to_lowercase()))
+        })
+    }
+
     pub fn matches_term(haystack_lower: &str, needle_lower: &str) -> bool {
         if needle_lower.is_empty() {
             return false;
@@ -204,9 +350,11 @@ impl ClinicalLexicon {
             }
         }
         let lower = text.to_lowercase();
-        self.combos
-            .iter()
-            .find(|c| c.aliases.iter().any(|alias| Self::matches_term(&lower, alias)))
+        self.combos.iter().find(|c| {
+            c.aliases
+                .iter()
+                .any(|alias| Self::matches_term(&lower, alias))
+        })
     }
 
     /// Resolves single or multi-ingredient (SCD/SBD/MIN) medication products into individual
@@ -238,7 +386,9 @@ impl ClinicalLexicon {
         let lower = text.to_lowercase();
         if let Some(single) = self.drugs.iter().find(|d| {
             Self::matches_term(&lower, d.generic_name)
-                || d.aliases.iter().any(|alias| Self::matches_term(&lower, alias))
+                || d.aliases
+                    .iter()
+                    .any(|alias| Self::matches_term(&lower, alias))
         }) {
             return vec![single];
         }
@@ -262,7 +412,9 @@ impl ClinicalLexicon {
             .filter_map(|d| {
                 let tag = d.inferred_sensitivity?;
                 if Self::matches_term(&lower, d.generic_name)
-                    || d.aliases.iter().any(|alias| Self::matches_term(&lower, alias))
+                    || d.aliases
+                        .iter()
+                        .any(|alias| Self::matches_term(&lower, alias))
                 {
                     Some(tag)
                 } else {
@@ -428,6 +580,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "723",
@@ -446,6 +600,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: Some(90.0),
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "733",
@@ -464,11 +620,17 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "8339",
         generic_name: "piperacillin",
-        aliases: &["zosyn", "piperacillin-tazobactam", "piperacillin tazobactam"],
+        aliases: &[
+            "zosyn",
+            "piperacillin-tazobactam",
+            "piperacillin tazobactam",
+        ],
         classes: &[DrugClass::Penicillin],
         beta_lactam_r1: Some(BetaLactamR1Group::UreidoPenicillinR1),
         max_daily_dose_mg: Some(18000.0),
@@ -482,6 +644,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "2231",
@@ -500,6 +664,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "2193",
@@ -515,6 +681,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "18631",
@@ -530,6 +698,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "11289",
@@ -545,6 +715,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "1364430",
@@ -563,6 +735,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "1114195",
@@ -581,6 +755,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "5640",
@@ -599,6 +775,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "Chronic oral NSAID increases GI bleed, AKI, and heart failure risk in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "7258",
@@ -617,6 +797,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "Chronic oral NSAID increases GI bleed, AKI, and heart failure risk in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "35827",
@@ -635,6 +819,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "Ketorolac carries severe GI bleed/AKI risk in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "1191",
@@ -650,6 +838,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: Some(18.0),
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "6809",
@@ -668,6 +858,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "29046",
@@ -686,6 +878,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "52175",
@@ -701,6 +895,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "1656340",
@@ -719,6 +915,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "69749",
@@ -737,6 +935,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "9997",
@@ -755,6 +955,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "8591",
@@ -773,11 +975,19 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "10831",
         generic_name: "sulfamethoxazole-trimethoprim",
-        aliases: &["bactrim", "septra", "tmp-smx", "sulfamethoxazole", "sulfonamides"],
+        aliases: &[
+            "bactrim",
+            "septra",
+            "tmp-smx",
+            "sulfamethoxazole",
+            "sulfonamides",
+        ],
         classes: &[DrugClass::SulfonamideAntibiotic],
         beta_lactam_r1: None,
         max_daily_dose_mg: Some(3200.0),
@@ -791,6 +1001,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "36437",
@@ -806,6 +1018,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "10689",
@@ -824,6 +1038,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: Some(12.0),
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "8123",
@@ -839,6 +1055,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "25480",
@@ -857,6 +1075,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "11124",
@@ -875,6 +1095,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "1819",
@@ -890,6 +1112,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "7804",
@@ -908,6 +1132,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "476556",
@@ -926,6 +1152,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "6918",
@@ -941,6 +1169,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "83367",
@@ -956,6 +1186,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: true,
     },
     DrugEntry {
         rxnorm: "1545653",
@@ -974,6 +1206,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "2551",
@@ -992,6 +1226,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: Some(18.0),
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "82122",
@@ -1010,6 +1246,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: Some(18.0),
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "21212",
@@ -1028,6 +1266,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "4413",
@@ -1046,6 +1286,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "3407",
@@ -1064,6 +1306,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "703",
@@ -1079,6 +1323,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "6448",
@@ -1097,6 +1343,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "1037042",
@@ -1115,6 +1363,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "4815",
@@ -1133,6 +1383,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "High risk of severe prolonged hypoglycemia in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "4821",
@@ -1148,6 +1402,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "6470",
@@ -1163,6 +1419,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "Benzodiazepine increases cognitive impairment, delirium, falls, and fractures in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "596",
@@ -1178,6 +1438,10 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "Benzodiazepine increases cognitive impairment, delirium, falls, and fractures in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "7052",
@@ -1196,6 +1460,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "3423",
@@ -1214,6 +1480,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "519",
@@ -1232,6 +1500,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "1256",
@@ -1250,6 +1520,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "6851",
@@ -1268,6 +1540,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: true,
     },
     DrugEntry {
         rxnorm: "4603",
@@ -1283,6 +1557,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "5487",
@@ -1301,6 +1577,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "17767",
@@ -1316,6 +1594,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "32968",
@@ -1331,6 +1611,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "7646",
@@ -1346,6 +1628,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "8787",
@@ -1361,6 +1645,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "274783",
@@ -1376,6 +1662,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "6813",
@@ -1391,6 +1679,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "7243",
@@ -1406,6 +1696,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "51272",
@@ -1421,6 +1713,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "161",
@@ -1436,6 +1730,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: Some(75.0),
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "5093",
@@ -1451,6 +1747,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "26225",
@@ -1466,6 +1764,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "321988",
@@ -1481,6 +1781,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "2556",
@@ -1496,6 +1798,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "11118",
@@ -1511,6 +1815,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: true,
     },
     DrugEntry {
         rxnorm: "6064",
@@ -1526,6 +1832,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: Some(12.0),
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: true,
     },
     DrugEntry {
         rxnorm: "2670",
@@ -1544,6 +1852,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: Some(12.0),
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "5489",
@@ -1559,6 +1869,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "10829",
@@ -1577,6 +1889,8 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: true,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
     },
     DrugEntry {
         rxnorm: "48203",
@@ -1592,6 +1906,84 @@ static DRUG_TABLE: &[DrugEntry] = &[
         teratogenic_in_pregnancy: false,
         pediatric_min_age_years: None,
         pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: false,
+    },
+    DrugEntry {
+        rxnorm: "3498",
+        generic_name: "diphenhydramine",
+        aliases: &["benadryl"],
+        classes: &[DrugClass::FirstGenAntihistamine],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(300.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "Strong anticholinergic; high delirium and fall risk in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: false,
+    },
+    DrugEntry {
+        rxnorm: "704",
+        generic_name: "amitriptyline",
+        aliases: &["elavil"],
+        classes: &[DrugClass::TricyclicAntidepressant],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(150.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::Conditional,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "Strong anticholinergic and orthostatic hypotension risk in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: false,
+    },
+    DrugEntry {
+        rxnorm: "39993",
+        generic_name: "zolpidem",
+        aliases: &["ambien"],
+        classes: &[DrugClass::ZDrugHypnotic],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(10.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "Non-benzodiazepine hypnotic increases delirium, falls, and fractures in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: false,
+    },
+    DrugEntry {
+        rxnorm: "3322",
+        generic_name: "diazepam",
+        aliases: &["valium"],
+        classes: &[DrugClass::Benzodiazepine],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(40.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: Some(SensitivityTag::BehavioralHealth),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: Some(
+            "Long-acting benzodiazepine increases sedation, delirium, and fall risk in adults >= 65y (AGS Beers)",
+        ),
+        hepatic_contraindicated: true,
     },
 ];
 
@@ -1655,7 +2047,11 @@ static COMBO_TABLE: &[ComboProduct] = &[
     },
     ComboProduct {
         rxnorm_codes: &["312440", "1659131"],
-        aliases: &["zosyn", "piperacillin-tazobactam", "piperacillin tazobactam"],
+        aliases: &[
+            "zosyn",
+            "piperacillin-tazobactam",
+            "piperacillin tazobactam",
+        ],
         ingredient_rxnorms: &["8339"],
         acetaminophen_mg_per_unit: None,
     },
@@ -1802,6 +2198,36 @@ static LOINC_TABLE: &[LoincAnalyte] = &[
         ref_low: None,
         ref_high: None,
         inferred_sensitivity: Some(SensitivityTag::ReproductiveHealth),
+    },
+    LoincAnalyte {
+        loinc: "1742-6",
+        display: "Alanine aminotransferase (ALT)",
+        kind: AnalyteKind::Alt,
+        canonical_unit: "U/L",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(7.0),
+        ref_high: Some(40.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "1920-8",
+        display: "Aspartate aminotransferase (AST)",
+        kind: AnalyteKind::Ast,
+        canonical_unit: "U/L",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(8.0),
+        ref_high: Some(40.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "1975-2",
+        display: "Total Bilirubin",
+        kind: AnalyteKind::Bilirubin,
+        canonical_unit: "mg/dL",
+        molar_mass_g_per_mol: Some(584.66),
+        ref_low: Some(0.1),
+        ref_high: Some(1.2),
+        inferred_sensitivity: None,
     },
 ];
 

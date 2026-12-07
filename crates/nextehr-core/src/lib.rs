@@ -1,3 +1,4 @@
+pub mod ccda;
 pub mod compiler;
 pub mod consent;
 pub mod fhir;

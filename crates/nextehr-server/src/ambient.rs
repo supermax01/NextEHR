@@ -27,14 +27,19 @@ pub struct AmbientExtraction {
 
 #[async_trait]
 pub trait AsrProvider: Send + Sync {
-    async fn transcribe_audio(&self, audio_bytes: &[u8], mime_type: &str) -> Result<String, String>;
+    async fn transcribe_audio(&self, audio_bytes: &[u8], mime_type: &str)
+    -> Result<String, String>;
 }
 
 pub struct DeterministicTranscriptAsr;
 
 #[async_trait]
 impl AsrProvider for DeterministicTranscriptAsr {
-    async fn transcribe_audio(&self, audio_bytes: &[u8], _mime_type: &str) -> Result<String, String> {
+    async fn transcribe_audio(
+        &self,
+        audio_bytes: &[u8],
+        _mime_type: &str,
+    ) -> Result<String, String> {
         String::from_utf8(audio_bytes.to_vec())
             .map_err(|_| "Audio payload requires Whisper ASR key (NEXTEHR_ASR_API_KEY)".to_string())
     }
@@ -48,7 +53,11 @@ pub struct OpenAiWhisperAsr {
 
 #[async_trait]
 impl AsrProvider for OpenAiWhisperAsr {
-    async fn transcribe_audio(&self, _audio_bytes: &[u8], _mime_type: &str) -> Result<String, String> {
+    async fn transcribe_audio(
+        &self,
+        _audio_bytes: &[u8],
+        _mime_type: &str,
+    ) -> Result<String, String> {
         Err("Live Whisper multipart upload configured for Phase 3 audio stream".to_string())
     }
 }
@@ -152,7 +161,8 @@ pub fn extract_ambient_encounter(
             Some(2.0)
         } else if window.contains("three times") || window.contains("tid") {
             Some(3.0)
-        } else if window.contains("four times") || window.contains("qid") || window.contains("q6h") {
+        } else if window.contains("four times") || window.contains("qid") || window.contains("q6h")
+        {
             Some(4.0)
         } else {
             Some(1.0)
@@ -189,7 +199,8 @@ pub fn extract_ambient_encounter(
             transcript.trim()
         ),
         assessment_summary: if extracted_orders.is_empty() {
-            "Discussed longitudinal history and care plan; no new medication orders extracted.".to_string()
+            "Discussed longitudinal history and care plan; no new medication orders extracted."
+                .to_string()
         } else {
             format!(
                 "Extracted {} medication intent(s) awaiting mandatory drug/dose read-back confirmation.",
