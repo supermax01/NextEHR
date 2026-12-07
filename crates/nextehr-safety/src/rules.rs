@@ -10,7 +10,7 @@ use nextehr_core::lexicon::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.1.0";
+pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.5.0";
 
 /// 4-valued (+ Info) clinical safety lattice.
 /// Missing or uncoded critical clinical data returns `Indeterminate` (never silently `Pass`).
@@ -411,7 +411,7 @@ fn evaluate_candidate_internal(
         }
     }
 
-    // 3. Renal, Hepatic, Drug-Lab, Condition, Pregnancy, Lactation, Pediatric, Beers & Opioid MME
+    // 3. Renal, Hepatic, Drug-Lab, Condition, Pregnancy, Lactation, Pediatric, Beers, PGx, ACB & MME
     for &cand_comp in &cand_components {
         check_renal_rule(cand_comp, chart, as_of, &mut findings);
         check_hepatic_guards(cand_comp, chart, &mut findings);
@@ -419,7 +419,16 @@ fn evaluate_candidate_internal(
         check_lactation_guard(cand_comp, chart, &mut findings);
         check_geriatric_beers(cand_comp, chart, &mut findings);
         check_drug_condition_contraindications(cand_comp, chart, &mut findings);
+        check_pharmacogenomics(cand_comp, chart, &mut findings);
     }
+    check_anticholinergic_burden(
+        candidate,
+        &cand_components,
+        chart,
+        lexicon,
+        is_existing_active,
+        &mut findings,
+    );
     check_pediatric_guards(cand_drug, candidate, chart, &mut findings);
     check_cumulative_acetaminophen(
         candidate,
@@ -1162,6 +1171,175 @@ fn check_geriatric_beers(
         rationale: reason.to_string(),
         evidence_refs: Vec::new(),
     });
+}
+
+fn check_anticholinergic_burden(
+    candidate: &DraftOrderCandidate,
+    cand_components: &[&'static DrugEntry],
+    chart: &CompiledChart,
+    lexicon: &ClinicalLexicon,
+    is_existing_active: bool,
+    findings: &mut Vec<SafetyFinding>,
+) {
+    let Some(age) = chart.safety_banner.age_years else {
+        return;
+    };
+    if age < 65.0 {
+        return;
+    }
+    let cand_acb: u32 = cand_components.iter().map(|d| d.acb_score as u32).sum();
+    if cand_acb == 0 {
+        return;
+    }
+
+    let mut active_acb = 0u32;
+    let mut refs = Vec::new();
+    for active in &chart.active_medications {
+        if is_existing_active && active.medication_name == candidate.medication_name {
+            continue;
+        }
+        let comps =
+            lexicon.lookup_drug_components(active.rxnorm_code.as_deref(), &active.medication_name);
+        let med_acb: u32 = comps.iter().map(|d| d.acb_score as u32).sum();
+        if med_acb > 0 {
+            active_acb += med_acb;
+            refs.extend(active.provenances.iter().map(|p| p.citation_tag()));
+        }
+    }
+
+    let total_acb = cand_acb + active_acb;
+    let has_vuln = has_high_risk_geriatric_vulnerability(chart);
+    if total_acb >= 5 || (total_acb >= 3 && has_vuln) {
+        findings.push(SafetyFinding {
+            rule_id: "GERIATRIC-ACB-BURDEN".to_string(),
+            severity: SafetySeverity::Block,
+            title: format!(
+                "High Geriatric Anticholinergic Burden (ACB {} in Age {}y >= 65y)",
+                total_acb, age
+            ),
+            rationale: format!(
+                "Cumulative Anticholinergic Cognitive Burden score {} ({} + active {}) risks acute delirium, falls, and cognitive decline.",
+                total_acb, candidate.medication_name, active_acb
+            ),
+            evidence_refs: refs,
+        });
+    } else if total_acb >= 3 {
+        findings.push(SafetyFinding {
+            rule_id: "GERIATRIC-ACB-BURDEN".to_string(),
+            severity: SafetySeverity::Warn,
+            title: format!(
+                "Elevated Geriatric Anticholinergic Burden (ACB {} in Age {}y >= 65y)",
+                total_acb, age
+            ),
+            rationale: format!(
+                "Cumulative Anticholinergic Cognitive Burden score {} >= 3 in adult >= 65y; deprescribe or substitute non-anticholinergic agent.",
+                total_acb
+            ),
+            evidence_refs: refs,
+        });
+    }
+}
+
+fn check_pharmacogenomics(
+    cand: &DrugEntry,
+    chart: &CompiledChart,
+    findings: &mut Vec<SafetyFinding>,
+) {
+    for marker in &chart.pgx_markers {
+        let pheno_low = marker.phenotype.to_lowercase();
+        let evidence = vec![marker.provenance.citation_tag()];
+        match marker.gene.as_str() {
+            "CYP2C19"
+                if cand.rxnorm == "32968"
+                    && (pheno_low.contains("poor")
+                        || pheno_low.contains("intermediate")
+                        || pheno_low.contains("no function")) =>
+            {
+                findings.push(SafetyFinding {
+                    rule_id: "PGX-CYP2C19-CLOPIDOGREL".to_string(),
+                    severity: SafetySeverity::Block,
+                    title: format!("CPIC PGx Block: CYP2C19 ({}) + Clopidogrel", marker.phenotype),
+                    rationale: "CYP2C19 poor/intermediate metabolizers have reduced active clopidogrel metabolite and high major adverse cardiovascular / stent thrombosis risk; select prasugrel or ticagrelor.".to_string(),
+                    evidence_refs: evidence,
+                });
+            }
+            "CYP2D6" if matches!(cand.rxnorm, "2670" | "10689") => {
+                if pheno_low.contains("ultrarapid") || pheno_low.contains("ultra-rapid") {
+                    findings.push(SafetyFinding {
+                        rule_id: "PGX-CYP2D6-OPIOID-TOXICITY".to_string(),
+                        severity: SafetySeverity::Block,
+                        title: format!(
+                            "CPIC PGx Block: CYP2D6 ({}) + {}",
+                            marker.phenotype, cand.generic_name
+                        ),
+                        rationale: format!(
+                            "CYP2D6 ultrarapid metabolizer accelerates conversion of {} to active opioid metabolite, carrying life-threatening respiratory depression risk.",
+                            cand.generic_name
+                        ),
+                        evidence_refs: evidence,
+                    });
+                } else if pheno_low.contains("poor") {
+                    findings.push(SafetyFinding {
+                        rule_id: "PGX-CYP2D6-OPIOID-INEFFECTIVE".to_string(),
+                        severity: SafetySeverity::Warn,
+                        title: format!(
+                            "CPIC PGx Caution: CYP2D6 ({}) + {}",
+                            marker.phenotype, cand.generic_name
+                        ),
+                        rationale: format!(
+                            "CYP2D6 poor metabolizers fail to activate {}; consider non-CYP2D6-dependent analgesic.",
+                            cand.generic_name
+                        ),
+                        evidence_refs: evidence,
+                    });
+                }
+            }
+            "HLA-B*5701"
+                if cand.rxnorm == "190521"
+                    && (pheno_low.contains("positive")
+                        || pheno_low.contains("carrier")
+                        || pheno_low.contains("present")) =>
+            {
+                findings.push(SafetyFinding {
+                    rule_id: "PGX-HLAB5701-ABACAVIR".to_string(),
+                    severity: SafetySeverity::Block,
+                    title: format!("CPIC PGx Block: HLA-B*5701 ({}) + Abacavir", marker.phenotype),
+                    rationale: "HLA-B*5701 carrier status confers high risk of fatal abacavir hypersensitivity reaction; abacavir is strictly contraindicated.".to_string(),
+                    evidence_refs: evidence,
+                });
+            }
+            "HLA-B*1502"
+                if cand.rxnorm == "2002"
+                    && (pheno_low.contains("positive")
+                        || pheno_low.contains("carrier")
+                        || pheno_low.contains("present")) =>
+            {
+                findings.push(SafetyFinding {
+                    rule_id: "PGX-HLAB1502-CARBAMAZEPINE".to_string(),
+                    severity: SafetySeverity::Block,
+                    title: format!(
+                        "CPIC PGx Block: HLA-B*1502 ({}) + Carbamazepine",
+                        marker.phenotype
+                    ),
+                    rationale: "HLA-B*1502 positivity confers high risk of Stevens-Johnson syndrome / toxic epidermal necrolysis (SJS/TEN) with carbamazepine.".to_string(),
+                    evidence_refs: evidence,
+                });
+            }
+            "TPMT"
+                if cand.rxnorm == "1256"
+                    && (pheno_low.contains("poor") || pheno_low.contains("deficient")) =>
+            {
+                findings.push(SafetyFinding {
+                    rule_id: "PGX-TPMT-AZATHIOPRINE".to_string(),
+                    severity: SafetySeverity::Block,
+                    title: format!("CPIC PGx Block: TPMT ({}) + Azathioprine", marker.phenotype),
+                    rationale: "TPMT deficiency causes severe myelosuppression / life-threatening neutropenia with standard azathioprine dosing.".to_string(),
+                    evidence_refs: evidence,
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 fn check_hepatic_guards(

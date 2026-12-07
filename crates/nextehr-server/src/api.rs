@@ -206,6 +206,10 @@ pub fn build_router(state: AppState) -> Router {
             post(import_ccda_handler),
         )
         .route("/api/v1/patients/{id}/export", get(export_bundle_handler))
+        .route(
+            "/api/v1/patients/{id}/export-ccda",
+            get(export_ccda_handler),
+        )
         .route("/api/v1/patients/{id}/$summary", get(ips_summary_handler))
         .route(
             "/api/v1/patients/{id}/$import-ips",
@@ -215,6 +219,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/fhir/bulk/import-ndjson",
             post(bulk_import_ndjson_handler),
+        )
+        .route(
+            "/api/v1/fhir/bulk/export-ndjson",
+            get(bulk_export_ndjson_handler),
         )
         .route(
             "/api/v1/fhir/remote/status",
@@ -290,8 +298,46 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(api)
         .merge(protected_mcp)
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(cors)
         .with_state(state)
+}
+
+async fn security_headers_middleware(
+    request: axum::http::Request<axum::body::Body>,
+    next: middleware::Next,
+) -> Response {
+    let path = request.uri().path().to_string();
+    let mut resp = next.run(request).await;
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    hdrs.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    hdrs.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    hdrs.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(self), geolocation=()"),
+    );
+    if (path.starts_with("/api/v1/")
+        || path.starts_with("/oauth/")
+        || path.starts_with("/auth/")
+        || path.starts_with("/mcp/"))
+        && !hdrs.contains_key(axum::http::header::CACHE_CONTROL)
+    {
+        hdrs.insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    resp
 }
 
 #[derive(Serialize)]
@@ -466,6 +512,97 @@ async fn bulk_import_ndjson_handler(
         "patient_count": patient_ids.len(),
         "patient_ids": patient_ids,
     })))
+}
+
+#[derive(Deserialize)]
+struct BulkExportQuery {
+    patient_id: Option<String>,
+}
+
+async fn bulk_export_ndjson_handler(
+    State(state): State<AppState>,
+    Query(q): Query<BulkExportQuery>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let now = Utc::now();
+    let target_patients: Vec<String> = if let Some(pid) = q
+        .patient_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !HttpFhirStore::is_valid_fhir_id(pid) {
+            return Err((StatusCode::BAD_REQUEST, "Invalid patient_id".to_string()));
+        }
+        vec![pid.to_string()]
+    } else {
+        state
+            .store
+            .list_patients()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .into_iter()
+            .map(|p| p.patient_id)
+            .collect()
+    };
+
+    let mut lines = Vec::new();
+    let mut exported_patients = Vec::new();
+    'outer: for pid in &target_patients {
+        let envs = match state.store.fetch_patient_envelopes(pid).await {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if !envs.is_empty() {
+            exported_patients.push(format!("Patient/{}", pid));
+        }
+        for env in envs {
+            if lines.len() >= 1000 {
+                break 'outer;
+            }
+            let mut val = env.raw_json.clone();
+            if val.get("resourceType").and_then(|v| v.as_str()) == Some("Patient") {
+                if val
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|s| s.is_empty())
+                {
+                    val["id"] = json!(pid);
+                }
+            } else if val.pointer("/subject/reference").is_none()
+                && val.pointer("/patient/reference").is_none()
+            {
+                val["subject"] = json!({ "reference": format!("Patient/{}", pid) });
+            }
+            let line = serde_json::to_string(&val)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            lines.push(line);
+        }
+    }
+
+    let body = lines.join("\n");
+    state
+        .store
+        .append_audit_event(
+            "SYSTEM",
+            "clinician",
+            &claims.sub,
+            "BULK_FHIR_NDJSON_EXPORT",
+            exported_patients,
+            &sha256_hex(body.as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok((
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/fhir+ndjson; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response())
 }
 
 async fn list_patients_handler(
@@ -909,6 +1046,74 @@ async fn export_bundle_handler(
         )
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(bundle))
+}
+
+async fn export_ccda_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    let user = require_patient_or_clinician_jwt(&state, &headers, &id)?;
+    let now = Utc::now();
+    let (actor, policy, actor_kind, actor_id) = match &user {
+        AuthenticatedUser::Clinician(c) => (
+            ActorRole::Clinician {
+                clinician_id: c.sub.clone(),
+                display_name: c.display_name.clone(),
+            },
+            PolicyMode::FullClinician,
+            "clinician",
+            c.sub.clone(),
+        ),
+        AuthenticatedUser::Patient(p) => (
+            ActorRole::PatientOwner {
+                patient_id: p.sub.clone(),
+            },
+            PolicyMode::FullPatientOwner,
+            "patient_owner",
+            p.sub.clone(),
+        ),
+    };
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(&id, actor, &policy, raw, &state.lexicon, now)
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let xml = nextehr_core::ccda::export_chart_to_ccda_xml(&chart);
+
+    state
+        .store
+        .append_audit_event(
+            &id,
+            actor_kind,
+            &actor_id,
+            "CCDA_XML_EXPORT",
+            vec![format!("Patient/{}", id)],
+            &sha256_hex(xml.as_bytes()),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let disp = format!("attachment; filename=\"nextehr-{}-ccda.xml\"", safe_id);
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/xml; charset=utf-8".to_string(),
+            ),
+            (axum::http::header::CONTENT_DISPOSITION, disp),
+        ],
+        xml,
+    )
+        .into_response())
 }
 
 async fn get_raw_resource_handler(

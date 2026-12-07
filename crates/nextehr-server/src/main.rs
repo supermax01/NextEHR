@@ -32,6 +32,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(if ok { 0 } else { 1 });
     }
 
+    if std::env::args().any(|a| a == "--verify-audit") {
+        let db_path = std::env::var("NEXTEHR_DB_PATH").unwrap_or_else(|_| "nextehr.db".to_string());
+        let hmac_key = std::env::var("NEXTEHR_AUDIT_HMAC_KEY")
+            .unwrap_or_else(|_| "nextehr-dev-hmac-key-rotate-in-prod".to_string());
+        let master_kek = std::env::var("NEXTEHR_MASTER_KEK")
+            .unwrap_or_else(|_| "nextehr-dev-master-kek-rotate-in-prod".to_string());
+        let res = if db_path == ":memory:" {
+            SqliteFhirStore::open_with_kek(None, hmac_key.as_bytes(), master_kek.as_bytes())
+        } else {
+            SqliteFhirStore::open_with_kek(
+                Some(Path::new(&db_path)),
+                hmac_key.as_bytes(),
+                master_kek.as_bytes(),
+            )
+        }
+        .and_then(|s| {
+            s.verify_audit_chain()
+                .map_err(nextehr_core::fhir::StoreError::Backend)
+        });
+        match res {
+            Ok(len) => {
+                println!(
+                    "{}",
+                    serde_json::json!({ "audit_chain_valid": true, "chain_length": len })
+                );
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "audit_chain_valid": false, "error": e.to_string() })
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();

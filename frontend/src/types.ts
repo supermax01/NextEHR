@@ -89,6 +89,14 @@ export interface SafetyBanner {
   completeness: "complete" | "partial_record_withheld";
 }
 
+export interface CompiledPgxMarker {
+  gene: string;
+  phenotype: string;
+  loinc?: string | null;
+  trust_tier: TrustTier;
+  provenance: ProvenanceRef;
+}
+
 export interface CompiledChart {
   patient_id: string;
   as_of: string;
@@ -103,6 +111,7 @@ export interface CompiledChart {
   unprocessed_quarantine: { resource_type: string; resource_id: string; detail: string }[];
   safety_readset_sha256: string;
   terminology_sha256?: string;
+  pgx_markers?: CompiledPgxMarker[];
 }
 
 export interface SafetyFinding {
@@ -293,4 +302,20 @@ export interface VerifiedOAuthClient {
   redirect_uri: string;
   is_cimd: boolean;
   is_localhost_redirect: boolean;
+}
+
+export interface SecurityPosture {
+  version: string;
+  data_class: string;
+  active_kek_id: string;
+  terminology_manifest: {
+    pack_id: string;
+    version: string;
+    dataset_sha256: string;
+    drug_count: number;
+    combo_count: number;
+    analyte_count: number;
+  };
+  audit_chain_valid: boolean;
+  audit_chain_length: number;
 }

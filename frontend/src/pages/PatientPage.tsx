@@ -68,6 +68,7 @@ export function PatientPage() {
   const [hieStatus, setHieStatus] = useState<string | null>(null);
   const [ipsPack, setIpsPack] = useState<"us_core" | "india_abdm" | "eu_ehds">("us_core");
   const [ipsPreview, setIpsPreview] = useState<string | null>(null);
+  const [ccdaPreview, setCcdaPreview] = useState<string | null>(null);
   const [shredStatus, setShredStatus] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -95,6 +96,7 @@ export function PatientPage() {
     setCreatedSharePasscode(null);
     setHieStatus(null);
     setIpsPreview(null);
+    setCcdaPreview(null);
     setNewRawToken(null);
     setProvenanceJson(null);
     setUploadStatus(null);
@@ -292,6 +294,20 @@ export function PatientPage() {
     try {
       const bundle = await api.exportIpsSummary(patientId, ipsPack, patientJwt);
       setIpsPreview(JSON.stringify(bundle, null, 2));
+    } catch (err) {
+      handleMutationError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExportCcda() {
+    if (!patientJwt || busy) return;
+    setBusy(true);
+    setActionErr(null);
+    try {
+      const xml = await api.exportCcda(patientId, patientJwt);
+      setCcdaPreview(xml);
     } catch (err) {
       handleMutationError(err);
     } finally {
@@ -624,10 +640,18 @@ export function PatientPage() {
                   <button type="button" className="btn btn-primary" disabled={busy} onClick={handleExportIps}>
                     Export $summary
                   </button>
+                  <button type="button" className="btn" disabled={busy} onClick={handleExportCcda}>
+                    Export C-CDA R2.1 XML
+                  </button>
                 </div>
                 {ipsPreview && (
                   <pre className="code-box" style={{ maxHeight: 200, marginTop: 10 }}>
                     {ipsPreview}
+                  </pre>
+                )}
+                {ccdaPreview && (
+                  <pre className="code-box" style={{ maxHeight: 200, marginTop: 10 }}>
+                    {ccdaPreview}
                   </pre>
                 )}
               </div>

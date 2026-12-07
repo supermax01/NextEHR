@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { ApiError, api } from "../api";
-import { AuditHeadAnchor, DemoAccountsInfo, PilotDashboardSummary, ValidationResult } from "../types";
+import {
+  AuditHeadAnchor,
+  DemoAccountsInfo,
+  PilotDashboardSummary,
+  SecurityPosture,
+  ValidationResult,
+} from "../types";
 import { Activity, CheckCircle2, Lock, LogOut, ShieldCheck } from "lucide-react";
 
 const SAMPLE_FHIR = JSON.stringify(
@@ -31,6 +37,7 @@ export function PilotPage() {
 
   const [dash, setDash] = useState<PilotDashboardSummary | null>(null);
   const [anchor, setAnchor] = useState<AuditHeadAnchor | null>(null);
+  const [posture, setPosture] = useState<SecurityPosture | null>(null);
   const [sus, setSus] = useState(87.5);
   const [tlx, setTlx] = useState(22);
   const [notes, setNotes] = useState("Zero-chrome cards cut chart lookup time dramatically.");
@@ -48,13 +55,15 @@ export function PilotPage() {
   }, []);
 
   async function load(jwt: string, signal?: AbortSignal) {
-    const [d, a] = await Promise.all([
+    const [d, a, p] = await Promise.all([
       api.pilotDashboard(jwt, signal),
       api.auditAnchor(jwt, signal),
+      api.securityPosture(jwt, signal),
     ]);
     if (signal?.aborted) return;
     setDash(d);
     setAnchor(a);
+    setPosture(p);
   }
 
   function handleLogout() {
@@ -64,6 +73,7 @@ export function PilotPage() {
     setClinicianJwt(undefined);
     setDash(null);
     setAnchor(null);
+    setPosture(null);
     setValResult(null);
     setActionErr(null);
   }
@@ -250,6 +260,36 @@ export function PilotPage() {
                 <div>Anchor Sig: {anchor.anchor_signature.slice(0, 24)}…</div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {posture && (
+        <div className="card">
+          <div className="card-header">
+            <h3 className="card-title">
+              <ShieldCheck size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
+              System Security &amp; Terminology Posture
+            </h3>
+            <span className={posture.audit_chain_valid ? "badge badge-pass" : "badge badge-block"}>
+              {posture.audit_chain_valid ? "Audit Chain Verified" : "Audit Chain Error"}
+            </span>
+          </div>
+          <div className="mono" style={{ display: "grid", gap: 6, fontSize: 13 }}>
+            <div>
+              Kernel Version: {posture.version} • Data Class: {posture.data_class}
+            </div>
+            <div>Active KEK ID: {posture.active_kek_id}</div>
+            <div>
+              Terminology Pack: {posture.terminology_manifest.pack_id} (
+              {posture.terminology_manifest.version}) • SHA-256:{" "}
+              {posture.terminology_manifest.dataset_sha256.slice(0, 16)}…
+            </div>
+            <div>
+              Lexicon Coverage: {posture.terminology_manifest.drug_count} drugs /{" "}
+              {posture.terminology_manifest.combo_count} combos /{" "}
+              {posture.terminology_manifest.analyte_count} LOINC analytes
+            </div>
           </div>
         </div>
       )}

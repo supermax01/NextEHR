@@ -1,3 +1,5 @@
+use crate::compiler::CompiledChart;
+use crate::lexicon::BiologicalSex;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -30,6 +32,192 @@ fn xml_unescape(raw: &str) -> String {
         .replace("&apos;", "'")
         .trim()
         .to_string()
+}
+
+pub fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Deterministically serializes a compiled chart into an HL7 C-CDA R2.1 `<ClinicalDocument>` XML
+/// containing RecordTarget demographics, Allergies, Medications, Problems, and Results.
+pub fn export_chart_to_ccda_xml(chart: &CompiledChart) -> String {
+    let banner = &chart.safety_banner;
+    let parts: Vec<&str> = banner.patient_name.split_whitespace().collect();
+    let (given, family) = match parts.as_slice() {
+        [] => (banner.patient_id.as_str(), ""),
+        [one] => (*one, ""),
+        [many @ .., last] => (many[0], *last),
+    };
+    let full_given = if parts.len() > 2 {
+        parts[..parts.len() - 1].join(" ")
+    } else {
+        given.to_string()
+    };
+    let gender_code = match banner.biological_sex {
+        Some(BiologicalSex::Female) => "F",
+        Some(BiologicalSex::Male) => "M",
+        None => "UN",
+    };
+    let birth_elem = banner
+        .birth_date
+        .as_deref()
+        .map(|bd| {
+            let digits: String = bd.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 8 {
+                format!(
+                    "      <birthTime value=\"{}\"/>\n",
+                    xml_escape(&digits[..8])
+                )
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<ClinicalDocument xmlns=\"urn:hl7-org:v3\">\n");
+    xml.push_str(&format!(
+        "  <id root=\"urn:nextehr:ccda\" extension=\"{}\"/>\n",
+        xml_escape(&banner.patient_id)
+    ));
+    xml.push_str("  <recordTarget><patientRole><patient>\n");
+    xml.push_str(&format!(
+        "    <name><given>{}</given><family>{}</family></name>\n",
+        xml_escape(&full_given),
+        xml_escape(family)
+    ));
+    xml.push_str(&format!(
+        "    <administrativeGenderCode code=\"{}\"/>\n",
+        gender_code
+    ));
+    xml.push_str(&birth_elem);
+    xml.push_str("  </patient></patientRole></recordTarget>\n");
+    xml.push_str("  <component><structuredBody>\n");
+
+    // Allergies (48765-2)
+    xml.push_str("    <component><section>\n");
+    xml.push_str("      <code code=\"48765-2\" codeSystem=\"2.16.840.1.113883.6.1\" displayName=\"Allergies\"/>\n");
+    for al in &banner.allergies {
+        let code_attr = al
+            .rxnorm_code
+            .as_deref()
+            .map(|c| {
+                format!(
+                    "code=\"{}\" codeSystem=\"2.16.840.1.113883.6.88\" ",
+                    xml_escape(c)
+                )
+            })
+            .unwrap_or_else(|| "codeSystem=\"2.16.840.1.113883.6.88\" ".to_string());
+        xml.push_str("      <entry><act><entryRelationship><observation><participant><participantRole><playingEntity>\n");
+        xml.push_str(&format!(
+            "        <code {}displayName=\"{}\"/>\n",
+            code_attr,
+            xml_escape(&al.substance)
+        ));
+        xml.push_str("      </playingEntity></participantRole></participant></observation></entryRelationship></act></entry>\n");
+    }
+    xml.push_str("    </section></component>\n");
+
+    // Medications (10160-0)
+    xml.push_str("    <component><section>\n");
+    xml.push_str("      <code code=\"10160-0\" codeSystem=\"2.16.840.1.113883.6.1\" displayName=\"Medications\"/>\n");
+    for med in chart
+        .active_medications
+        .iter()
+        .chain(chart.stopped_medications.iter())
+    {
+        let status_code = if med.status.eq_ignore_ascii_case("stopped") {
+            "completed"
+        } else {
+            "active"
+        };
+        let code_attr = med
+            .rxnorm_code
+            .as_deref()
+            .map(|c| {
+                format!(
+                    "code=\"{}\" codeSystem=\"2.16.840.1.113883.6.88\" ",
+                    xml_escape(c)
+                )
+            })
+            .unwrap_or_else(|| "codeSystem=\"2.16.840.1.113883.6.88\" ".to_string());
+        xml.push_str("      <entry><substanceAdministration>\n");
+        xml.push_str(&format!("        <statusCode code=\"{}\"/>\n", status_code));
+        if let Some(dose) = med.dose_mg {
+            xml.push_str(&format!(
+                "        <doseQuantity value=\"{}\" unit=\"mg\"/>\n",
+                dose
+            ));
+        }
+        xml.push_str("        <consumable><manufacturedProduct><manufacturedMaterial>\n");
+        xml.push_str(&format!(
+            "          <code {}displayName=\"{}\"/>\n",
+            code_attr,
+            xml_escape(&med.medication_name)
+        ));
+        xml.push_str("        </manufacturedMaterial></manufacturedProduct></consumable>\n");
+        xml.push_str("      </substanceAdministration></entry>\n");
+    }
+    xml.push_str("    </section></component>\n");
+
+    // Problems (11450-4)
+    xml.push_str("    <component><section>\n");
+    xml.push_str("      <code code=\"11450-4\" codeSystem=\"2.16.840.1.113883.6.1\" displayName=\"Problem List\"/>\n");
+    for cond in &chart.conditions {
+        let code_attr = cond
+            .code
+            .as_deref()
+            .map(|c| format!("code=\"{}\" ", xml_escape(c)))
+            .unwrap_or_default();
+        xml.push_str("      <entry><act><entryRelationship><observation>\n");
+        xml.push_str(&format!(
+            "        <value {}codeSystem=\"2.16.840.1.113883.6.96\" displayName=\"{}\"/>\n",
+            code_attr,
+            xml_escape(&cond.display)
+        ));
+        xml.push_str("      </observation></entryRelationship></act></entry>\n");
+    }
+    xml.push_str("    </section></component>\n");
+
+    // Results (30954-2)
+    xml.push_str("    <component><section>\n");
+    xml.push_str("      <code code=\"30954-2\" codeSystem=\"2.16.840.1.113883.6.1\" displayName=\"Results\"/>\n");
+    for trend in &chart.lab_trends {
+        let Some(pt) = trend.latest_verified.as_ref().or(trend.latest_any.as_ref()) else {
+            continue;
+        };
+        let eff_hl7 = pt.effective_time.format("%Y%m%d%H%M%S").to_string();
+        xml.push_str("      <entry><organizer><component><observation>\n");
+        xml.push_str(&format!(
+            "        <code code=\"{}\" codeSystem=\"2.16.840.1.113883.6.1\" displayName=\"{}\"/>\n",
+            xml_escape(&trend.loinc),
+            xml_escape(&trend.display)
+        ));
+        xml.push_str(&format!("        <effectiveTime value=\"{}\"/>\n", eff_hl7));
+        xml.push_str(&format!(
+            "        <value value=\"{}\" unit=\"{}\"/>\n",
+            pt.value,
+            xml_escape(&pt.unit)
+        ));
+        xml.push_str("      </observation></component></organizer></entry>\n");
+    }
+    xml.push_str("    </section></component>\n");
+
+    xml.push_str("  </structuredBody></component>\n");
+    xml.push_str("</ClinicalDocument>\n");
+    xml
 }
 
 fn extract_attr(tag: &str, name: &str) -> Option<String> {
@@ -418,5 +606,116 @@ mod tests {
         assert_eq!(parsed.resource_counts.get("Patient"), Some(&1));
         assert_eq!(parsed.resource_counts.get("AllergyIntolerance"), Some(&1));
         assert_eq!(parsed.resource_counts.get("MedicationRequest"), Some(&1));
+    }
+
+    #[test]
+    fn exports_ccda_with_xml_escaping_and_round_trips() {
+        use crate::compiler::{
+            AllergyStatus, CompiledAllergy, CompiledCondition, CompiledLabTrend,
+            CompiledMedication, LabPoint, SafetyBanner,
+        };
+        use crate::consent::ChartCompleteness;
+        use crate::lexicon::AnalyteKind;
+        use crate::trust::{ProvenanceRef, TrustTier};
+        use chrono::{TimeZone, Utc};
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let prov = |rtype: &str, rid: &str| ProvenanceRef {
+            resource_type: rtype.to_string(),
+            resource_id: rid.to_string(),
+            version_id: "v1".to_string(),
+            content_sha256: "abc".to_string(),
+            source_system: "test".to_string(),
+            fetched_at: now,
+            recorded_at: now,
+            effective_time: Some(now),
+            trust_tier: TrustTier::ClinicianVerifiedEhr,
+        };
+        let chart = CompiledChart {
+            patient_id: "p-round".to_string(),
+            as_of: now,
+            completeness: ChartCompleteness::Complete,
+            notices: Vec::new(),
+            safety_banner: SafetyBanner {
+                patient_id: "p-round".to_string(),
+                patient_name: "Alice O'Brien & <Demo>".to_string(),
+                birth_date: Some("1965-03-22".to_string()),
+                age_years: Some(61.7),
+                biological_sex: Some(BiologicalSex::Female),
+                code_status: "Full Code".to_string(),
+                allergy_status: AllergyStatus::KnownAllergies,
+                allergies: vec![CompiledAllergy {
+                    substance: "Penicillin".to_string(),
+                    rxnorm_code: Some("7980".to_string()),
+                    reaction: Some("Rash".to_string()),
+                    criticality: "high".to_string(),
+                    verification_status: "confirmed".to_string(),
+                    is_uncoded: false,
+                    provenance: prov("AllergyIntolerance", "al-1"),
+                }],
+                verified_egfr: Some(72.0),
+                verified_crcl: None,
+                verified_weight_kg: None,
+                verified_scr_mg_dl: Some(0.9),
+                pregnancy_indicator: false,
+                hepatic_impairment_indicator: false,
+                lactation_indicator: false,
+                completeness: ChartCompleteness::Complete,
+            },
+            active_medications: vec![CompiledMedication {
+                medication_name: "Lisinopril 10mg".to_string(),
+                rxnorm_code: Some("29046".to_string()),
+                dose_mg: Some(10.0),
+                daily_frequency: Some(1.0),
+                sig_text: "10 mg daily".to_string(),
+                status: "active".to_string(),
+                is_uncoded: false,
+                primary_trust_tier: TrustTier::ClinicianVerifiedEhr,
+                provenances: vec![prov("MedicationRequest", "med-1")],
+            }],
+            stopped_medications: Vec::new(),
+            conditions: vec![CompiledCondition {
+                display: "Hypertension".to_string(),
+                code: Some("38341003".to_string()),
+                clinical_status: "active".to_string(),
+                provenances: vec![prov("Condition", "cond-1")],
+            }],
+            lab_trends: vec![CompiledLabTrend {
+                loinc: "2160-0".to_string(),
+                display: "Serum Creatinine".to_string(),
+                kind: AnalyteKind::Creatinine,
+                canonical_unit: "mg/dL".to_string(),
+                latest_verified: Some(LabPoint {
+                    value: 0.9,
+                    unit: "mg/dL".to_string(),
+                    raw_value: 0.9,
+                    raw_unit: "mg/dL".to_string(),
+                    effective_time: now,
+                    trust_tier: TrustTier::ClinicianVerifiedEhr,
+                    provenance: prov("Observation", "obs-1"),
+                }),
+                latest_any: None,
+                delta_from_previous: None,
+                is_abnormal: false,
+                points: Vec::new(),
+            }],
+            encounters: Vec::new(),
+            documents: Vec::new(),
+            contradiction_flags: Vec::new(),
+            unprocessed_quarantine: Vec::new(),
+            safety_readset_sha256: "hash".to_string(),
+            terminology_sha256: "term".to_string(),
+            pgx_markers: Vec::new(),
+        };
+
+        let xml = export_chart_to_ccda_xml(&chart);
+        assert!(xml.contains("Alice O&apos;Brien &amp;</given><family>&lt;Demo&gt;</family>"));
+        assert!(!xml.contains("<Demo>"));
+        let reparsed = parse_ccda_to_fhir_bundle(&xml, "p-round").unwrap();
+        assert_eq!(reparsed.resource_counts.get("Patient"), Some(&1));
+        assert_eq!(reparsed.resource_counts.get("AllergyIntolerance"), Some(&1));
+        assert_eq!(reparsed.resource_counts.get("MedicationRequest"), Some(&1));
+        assert_eq!(reparsed.resource_counts.get("Condition"), Some(&1));
+        assert_eq!(reparsed.resource_counts.get("Observation"), Some(&1));
     }
 }

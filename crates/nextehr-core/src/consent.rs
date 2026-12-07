@@ -341,6 +341,21 @@ pub fn infer_effective_sensitivities(
             {
                 tags.insert(tag);
             }
+            if loinc.as_deref().is_some_and(|c| {
+                matches!(
+                    c.trim(),
+                    "57132-3" | "79716-7" | "50956-2" | "79712-6" | "79723-3"
+                )
+            }) {
+                tags.insert(SensitivityTag::Genetic);
+            }
+            let (_, val_cc_text) = extract_code_and_text(raw.get("valueCodeableConcept"), "");
+            let val_str = raw
+                .get("valueString")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let combined = format!("{} {} {}", text, val_cc_text, val_str);
+            infer_text_sensitivities(&combined, lexicon, &mut tags);
         }
         "Condition" => {
             let (_, text) = extract_code_and_text(raw.get("code"), "");
@@ -452,6 +467,18 @@ fn infer_text_sensitivities(
     }
     if lower.contains("pregnancy") || lower.contains("abortion") {
         tags.insert(SensitivityTag::ReproductiveHealth);
+    }
+    if lower.contains("cyp2c19")
+        || lower.contains("cyp2d6")
+        || lower.contains("hla-b*5701")
+        || lower.contains("hla-b5701")
+        || lower.contains("hla-b*1502")
+        || lower.contains("hla-b1502")
+        || lower.contains("tpmt")
+        || lower.contains("nudt15")
+        || lower.contains("pharmacogenom")
+    {
+        tags.insert(SensitivityTag::Genetic);
     }
     for tag in lexicon.inferred_sensitivities_in_text(&lower) {
         tags.insert(tag);

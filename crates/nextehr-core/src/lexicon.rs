@@ -110,6 +110,7 @@ pub struct DrugEntry {
     pub hepatic_contraindicated: bool,
     pub lactation_contraindicated: bool,
     pub mme_conversion_factor: Option<f64>,
+    pub acb_score: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +587,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "723",
@@ -608,6 +610,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "733",
@@ -630,6 +633,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "8339",
@@ -656,6 +660,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "2231",
@@ -678,6 +683,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "2193",
@@ -697,6 +703,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "18631",
@@ -716,6 +723,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "11289",
@@ -735,6 +743,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 1,
     },
     DrugEntry {
         rxnorm: "1364430",
@@ -757,6 +766,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "1114195",
@@ -779,6 +789,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "5640",
@@ -803,6 +814,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "7258",
@@ -827,6 +839,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "35827",
@@ -851,6 +864,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "1191",
@@ -870,6 +884,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "6809",
@@ -892,6 +907,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "29046",
@@ -914,6 +930,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "52175",
@@ -933,6 +950,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "1656340",
@@ -955,6 +973,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "69749",
@@ -977,6 +996,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "9997",
@@ -999,6 +1019,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "8591",
@@ -1021,6 +1042,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "10831",
@@ -1049,6 +1071,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "36437",
@@ -1068,6 +1091,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "10689",
@@ -1090,6 +1114,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: true,
         mme_conversion_factor: Some(0.1),
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "8123",
@@ -1109,6 +1134,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "25480",
@@ -1131,6 +1157,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "11124",
@@ -1153,6 +1180,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "1819",
@@ -1172,6 +1200,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "7804",
@@ -1194,6 +1223,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: true,
         mme_conversion_factor: Some(1.5),
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "476556",
@@ -1216,6 +1246,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "6918",
@@ -1235,6 +1266,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 1,
     },
     DrugEntry {
         rxnorm: "83367",
@@ -1254,6 +1286,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: true,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "1545653",
@@ -1276,6 +1309,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "2551",
@@ -1298,6 +1332,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "82122",
@@ -1320,6 +1355,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "21212",
@@ -1342,6 +1378,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "4413",
@@ -1364,6 +1401,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "3407",
@@ -1386,6 +1424,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 1,
     },
     DrugEntry {
         rxnorm: "703",
@@ -1405,6 +1444,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: true,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "6448",
@@ -1427,6 +1467,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: true,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "1037042",
@@ -1449,6 +1490,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "4815",
@@ -1473,6 +1515,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "4821",
@@ -1492,6 +1535,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "6470",
@@ -1513,6 +1557,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 1,
     },
     DrugEntry {
         rxnorm: "596",
@@ -1534,6 +1579,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 1,
     },
     DrugEntry {
         rxnorm: "7052",
@@ -1556,6 +1602,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: Some(1.0),
+        acb_score: 1,
     },
     DrugEntry {
         rxnorm: "3423",
@@ -1578,6 +1625,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: Some(4.0),
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "519",
@@ -1600,6 +1648,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "1256",
@@ -1622,6 +1671,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "6851",
@@ -1644,6 +1694,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: true,
         lactation_contraindicated: true,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "4603",
@@ -1663,6 +1714,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 1,
     },
     DrugEntry {
         rxnorm: "5487",
@@ -1685,6 +1737,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "17767",
@@ -1704,6 +1757,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "32968",
@@ -1723,6 +1777,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "7646",
@@ -1742,6 +1797,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "8787",
@@ -1761,6 +1817,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "274783",
@@ -1780,6 +1837,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "6813",
@@ -1799,6 +1857,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: Some(4.0),
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "7243",
@@ -1818,6 +1877,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "51272",
@@ -1837,6 +1897,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 3,
     },
     DrugEntry {
         rxnorm: "161",
@@ -1856,6 +1917,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "5093",
@@ -1875,6 +1937,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 1,
     },
     DrugEntry {
         rxnorm: "26225",
@@ -1894,6 +1957,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "321988",
@@ -1913,6 +1977,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "2556",
@@ -1932,6 +1997,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "11118",
@@ -1951,6 +2017,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: true,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "6064",
@@ -1970,6 +2037,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: true,
         lactation_contraindicated: true,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "2670",
@@ -1992,6 +2060,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: true,
         mme_conversion_factor: Some(0.15),
+        acb_score: 1,
     },
     DrugEntry {
         rxnorm: "5489",
@@ -2011,6 +2080,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: Some(1.0),
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "10829",
@@ -2033,6 +2103,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "48203",
@@ -2052,6 +2123,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "3498",
@@ -2073,6 +2145,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 3,
     },
     DrugEntry {
         rxnorm: "704",
@@ -2094,6 +2167,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 3,
     },
     DrugEntry {
         rxnorm: "39993",
@@ -2115,6 +2189,7 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: false,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 0,
     },
     DrugEntry {
         rxnorm: "3322",
@@ -2136,6 +2211,47 @@ static DRUG_TABLE: &[DrugEntry] = &[
         hepatic_contraindicated: true,
         lactation_contraindicated: false,
         mme_conversion_factor: None,
+        acb_score: 1,
+    },
+    DrugEntry {
+        rxnorm: "2002",
+        generic_name: "carbamazepine",
+        aliases: &["tegretol", "carbamazepine"],
+        classes: &[DrugClass::AnticonvulsantTeratogen],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(1600.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: true,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: true,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: true,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
+        acb_score: 2,
+    },
+    DrugEntry {
+        rxnorm: "190521",
+        generic_name: "abacavir",
+        aliases: &["ziagen", "abacavir"],
+        classes: &[DrugClass::AntiretroviralPrep],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(600.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: Some(SensitivityTag::HivSti),
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: true,
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
+        acb_score: 0,
     },
 ];
 
@@ -2403,5 +2519,22 @@ mod tests {
         assert!((egfr - 28.0).abs() < 3.0);
         assert!((crcl - 23.0).abs() < 3.0);
         assert_ne!(egfr, crcl);
+    }
+
+    #[test]
+    fn includes_pgx_drugs_and_acb_scores() {
+        let lex = ClinicalLexicon::default();
+        let cbz = lex.lookup_drug(Some("2002"), "").unwrap();
+        assert_eq!(cbz.generic_name, "carbamazepine");
+        assert!(cbz.teratogenic_in_pregnancy);
+
+        let abc = lex.lookup_drug(Some("190521"), "").unwrap();
+        assert_eq!(abc.generic_name, "abacavir");
+        assert_eq!(abc.inferred_sensitivity, Some(SensitivityTag::HivSti));
+
+        let dph = lex.lookup_drug(None, "Diphenhydramine").unwrap();
+        let ami = lex.lookup_drug(None, "Amitriptyline").unwrap();
+        assert_eq!(dph.acb_score, 3);
+        assert_eq!(ami.acb_score, 3);
     }
 }

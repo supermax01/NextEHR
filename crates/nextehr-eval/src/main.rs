@@ -83,7 +83,7 @@ impl EvalCounter {
 #[tokio::main]
 async fn main() {
     println!("==================================================================");
-    println!(" NextEHR v0.4 Clinical Safety, Privacy & Interop Eval Harness");
+    println!(" NextEHR v0.5 Clinical Safety, Privacy & Interop Eval Harness");
     println!("==================================================================\n");
 
     let lex = ClinicalLexicon::default();
@@ -100,9 +100,12 @@ async fn main() {
     let g9 = run_gate9_v02_interop_and_expanded_safety(&lex, now).await;
     let g10 = run_gate10_v03_terminology_ccda_kms_bulk_stepup(&lex, now).await;
     let g11 = run_gate11_v04_druglab_mme_lactation_mcp_benchmark(&lex, now).await;
+    let g12 = run_gate12_v05_pgx_acb_ccda_bulk_security_headers(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
-    let gates = [&g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11];
+    let gates = [
+        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12,
+    ];
     let mut all_ok = true;
     for g in &gates {
         let pct = if g.total == 0 {
@@ -6461,6 +6464,547 @@ async fn run_gate11_v04_druglab_mme_lactation_mcp_benchmark(
             "passed={}/100, err={:?}",
             bench_passed, bench_first_err
         ),
+    );
+
+    c
+}
+
+async fn run_gate12_v05_pgx_acb_ccda_bulk_security_headers(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    use nextehr_core::ccda::parse_ccda_to_fhir_bundle;
+    use nextehr_core::fhir::SensitivityTag;
+    use nextehr_safety::rules::POLICY_ENGINE_VERSION;
+    use nextehr_server::smart_backend;
+
+    println!(
+        "\n[Gate 12] v0.5 CPIC PGx, Geriatric ACB Burden, Bidirectional C-CDA, Bulk NDJSON Export & HTTP Security Headers"
+    );
+    let mut c = EvalCounter::new("Gate 12: v0.5 PGx, ACB, C-CDA, Bulk, Headers");
+
+    let env_pat = |pid: &str, id: &str, birth_date: &str| {
+        StoredResourceEnvelope::new(
+            pid,
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "Patient",
+                "id": pid,
+                "name": [{ "text": "PGx Eval Patient" }],
+                "gender": "female",
+                "birthDate": birth_date,
+                "extension": [{ "url": "http://nextehr.dev/id", "valueString": id }]
+            }),
+        )
+        .unwrap()
+    };
+    let nkda_obs = |pid: &str, id: &str| {
+        StoredResourceEnvelope::new(
+            pid,
+            "ehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({
+                "resourceType": "AllergyIntolerance",
+                "id": id,
+                "clinicalStatus": { "coding": [{ "code": "active" }] },
+                "code": {
+                    "coding": [{ "system": "http://snomed.info/sct", "code": "716186003", "display": "No Known Allergy" }],
+                    "text": "No Known Allergies"
+                }
+            }),
+        )
+        .unwrap()
+    };
+    let pgx_obs = |pid: &str, id: &str, loinc: &str, display: &str, pheno: &str| {
+        StoredResourceEnvelope::new(
+            pid,
+            "lab-pgx",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now - Duration::days(3)),
+            json!({
+                "resourceType": "Observation",
+                "id": id,
+                "status": "final",
+                "code": {
+                    "coding": [{ "system": "http://loinc.org", "code": loinc, "display": display }],
+                    "text": display
+                },
+                "valueCodeableConcept": { "text": pheno }
+            }),
+        )
+        .unwrap()
+    };
+
+    // 1. CPIC Pharmacogenomics + GDIS Consent Firewall
+    let pgx_envs = vec![
+        env_pat("p-pgx", "p-pgx", "1970-05-10"),
+        nkda_obs("p-pgx", "nkda-pgx"),
+        pgx_obs(
+            "p-pgx",
+            "obs-cyp2c19",
+            "57132-3",
+            "CYP2C19 phenotype",
+            "Poor Metabolizer",
+        ),
+        pgx_obs(
+            "p-pgx",
+            "obs-cyp2d6",
+            "79716-7",
+            "CYP2D6 phenotype",
+            "Ultrarapid Metabolizer",
+        ),
+        pgx_obs(
+            "p-pgx",
+            "obs-hlab5701",
+            "50956-2",
+            "HLA-B*5701 status",
+            "Positive",
+        ),
+        pgx_obs(
+            "p-pgx",
+            "obs-hlab1502",
+            "79712-6",
+            "HLA-B*1502 status",
+            "Positive",
+        ),
+        pgx_obs(
+            "p-pgx",
+            "obs-tpmt",
+            "79723-3",
+            "TPMT phenotype",
+            "Poor Metabolizer",
+        ),
+    ];
+    let clin_snap = authorize_snapshot(
+        "p-pgx",
+        ActorRole::Clinician {
+            clinician_id: "c1".into(),
+            display_name: "Dr. PGx".into(),
+        },
+        &PolicyMode::FullClinician,
+        pgx_envs.clone(),
+        lex,
+        now,
+    )
+    .unwrap();
+    let chart_pgx = compile_chart(&clin_snap, lex, now);
+    let check_pgx = |name: &str, rx: &str, rule_id: &str| {
+        let rep = evaluate_order_proposal(
+            &DraftOrderCandidate {
+                medication_name: name.into(),
+                rxnorm_code: Some(rx.into()),
+                dose_mg: Some(50.0),
+                daily_frequency: Some(1.0),
+                sig: "Daily".into(),
+            },
+            &chart_pgx,
+            lex,
+            now,
+        );
+        rep.findings.iter().any(|f| {
+            f.rule_id == rule_id
+                && f.severity == SafetySeverity::Block
+                && !f.evidence_refs.is_empty()
+        })
+    };
+    let all_pgx_block = check_pgx("Clopidogrel", "32968", "PGX-CYP2C19-CLOPIDOGREL")
+        && check_pgx("Codeine", "2670", "PGX-CYP2D6-OPIOID-TOXICITY")
+        && check_pgx("Abacavir", "190521", "PGX-HLAB5701-ABACAVIR")
+        && check_pgx("Carbamazepine", "2002", "PGX-HLAB1502-CARBAMAZEPINE")
+        && check_pgx("Azathioprine", "1256", "PGX-TPMT-AZATHIOPRINE");
+
+    let mut mcp_grant_no_gdis =
+        ConsentGrant::default_patient_mcp("g-no-gdis", "p-pgx", "MCP", "h1", now, 24);
+    let snap_no_gdis = authorize_snapshot(
+        "p-pgx",
+        ActorRole::ExternalMcpAgent {
+            grant_id: "g-no-gdis".into(),
+            client_name: "MCP".into(),
+        },
+        &PolicyMode::ConsentFilteredGrant(mcp_grant_no_gdis.clone()),
+        pgx_envs.clone(),
+        lex,
+        now,
+    )
+    .unwrap();
+    let chart_no_gdis = compile_chart(&snap_no_gdis, lex, now);
+
+    mcp_grant_no_gdis
+        .allowed_sensitivities
+        .push(SensitivityTag::Genetic);
+    let snap_with_gdis = authorize_snapshot(
+        "p-pgx",
+        ActorRole::ExternalMcpAgent {
+            grant_id: "g-no-gdis".into(),
+            client_name: "MCP".into(),
+        },
+        &PolicyMode::ConsentFilteredGrant(mcp_grant_no_gdis),
+        pgx_envs,
+        lex,
+        now,
+    )
+    .unwrap();
+    let chart_with_gdis = compile_chart(&snap_with_gdis, lex, now);
+    c.check(
+        "CPIC Pharmacogenomics blocks all 5 gene-drug pairs & enforces GDIS Genetic consent firewall",
+        chart_pgx.pgx_markers.len() == 5
+            && all_pgx_block
+            && chart_no_gdis.completeness == ChartCompleteness::PartialRecordWithheld
+            && chart_no_gdis.pgx_markers.is_empty()
+            && chart_with_gdis.pgx_markers.len() == 5,
+        &format!(
+            "pgx_len={}, all_block={}, no_gdis={}/{:?}, with_gdis={}",
+            chart_pgx.pgx_markers.len(),
+            all_pgx_block,
+            chart_no_gdis.pgx_markers.len(),
+            chart_no_gdis.completeness,
+            chart_with_gdis.pgx_markers.len()
+        ),
+    );
+
+    // 2. Geriatric Anticholinergic Cognitive Burden (ACB)
+    let active_dph = StoredResourceEnvelope::new(
+        "p-acb-old",
+        "ehr",
+        TrustTier::ClinicianVerifiedEhr,
+        "v1",
+        now,
+        None,
+        json!({
+            "resourceType": "MedicationRequest",
+            "id": "m-dph",
+            "status": "active",
+            "medicationCodeableConcept": {
+                "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "3498", "display": "Diphenhydramine" }],
+                "text": "Diphenhydramine"
+            }
+        }),
+    )
+    .unwrap();
+    let old_snap = authorize_snapshot(
+        "p-acb-old",
+        ActorRole::Clinician {
+            clinician_id: "c1".into(),
+            display_name: "Dr".into(),
+        },
+        &PolicyMode::FullClinician,
+        vec![
+            env_pat("p-acb-old", "p-acb-old", "1952-01-01"),
+            nkda_obs("p-acb-old", "nkda-old"),
+            active_dph,
+        ],
+        lex,
+        now,
+    )
+    .unwrap();
+    let chart_old = compile_chart(&old_snap, lex, now);
+    let r_acb_old = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Amitriptyline".into(),
+            rxnorm_code: Some("704".into()),
+            dose_mg: Some(25.0),
+            daily_frequency: Some(1.0),
+            sig: "25mg QHS".into(),
+        },
+        &chart_old,
+        lex,
+        now,
+    );
+    let young_snap = authorize_snapshot(
+        "p-acb-young",
+        ActorRole::Clinician {
+            clinician_id: "c1".into(),
+            display_name: "Dr".into(),
+        },
+        &PolicyMode::FullClinician,
+        vec![
+            env_pat("p-acb-young", "p-acb-young", "1994-06-01"),
+            nkda_obs("p-acb-young", "nkda-young"),
+        ],
+        lex,
+        now,
+    )
+    .unwrap();
+    let chart_young = compile_chart(&young_snap, lex, now);
+    let r_acb_young = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Amitriptyline".into(),
+            rxnorm_code: Some("704".into()),
+            dose_mg: Some(25.0),
+            daily_frequency: Some(1.0),
+            sig: "25mg QHS".into(),
+        },
+        &chart_young,
+        lex,
+        now,
+    );
+    c.check(
+        "Geriatric ACB burden blocks >= 5 (74y Diphenhydramine+Amitriptyline=6) & skips adults < 65y",
+        r_acb_old
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "GERIATRIC-ACB-BURDEN" && f.severity == SafetySeverity::Block)
+            && !r_acb_young
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "GERIATRIC-ACB-BURDEN"),
+        &format!(
+            "old={:?}, young={:?}",
+            r_acb_old.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>(),
+            r_acb_young.findings.iter().map(|f| (&f.rule_id, f.severity)).collect::<Vec<_>>()
+        ),
+    );
+
+    // Setup live in-process router for Checks 3..6
+    let store = SqliteFhirStore::open_in_memory(b"gate12-store-key-32bytes-0000001").unwrap();
+    seed_synthetic_patients(&store, now).unwrap();
+    let app = build_router(AppState::with_defaults(
+        store,
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    ));
+
+    let pat_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/patient/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "patient_id": MARIA_ID, "passcode": "1234" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pat_jwt = serde_json::from_slice::<Value>(
+        &axum::body::to_bytes(pat_login.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap()["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let clin_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/clinician/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "clinician_id": "clinician-demo-1", "passcode": "4829" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let clin_jwt = serde_json::from_slice::<Value>(
+        &axum::body::to_bytes(clin_login.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap()["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // 3. Bidirectional C-CDA R2.1 XML Export & Round-Trip
+    let ccda_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/patients/{}/export-ccda", MARIA_ID))
+                .header("authorization", format!("Bearer {}", pat_jwt))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ccda_status = ccda_resp.status();
+    let ccda_ct = ccda_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let ccda_xml = String::from_utf8(
+        axum::body::to_bytes(ccda_resp.into_body(), 262_144)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap_or_default();
+    let ccda_reparsed = parse_ccda_to_fhir_bundle(&ccda_xml, MARIA_ID);
+    let ccda_ok = ccda_status == StatusCode::OK
+        && ccda_ct.contains("application/xml")
+        && ccda_reparsed.as_ref().is_ok_and(|r| {
+            r.resource_counts.get("Patient").copied().unwrap_or(0) >= 1
+                && r.resource_counts
+                    .get("AllergyIntolerance")
+                    .copied()
+                    .unwrap_or(0)
+                    >= 1
+                && r.resource_counts
+                    .get("MedicationRequest")
+                    .copied()
+                    .unwrap_or(0)
+                    >= 1
+                && r.resource_counts.get("Condition").copied().unwrap_or(0) >= 1
+                && r.resource_counts.get("Observation").copied().unwrap_or(0) >= 1
+        });
+    c.check(
+        "Bidirectional C-CDA R2.1 XML export returns valid XML & round-trips all 5 clinical sections",
+        ccda_ok,
+        &format!("status={}, ct={}, counts={:?}", ccda_status, ccda_ct, ccda_reparsed.map(|r| r.resource_counts)),
+    );
+
+    // 4. Bulk FHIR R4 NDJSON Export & Round-Trip
+    let bulk_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/fhir/bulk/export-ndjson")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bulk_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/fhir/bulk/export-ndjson")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bulk_status = bulk_resp.status();
+    let bulk_ct = bulk_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let bulk_body = String::from_utf8(
+        axum::body::to_bytes(bulk_resp.into_body(), 1_048_576)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap_or_default();
+    let bulk_parsed = smart_backend::parse_bulk_ndjson_lines(&bulk_body, 1000);
+    c.check(
+        "Bulk FHIR R4 NDJSON export enforces 401 & emits application/fhir+ndjson round-trippable lines",
+        bulk_unauth.status() == StatusCode::UNAUTHORIZED
+            && bulk_status == StatusCode::OK
+            && bulk_ct.contains("application/fhir+ndjson")
+            && bulk_parsed.as_ref().is_ok_and(|rows| rows.len() >= 10),
+        &format!(
+            "unauth={}, status={}, ct={}, parsed={:?}",
+            bulk_unauth.status(),
+            bulk_status,
+            bulk_ct,
+            bulk_parsed.as_ref().map(|r| r.len())
+        ),
+    );
+
+    // 5. HTTP PHI Security Headers Middleware
+    let chart_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/patients/{}/chart", MARIA_ID))
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let posture_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/system/security-posture")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let has_sec_headers = |hdrs: &axum::http::HeaderMap| {
+        hdrs.get("x-content-type-options")
+            .and_then(|v| v.to_str().ok())
+            == Some("nosniff")
+            && hdrs.get("x-frame-options").and_then(|v| v.to_str().ok()) == Some("DENY")
+            && hdrs.get("referrer-policy").and_then(|v| v.to_str().ok()) == Some("no-referrer")
+            && hdrs.get("cache-control").and_then(|v| v.to_str().ok()) == Some("no-store")
+    };
+    let chart_sec_ok =
+        chart_resp.status() == StatusCode::OK && has_sec_headers(chart_resp.headers());
+    let posture_sec_ok =
+        posture_resp.status() == StatusCode::OK && has_sec_headers(posture_resp.headers());
+    c.check(
+        "HTTP PHI security headers (nosniff, DENY, no-referrer, no-store) present on chart & posture endpoints",
+        chart_sec_ok && posture_sec_ok,
+        &format!(
+            "chart_sec_ok={}, posture_sec_ok={}, chart_hdrs={:?}",
+            chart_sec_ok,
+            posture_sec_ok,
+            chart_resp.headers()
+        ),
+    );
+
+    // 6. Policy Version & Security Posture Verification
+    let rep_ver = evaluate_order_proposal(
+        &DraftOrderCandidate {
+            medication_name: "Clopidogrel".into(),
+            rxnorm_code: Some("32968".into()),
+            dose_mg: Some(75.0),
+            daily_frequency: Some(1.0),
+            sig: "75mg daily".into(),
+        },
+        &chart_pgx,
+        lex,
+        now,
+    );
+    let posture_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(posture_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    c.check(
+        "Policy engine reports nextehr-safety-v0.5.0 & security-posture exposes v0.5.0 + manifest SHA + valid audit chain",
+        POLICY_ENGINE_VERSION == "nextehr-safety-v0.5.0"
+            && rep_ver.policy_engine_version == "nextehr-safety-v0.5.0"
+            && posture_v["version"].as_str() == Some("0.5.0")
+            && posture_v["version"].as_str() == Some(env!("CARGO_PKG_VERSION"))
+            && posture_v["terminology_manifest"]["dataset_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64)
+            && posture_v["audit_chain_valid"].as_bool() == Some(true),
+        &format!("policy={}, posture={}", rep_ver.policy_engine_version, posture_v),
     );
 
     c

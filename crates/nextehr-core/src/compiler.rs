@@ -133,6 +133,15 @@ pub struct SafetyBanner {
     pub completeness: ChartCompleteness,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledPgxMarker {
+    pub gene: String,
+    pub phenotype: String,
+    pub loinc: Option<String>,
+    pub trust_tier: TrustTier,
+    pub provenance: ProvenanceRef,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledChart {
     pub patient_id: String,
@@ -152,6 +161,8 @@ pub struct CompiledChart {
     pub safety_readset_sha256: String,
     #[serde(default)]
     pub terminology_sha256: String,
+    #[serde(default)]
+    pub pgx_markers: Vec<CompiledPgxMarker>,
 }
 
 /// Shared deterministic read-set digest across all non-quarantined safety-relevant envelopes.
@@ -215,6 +226,9 @@ impl CompiledChart {
         for d in &self.documents {
             candidates.push(&d.provenance);
         }
+        for p in &self.pgx_markers {
+            candidates.push(&p.provenance);
+        }
 
         candidates.into_iter().find(|p| {
             p.citation_tag() == ref_key
@@ -258,6 +272,7 @@ pub fn compile_chart(
     let mut documents: Vec<CompiledDocument> = Vec::new();
     let mut quarantine: Vec<QuarantinedResource> = Vec::new();
     let mut contradictions: Vec<ContradictionFlag> = Vec::new();
+    let mut pgx_markers: Vec<CompiledPgxMarker> = Vec::new();
     let mut readset_entries: Vec<String> = Vec::new();
 
     for env in sorted_envs {
@@ -648,6 +663,16 @@ pub fn compile_chart(
                             is_abnormal: q_val >= 1.0,
                             points: vec![point],
                         });
+                } else if let Some((gene, phenotype)) =
+                    extract_pgx_marker(raw, loinc.as_deref(), &text)
+                {
+                    pgx_markers.push(CompiledPgxMarker {
+                        gene,
+                        phenotype,
+                        loinc,
+                        trust_tier: env.trust_tier,
+                        provenance: prov,
+                    });
                 } else {
                     quarantine.push(QuarantinedResource {
                         resource_type: env.resource_type.clone(),
@@ -974,6 +999,13 @@ pub fn compile_chart(
     });
     contradictions.sort_by(|a, b| a.code.cmp(&b.code).then(a.summary.cmp(&b.summary)));
     quarantine.sort_by(|a, b| a.resource_id.cmp(&b.resource_id));
+    pgx_markers.sort_by(|a, b| {
+        a.gene
+            .cmp(&b.gene)
+            .then_with(|| a.phenotype.cmp(&b.phenotype))
+            .then_with(|| a.provenance.resource_id.cmp(&b.provenance.resource_id))
+            .then_with(|| a.provenance.version_id.cmp(&b.provenance.version_id))
+    });
 
     let completeness = snapshot.completeness().clone();
     CompiledChart {
@@ -1009,6 +1041,7 @@ pub fn compile_chart(
         unprocessed_quarantine: quarantine,
         safety_readset_sha256,
         terminology_sha256,
+        pgx_markers,
     }
 }
 
@@ -1211,6 +1244,53 @@ fn extract_qualitative_pregnancy_point(raw: &Value) -> Option<(f64, String)> {
         }
     }
     None
+}
+
+fn extract_pgx_marker(raw: &Value, loinc: Option<&str>, text: &str) -> Option<(String, String)> {
+    let lower = text.to_lowercase();
+    let code_trimmed = loinc.map(str::trim).unwrap_or_default();
+    let gene = if code_trimmed == "57132-3" || lower.contains("cyp2c19") {
+        "CYP2C19"
+    } else if code_trimmed == "79716-7" || lower.contains("cyp2d6") {
+        "CYP2D6"
+    } else if code_trimmed == "50956-2"
+        || lower.contains("hla-b*5701")
+        || lower.contains("hla-b5701")
+    {
+        "HLA-B*5701"
+    } else if code_trimmed == "79712-6"
+        || lower.contains("hla-b*1502")
+        || lower.contains("hla-b1502")
+    {
+        "HLA-B*1502"
+    } else if code_trimmed == "79723-3" || lower.contains("tpmt") || lower.contains("nudt15") {
+        "TPMT"
+    } else {
+        return None;
+    };
+
+    let phenotype = raw
+        .pointer("/valueCodeableConcept/text")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            raw.pointer("/valueCodeableConcept/coding/0/display")
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| raw.get("valueString").and_then(|v| v.as_str()))
+        .or_else(|| {
+            raw.pointer("/interpretation/0/text")
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            raw.pointer("/interpretation/0/coding/0/display")
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Detected")
+        .to_string();
+
+    Some((gene.to_string(), phenotype))
 }
 
 pub fn check_allergy_map_has_unknown(status: &AllergyStatus) -> bool {

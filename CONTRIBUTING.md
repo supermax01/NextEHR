@@ -29,14 +29,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 # 2. Run workspace unit tests
 cargo test --workspace --locked
 
-# 3. Run the 11-gate clinical safety, privacy, cryptography & interop evaluation harness
+# 3. Run the 12-gate clinical safety, privacy, cryptography & interop evaluation harness
 cargo run --locked -p nextehr-eval
 
 # 4. Verify frontend TypeScript & Vite production build
 cd frontend && npm ci && npm run build
 ```
 
-All 11 evaluation gates (`77/77` checks), formatting/Clippy checks, and workspace unit tests must pass without regressions before merging.
+All 12 evaluation gates (`83/83` checks), formatting/Clippy checks, and workspace unit tests must pass without regressions before merging.
 
 ## Reporting Security Issues
 

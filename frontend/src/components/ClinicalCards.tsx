@@ -98,6 +98,11 @@ export function SafetyStrip({ chart }: { chart: CompiledChart }) {
       {b.hepatic_impairment_indicator && (
         <span className="badge badge-block">Hepatic Impairment</span>
       )}
+      {chart.pgx_markers && chart.pgx_markers.length > 0 && (
+        <span className="badge badge-warn">
+          PGx: {chart.pgx_markers.map((m) => `${m.gene} (${m.phenotype})`).join(", ")}
+        </span>
+      )}
       {b.completeness === "partial_record_withheld" && (
         <span className="badge badge-indeterminate">
           Partial Record — Privacy Segments Withheld
@@ -392,6 +397,7 @@ export function ProposalSignCard({
   const [ackWarn, setAckWarn] = useState(false);
   const [overrideRationale, setOverrideRationale] = useState("clinical_benefit_outweighs_risk");
   const [overrideComment, setOverrideComment] = useState("");
+  const [stepUpPasscode, setStepUpPasscode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [erxStatus, setErxStatus] = useState<string | null>(null);
@@ -418,9 +424,21 @@ export function ProposalSignCard({
     setErr(null);
     setSubmitting(true);
     try {
+      let stepUpToken: string | undefined;
+      if (!remote && needsBlockOverride && stepUpPasscode.trim() && clinicianJwt) {
+        const ch = await api.stepUpChallenge(proposal.proposal_id, clinicianJwt);
+        const ver = await api.stepUpVerify(
+          ch.challenge_id,
+          ch.nonce,
+          stepUpPasscode.trim(),
+          clinicianJwt
+        );
+        stepUpToken = ver.step_up_token;
+      }
       const data = remote
         ? await api.remoteFhirCommit(proposal.proposal_id, buildSignOff(), clinicianJwt)
-        : await api.signProposal(proposal.proposal_id, buildSignOff(), clinicianJwt);
+        : await api.signProposal(proposal.proposal_id, buildSignOff(), clinicianJwt, stepUpToken);
+      setStepUpPasscode("");
       if (data.mode === "unknown_outcome") {
         setErr(
           `Remote outbox intent ${data.intent_id} returned unknown_outcome — reconcile with remote EHR before retrying; do not duplicate order.`
@@ -548,6 +566,13 @@ export function ProposalSignCard({
                 placeholder="Enter mandatory clinical override justification (min 8 chars)..."
                 value={overrideComment}
                 onChange={(e) => setOverrideComment(e.target.value)}
+              />
+              <input
+                type="password"
+                className="input"
+                placeholder="Step-up passcode (optional in synthetic_only, required in live_phi)..."
+                value={stepUpPasscode}
+                onChange={(e) => setStepUpPasscode(e.target.value)}
               />
             </div>
           )}

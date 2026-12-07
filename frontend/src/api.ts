@@ -12,6 +12,7 @@ import {
   ProposalKind,
   RemoteFhirStatus,
   SafetyReport,
+  SecurityPosture,
   ValidationResult,
   VerifiedOAuthClient,
   WorkspaceResponse,
@@ -34,6 +35,15 @@ async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
     throw new ApiError(res.status, text || `HTTP ${res.status}`);
   }
   return res.json() as Promise<T>;
+}
+
+async function textReq(url: string, init?: RequestInit): Promise<string> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const text = await res.text();
+    throw new ApiError(res.status, text || `HTTP ${res.status}`);
+  }
+  return res.text();
 }
 
 function authHeaders(jwt?: string, shareSession?: string): Record<string, string> {
@@ -474,16 +484,26 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  securityPosture: (clinicianJwt: string) =>
-    jsonReq<{
-      version: string;
-      data_class: string;
-      active_kek_id: string;
-      audit_chain_valid: boolean;
-      audit_chain_length: number;
-    }>("/api/v1/system/security-posture", {
+  securityPosture: (clinicianJwt: string, signal?: AbortSignal) =>
+    jsonReq<SecurityPosture>("/api/v1/system/security-posture", {
       headers: authHeaders(clinicianJwt),
+      signal,
     }),
+
+  exportCcda: (patientId: string, jwt?: string) =>
+    textReq(`/api/v1/patients/${encodeURIComponent(patientId)}/export-ccda`, {
+      headers: authHeaders(jwt),
+    }),
+
+  bulkExportNdjson: (clinicianJwt?: string, patientId?: string) =>
+    textReq(
+      patientId
+        ? `/api/v1/fhir/bulk/export-ndjson?patient_id=${encodeURIComponent(patientId)}`
+        : "/api/v1/fhir/bulk/export-ndjson",
+      {
+        headers: authHeaders(clinicianJwt),
+      }
+    ),
 
   stepUpChallenge: (proposalId: string, clinicianJwt: string) =>
     jsonReq<{
