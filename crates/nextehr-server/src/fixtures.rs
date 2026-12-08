@@ -1,4 +1,7 @@
-use crate::store::SqliteFhirStore;
+use crate::store::{
+    InBasketCategory, InBasketItem, InBasketPriority, InBasketRefillCandidate, InBasketStatus,
+    SqliteFhirStore,
+};
 use chrono::{DateTime, Duration, Utc};
 use nextehr_core::consent::ConsentGrant;
 use nextehr_core::fhir::{StoreError, StoredResourceEnvelope, sha256_hex};
@@ -40,6 +43,9 @@ pub fn seed_synthetic_patients(
     );
     store.save_consent_grant(&grant)?;
     store.seed_demo_accounts(now)?;
+    for item in default_v09_inbasket_items(now) {
+        store.save_inbasket_item(&item, None, now)?;
+    }
     Ok(())
 }
 
@@ -64,6 +70,330 @@ pub fn ensure_v08_demo_fixtures(
     }
     store.seed_demo_accounts(now)?;
     Ok(())
+}
+
+/// Idempotent v0.9 fixture top-up for an already-seeded SyntheticOnly DB.
+pub fn ensure_v09_demo_fixtures(
+    store: &SqliteFhirStore,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    ensure_v08_demo_fixtures(store, now)?;
+    let patients = store.list_patients()?;
+
+    if patients.iter().any(|p| p.patient_id == MARIA_ID) {
+        if !store.has_resource(MARIA_ID, "Immunization", "imm-maria-flu-prior")? {
+            store.upsert_envelope(&maria_v09_flu_prior(now))?;
+        }
+        if !store.has_resource(MARIA_ID, "ServiceRequest", "sr-maria-nephrology-referral")? {
+            store.upsert_envelope(&maria_v09_nephrology_referral(now))?;
+        }
+        if !store.has_resource(MARIA_ID, "ServiceRequest", "sr-maria-uacr-lab")? {
+            store.upsert_envelope(&maria_v09_uacr_lab(now))?;
+        }
+    }
+
+    if patients.iter().any(|p| p.patient_id == DAVID_ID) {
+        if !store.has_resource(DAVID_ID, "Immunization", "imm-david-flu-current")? {
+            store.upsert_envelope(&david_v09_flu_current(now))?;
+        }
+        if !store.has_resource(DAVID_ID, "ServiceRequest", "sr-david-echo-followup")? {
+            store.upsert_envelope(&david_v09_echo_followup(now))?;
+        }
+    }
+
+    for item in default_v09_inbasket_items(now) {
+        if patients.iter().any(|p| p.patient_id == item.patient_id)
+            && !store.has_inbasket_item(&item.item_id)?
+        {
+            store.save_inbasket_item(&item, None, now)?;
+        }
+    }
+    Ok(())
+}
+
+fn maria_v09_flu_prior(now: DateTime<Utc>) -> StoredResourceEnvelope {
+    let occ = now - Duration::days(420);
+    StoredResourceEnvelope::new(
+        MARIA_ID,
+        "epic-us-core",
+        TrustTier::ClinicianVerifiedEhr,
+        "v1",
+        occ,
+        Some(occ),
+        json!({
+            "resourceType": "Immunization",
+            "id": "imm-maria-flu-prior",
+            "status": "completed",
+            "primarySource": true,
+            "vaccineCode": {
+                "coding": [{
+                    "system": "http://hl7.org/fhir/sid/cvx",
+                    "code": "197",
+                    "display": "Influenza, high-dose seasonal"
+                }],
+                "text": "Influenza, high-dose seasonal"
+            },
+            "patient": { "reference": format!("Patient/{}", MARIA_ID) },
+            "occurrenceDateTime": occ.to_rfc3339(),
+            "lotNumber": "HD-2025-44",
+            "performer": [{ "actor": { "display": "Dr. Elena Rostova, MD" } }]
+        }),
+    )
+    .unwrap()
+}
+
+fn maria_v09_nephrology_referral(now: DateTime<Utc>) -> StoredResourceEnvelope {
+    let ts = now - Duration::days(5);
+    StoredResourceEnvelope::new(
+        MARIA_ID,
+        "epic-us-core",
+        TrustTier::ClinicianVerifiedEhr,
+        "v1",
+        ts,
+        Some(ts),
+        json!({
+            "resourceType": "ServiceRequest",
+            "id": "sr-maria-nephrology-referral",
+            "status": "active",
+            "intent": "order",
+            "priority": "urgent",
+            "category": [{
+                "coding": [{
+                    "system": "http://snomed.info/sct",
+                    "code": "3457005",
+                    "display": "Patient referral"
+                }],
+                "text": "referral"
+            }],
+            "code": {
+                "coding": [{
+                    "system": "http://snomed.info/sct",
+                    "code": "306206005",
+                    "display": "Referral to nephrology service"
+                }],
+                "text": "Referral to nephrology service"
+            },
+            "subject": { "reference": format!("Patient/{}", MARIA_ID) },
+            "authoredOn": ts.to_rfc3339(),
+            "requester": { "display": "Dr. Elena Rostova, MD" },
+            "reasonCode": [{ "text": "CKD stage progression (eGFR 28 mL/min/1.73m²)" }]
+        }),
+    )
+    .unwrap()
+}
+
+fn maria_v09_uacr_lab(now: DateTime<Utc>) -> StoredResourceEnvelope {
+    let ts = now - Duration::days(5);
+    StoredResourceEnvelope::new(
+        MARIA_ID,
+        "epic-us-core",
+        TrustTier::ClinicianVerifiedEhr,
+        "v1",
+        ts,
+        Some(ts),
+        json!({
+            "resourceType": "ServiceRequest",
+            "id": "sr-maria-uacr-lab",
+            "status": "active",
+            "intent": "order",
+            "priority": "routine",
+            "category": [{
+                "coding": [{
+                    "system": "http://snomed.info/sct",
+                    "code": "108252007",
+                    "display": "Laboratory procedure"
+                }],
+                "text": "laboratory"
+            }],
+            "code": {
+                "coding": [{
+                    "system": "http://loinc.org",
+                    "code": "14959-1",
+                    "display": "Microalbumin/Creatinine [Mass Ratio] in Urine"
+                }],
+                "text": "Microalbumin/Creatinine [Mass Ratio] in Urine"
+            },
+            "subject": { "reference": format!("Patient/{}", MARIA_ID) },
+            "authoredOn": ts.to_rfc3339(),
+            "requester": { "display": "Dr. Elena Rostova, MD" },
+            "reasonCode": [{ "text": "KDIGO albuminuria A-stage classification" }]
+        }),
+    )
+    .unwrap()
+}
+
+fn david_v09_flu_current(now: DateTime<Utc>) -> StoredResourceEnvelope {
+    let occ = now - Duration::days(45);
+    StoredResourceEnvelope::new(
+        DAVID_ID,
+        "epic-us-core",
+        TrustTier::ClinicianVerifiedEhr,
+        "v1",
+        occ,
+        Some(occ),
+        json!({
+            "resourceType": "Immunization",
+            "id": "imm-david-flu-current",
+            "status": "completed",
+            "primarySource": true,
+            "vaccineCode": {
+                "coding": [{
+                    "system": "http://hl7.org/fhir/sid/cvx",
+                    "code": "141",
+                    "display": "Influenza, seasonal, injectable"
+                }],
+                "text": "Influenza, seasonal, injectable"
+            },
+            "patient": { "reference": format!("Patient/{}", DAVID_ID) },
+            "occurrenceDateTime": occ.to_rfc3339(),
+            "lotNumber": "QIV-2026-88",
+            "performer": [{ "actor": { "display": "Dr. Elena Rostova, MD" } }]
+        }),
+    )
+    .unwrap()
+}
+
+fn david_v09_echo_followup(now: DateTime<Utc>) -> StoredResourceEnvelope {
+    let ts = now - Duration::days(3);
+    StoredResourceEnvelope::new(
+        DAVID_ID,
+        "epic-us-core",
+        TrustTier::ClinicianVerifiedEhr,
+        "v1",
+        ts,
+        Some(ts),
+        json!({
+            "resourceType": "ServiceRequest",
+            "id": "sr-david-echo-followup",
+            "status": "active",
+            "intent": "order",
+            "priority": "routine",
+            "category": [{
+                "coding": [{
+                    "system": "http://snomed.info/sct",
+                    "code": "363679005",
+                    "display": "Imaging"
+                }],
+                "text": "imaging"
+            }],
+            "code": {
+                "coding": [{
+                    "system": "http://snomed.info/sct",
+                    "code": "40701008",
+                    "display": "Transthoracic echocardiography"
+                }],
+                "text": "Transthoracic echocardiography"
+            },
+            "subject": { "reference": format!("Patient/{}", DAVID_ID) },
+            "authoredOn": ts.to_rfc3339(),
+            "requester": { "display": "Dr. Elena Rostova, MD" },
+            "reasonCode": [{ "text": "HFrEF LVEF 35% reassessment post-GDMT" }]
+        }),
+    )
+    .unwrap()
+}
+
+fn default_v09_inbasket_items(now: DateTime<Utc>) -> Vec<InBasketItem> {
+    let marcus_subj = "Home blood pressure cuff readings around 148/92";
+    let marcus_body = "Hi Dr. Rostova, my home blood pressure cuff readings this week have been around 148/92 mmHg without chest pain or dizziness. Should I come in for a clinic BP check and confirm my drug allergy status?";
+    let marcus_rf = nextehr_core::grounding::detect_patient_red_flags(&format!(
+        "{} {}",
+        marcus_subj, marcus_body
+    ));
+
+    vec![
+        InBasketItem {
+            item_id: "ib-maria-critical-k".to_string(),
+            patient_id: MARIA_ID.to_string(),
+            patient_name: "Maria Elena Garcia".to_string(),
+            category: InBasketCategory::LabResult,
+            priority: InBasketPriority::Stat,
+            status: InBasketStatus::Unread,
+            subject: "Critical Lab: Potassium 5.2 mmol/L on Lisinopril + CKD (eGFR 28)"
+                .to_string(),
+            body: "Verified Quest Serum Potassium returned at 5.2 mmol/L (> 5.0 mmol/L threshold) in a patient with verified eGFR 28 mL/min/1.73m² on active Lisinopril 20 mg daily. Review RAAS dosing and order repeat BMP."
+                .to_string(),
+            created_at: now - Duration::hours(4),
+            updated_at: now - Duration::hours(4),
+            lab_citation: Some("Observation/obs-k-1#v1".to_string()),
+            refill_candidate: None,
+            red_flag: None,
+            replies: Vec::new(),
+            acknowledged_by: None,
+            resolved_by: None,
+            staged_proposal_id: None,
+            lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+        },
+        InBasketItem {
+            item_id: "ib-maria-metformin-refill".to_string(),
+            patient_id: MARIA_ID.to_string(),
+            patient_name: "Maria Elena Garcia".to_string(),
+            category: InBasketCategory::RxRefill,
+            priority: InBasketPriority::Urgent,
+            status: InBasketStatus::Unread,
+            subject: "Pharmacy Renewal Request: Metformin 1000 mg PO BID".to_string(),
+            body: "Community pharmacy renewal request for Metformin 1000 mg oral tablet (Take 1000 mg PO twice daily, 0 refills remaining). Requires live two-phase safety gate review against current eGFR."
+                .to_string(),
+            created_at: now - Duration::hours(6),
+            updated_at: now - Duration::hours(6),
+            lab_citation: None,
+            refill_candidate: Some(InBasketRefillCandidate {
+                medication_name: "Metformin".to_string(),
+                rxnorm_code: Some("6809".to_string()),
+                dose_mg: Some(1000.0),
+                daily_frequency: Some(2.0),
+                sig: "1000 mg PO BID".to_string(),
+            }),
+            red_flag: None,
+            replies: Vec::new(),
+            acknowledged_by: None,
+            resolved_by: None,
+            staged_proposal_id: None,
+            lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+        },
+        InBasketItem {
+            item_id: "ib-david-pgx-result".to_string(),
+            patient_id: DAVID_ID.to_string(),
+            patient_name: "David Chen".to_string(),
+            category: InBasketCategory::LabResult,
+            priority: InBasketPriority::Stat,
+            status: InBasketStatus::Unread,
+            subject: "Actionable PGx Result: CYP2C19 *2/*2 Poor Metabolizer on active Clopidogrel"
+                .to_string(),
+            body: "CPIC Level A / FDA Boxed Warning alert: CYP2C19 *2/*2 Poor Metabolizer confirmed in patient with CAD s/p PCI drug-eluting stent on active Clopidogrel 75 mg daily. Evaluate conversion to Ticagrelor or Prasugrel."
+                .to_string(),
+            created_at: now - Duration::hours(3),
+            updated_at: now - Duration::hours(3),
+            lab_citation: Some("Observation/obs-david-cyp2c19#v1".to_string()),
+            refill_candidate: None,
+            red_flag: None,
+            replies: Vec::new(),
+            acknowledged_by: None,
+            resolved_by: None,
+            staged_proposal_id: None,
+            lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+        },
+        InBasketItem {
+            item_id: "ib-marcus-bp-msg".to_string(),
+            patient_id: MARCUS_ID.to_string(),
+            patient_name: "Marcus Vance".to_string(),
+            category: InBasketCategory::PatientMessage,
+            priority: InBasketPriority::Routine,
+            status: InBasketStatus::Unread,
+            subject: marcus_subj.to_string(),
+            body: marcus_body.to_string(),
+            created_at: now - Duration::hours(12),
+            updated_at: now - Duration::hours(12),
+            lab_citation: None,
+            refill_candidate: None,
+            red_flag: Some(marcus_rf),
+            replies: Vec::new(),
+            acknowledged_by: None,
+            resolved_by: None,
+            staged_proposal_id: None,
+            lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+        },
+    ]
 }
 
 fn maria_v08_encounter(now: DateTime<Utc>) -> StoredResourceEnvelope {
@@ -530,6 +860,9 @@ fn seed_maria(store: &SqliteFhirStore, now: DateTime<Utc>) -> Result<(), StoreEr
         )
         .unwrap(),
         maria_v08_encounter(now),
+        maria_v09_flu_prior(now),
+        maria_v09_nephrology_referral(now),
+        maria_v09_uacr_lab(now),
     ];
 
     for env in items {
@@ -1221,6 +1554,8 @@ fn seed_david(store: &SqliteFhirStore, now: DateTime<Utc>) -> Result<(), StoreEr
             }),
         )
         .unwrap(),
+        david_v09_flu_current(now),
+        david_v09_echo_followup(now),
     ];
 
     for env in items {
@@ -1497,6 +1832,190 @@ mod tests {
                 now,
             )
             .unwrap();
+        assert!(store.verify_audit_chain().is_ok());
+    }
+
+    #[tokio::test]
+    async fn v09_fixtures_encrypt_inbasket_and_support_atomic_med_discontinue_and_shred() {
+        use nextehr_core::clinical_intel::{
+            HandoffAudience, build_handoff_summary, compute_clinical_scores,
+            compute_coding_preview, evaluate_discontinuation_hazards,
+        };
+        use nextehr_core::validator::validate_us_core_resource;
+
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let store = SqliteFhirStore::open_in_memory(b"fixtures-v09-test-key-32bytes-01").unwrap();
+        seed_synthetic_patients(&store, now).unwrap();
+        ensure_v09_demo_fixtures(&store, now).unwrap();
+
+        // Validate US Core structure of v0.9 seeded Immunization & ServiceRequest envelopes
+        for env in [
+            maria_v09_flu_prior(now),
+            maria_v09_nephrology_referral(now),
+            maria_v09_uacr_lab(now),
+            david_v09_flu_current(now),
+            david_v09_echo_followup(now),
+        ] {
+            let vr = validate_us_core_resource(&env.raw_json);
+            assert!(vr.valid, "US Core validation failed: {:?}", vr.issues);
+        }
+
+        // Verify InBasket ciphertexts at rest start with enc:v1: and never contain plaintext PHI
+        let maria_ciphers = store.raw_inbasket_ciphertexts_for_test(MARIA_ID).unwrap();
+        assert_eq!(maria_ciphers.len(), 2);
+        for ct in &maria_ciphers {
+            assert!(ct.starts_with("enc:v1:"));
+            assert!(!ct.contains("Metformin"));
+            assert!(!ct.contains("Potassium"));
+        }
+        let all_ib = store.list_inbasket_items(None, None).unwrap();
+        assert_eq!(all_ib.len(), 4);
+        assert_eq!(all_ib[0].priority, InBasketPriority::Stat);
+
+        // Verify David discontinuation guard on Clopidogrel vs Maria zero hazard on Metformin
+        let david_envs = store.fetch_patient_envelopes(DAVID_ID).await.unwrap();
+        let david_snap = authorize_snapshot(
+            DAVID_ID,
+            ActorRole::Clinician {
+                clinician_id: "clinician-demo-1".into(),
+                display_name: "Dr. Elena Rostova, MD".into(),
+            },
+            &PolicyMode::FullClinician,
+            david_envs,
+            &lex,
+            now,
+        )
+        .unwrap();
+        let david_chart = compile_chart(&david_snap, &lex, now);
+        let david_hazards =
+            evaluate_discontinuation_hazards(&david_chart, "med-david-clopidogrel", &lex);
+        assert!(
+            david_hazards
+                .iter()
+                .any(|h| h.rule_id == "DISC-DAPT-P2Y12" && h.severity == "high_risk")
+        );
+
+        let maria_envs = store.fetch_patient_envelopes(MARIA_ID).await.unwrap();
+        let maria_snap = authorize_snapshot(
+            MARIA_ID,
+            ActorRole::Clinician {
+                clinician_id: "clinician-demo-1".into(),
+                display_name: "Dr. Elena Rostova, MD".into(),
+            },
+            &PolicyMode::FullClinician,
+            maria_envs,
+            &lex,
+            now,
+        )
+        .unwrap();
+        let maria_chart = compile_chart(&maria_snap, &lex, now);
+        assert!(evaluate_discontinuation_hazards(&maria_chart, "med-metformin", &lex).is_empty());
+
+        let maria_scores = compute_clinical_scores(&maria_chart, &lex);
+        assert_eq!(maria_scores.kdigo_ckd.g_stage.as_deref(), Some("G4"));
+        assert!(maria_scores.kdigo_ckd.problem_list_discordance.is_some());
+
+        let maria_coding = compute_coding_preview(&maria_chart, 0, 1);
+        assert_eq!(maria_coding.mdm.suggested_cpt, "99215");
+        assert!(
+            maria_coding
+                .diagnoses
+                .iter()
+                .any(|d| d.icd10_code == "E11.22")
+        );
+        assert!(
+            maria_coding
+                .diagnoses
+                .iter()
+                .any(|d| d.icd10_code == "F11.20" && d.part2_tpo_consent_required)
+        );
+
+        // Discontinue Maria's Metformin atomically -> bumps version to v2, changes safety_readset_sha256, clears Block & GAP-METFORMIN-EGFR
+        let old_sha = maria_chart.safety_readset_sha256.clone();
+        let outcome = store
+            .update_medication_status(
+                MARIA_ID,
+                "med-metformin",
+                "stopped",
+                Some("700379002"),
+                "Contraindicated at verified eGFR 28 mL/min/1.73m2",
+                None,
+                Some(&old_sha),
+                "clinician-demo-1",
+                "Dr. Elena Rostova, MD",
+                now,
+            )
+            .unwrap();
+        assert_eq!(outcome.new_version_id, "v2");
+        assert_eq!(outcome.new_status, "stopped");
+
+        let maria_envs_after = store.fetch_patient_envelopes(MARIA_ID).await.unwrap();
+        let maria_snap_after = authorize_snapshot(
+            MARIA_ID,
+            ActorRole::Clinician {
+                clinician_id: "clinician-demo-1".into(),
+                display_name: "Dr. Elena Rostova, MD".into(),
+            },
+            &PolicyMode::FullClinician,
+            maria_envs_after.clone(),
+            &lex,
+            now,
+        )
+        .unwrap();
+        let maria_chart_after = compile_chart(&maria_snap_after, &lex, now);
+        assert_ne!(maria_chart_after.safety_readset_sha256, old_sha);
+        let safety_after = evaluate_chart_read_side(&maria_chart_after, &lex, now);
+        assert!(
+            !safety_after
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "RENAL-METFORMIN-CONTRAINDICATED")
+        );
+        let gaps_after = compute_care_gaps(&maria_chart_after, &safety_after);
+        assert!(!gaps_after.iter().any(|g| g.gap_id == "GAP-METFORMIN-EGFR"));
+        assert!(gaps_after.iter().any(|g| g.gap_id == "GAP-IMM-INFLUENZA"));
+        assert!(
+            gaps_after
+                .iter()
+                .any(|g| g.gap_id == "GAP-IMM-PNEUMOCOCCAL")
+        );
+
+        // Verify unconsented Share AVS completely omits Part 2 Buprenorphine while showing stopped Metformin + pharmacy notice
+        let share_snap = authorize_snapshot(
+            MARIA_ID,
+            ActorRole::DoctorShareClinician {
+                share_id: "sh-1".into(),
+                clinician_name: "Dr. Share".into(),
+            },
+            &PolicyMode::SharePolicy {
+                share_id: "sh-1".into(),
+                clinician_name: "Dr. Share".into(),
+                include_sensitive: false,
+                include_unstructured_notes: false,
+            },
+            maria_envs_after,
+            &lex,
+            now,
+        )
+        .unwrap();
+        let share_chart = compile_chart(&share_snap, &lex, now);
+        let handoff =
+            build_handoff_summary(&share_chart, HandoffAudience::ClinicianShare, &[], &[], &[]);
+        let handoff_json = serde_json::to_string(&handoff).unwrap().to_lowercase();
+        assert!(!handoff_json.contains("buprenorphine"));
+        assert!(handoff_json.contains("metformin"));
+        assert!(handoff.privacy_notice.is_some());
+        assert!(handoff.patient_avs.pharmacy_cancellation_notice.is_some());
+
+        // Crypto-shred Marcus (who has an InBasket message) -> 0 residual rows & valid audit chain
+        store.shred_patient_vault(MARCUS_ID, now).unwrap();
+        assert_eq!(
+            store
+                .count_patient_residual_rows_for_test(MARCUS_ID)
+                .unwrap(),
+            0
+        );
         assert!(store.verify_audit_chain().is_ok());
     }
 }

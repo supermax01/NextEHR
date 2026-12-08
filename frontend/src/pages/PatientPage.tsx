@@ -3,15 +3,29 @@ import { ApiError, api } from "../api";
 import { CitedText, MedicationTimelineCard } from "../components/ClinicalCards";
 import { LongitudinalClinicalChart } from "../components/ClinicalCharts";
 import { ClinicalFlowsheet, EncountersNotesPanel } from "../components/ClinicalWorkflows";
+import {
+  PatientAvsAndVaccinesPanel,
+  PatientCareTeamMessagesPanel,
+} from "../components/ClinicalSuiteV09";
 import { ConsentMatrix } from "../components/ConsentMatrix";
-import { AuditEventRecord, CompiledChart, ConsentGrant, DemoAccountsInfo } from "../types";
+import {
+  AuditEventRecord,
+  CompiledChart,
+  ConsentGrant,
+  DemoAccountsInfo,
+  HandoffSummaryResponse,
+  PatientMessagesResponse,
+  SendPatientMessageResponse,
+} from "../types";
 import { LogOut, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import "../styles/workspace.css";
 
-type VaultTab = "companion" | "notes" | "vault" | "mcp";
+type VaultTab = "companion" | "avs" | "messages" | "notes" | "vault" | "mcp";
 
 const VAULT_TABS: { id: VaultTab; label: string }[] = [
   { id: "companion", label: "Health companion" },
+  { id: "avs", label: "After-visit & vaccines" },
+  { id: "messages", label: "Message care team" },
   { id: "notes", label: "Visits & notes" },
   { id: "vault", label: "Vault, IPS & share" },
   { id: "mcp", label: "AI & MCP control" },
@@ -72,6 +86,13 @@ export function PatientPage() {
     chain_length: number;
     events: AuditEventRecord[];
   } | null>(null);
+  const [handoffSummary, setHandoffSummary] = useState<HandoffSummaryResponse | null>(null);
+  const [handoffLoading, setHandoffLoading] = useState(false);
+  const [patientMessages, setPatientMessages] = useState<PatientMessagesResponse | null>(null);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [sendingMessage, setSendingMessage] = useState(false);
+  const [messagesErr, setMessagesErr] = useState<string | null>(null);
+  const [msgRedFlagBanner, setMsgRedFlagBanner] = useState<string | null>(null);
 
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
@@ -114,6 +135,13 @@ export function PatientPage() {
     setChart(null);
     setGrants([]);
     setAudit(null);
+    setHandoffSummary(null);
+    setHandoffLoading(false);
+    setPatientMessages(null);
+    setMessagesLoading(false);
+    setSendingMessage(false);
+    setMessagesErr(null);
+    setMsgRedFlagBanner(null);
     setChatReply(null);
     setCreatedShareId(null);
     setCreatedSharePasscode(null);
@@ -138,21 +166,45 @@ export function PatientPage() {
   }, [patientJwt]);
 
   async function refreshAll(pid: string, jwt: string, signal?: AbortSignal) {
-    // getChart is the single auth probe: a stale token yields one 401 (then logout) instead of three.
+    // getChart is the single auth probe: a stale token yields one 401 (then logout) instead of parallel 401s.
+    setHandoffLoading(true);
+    setMessagesLoading(true);
     const c = await api.getChart(pid, undefined, undefined, jwt, signal).catch((err) => {
       if (err instanceof ApiError && err.status === 401) throw err;
       if (err instanceof DOMException && err.name === "AbortError") throw err;
       return null;
     });
     if (signal?.aborted) return;
-    const [g, a] = await Promise.all([
+    const [g, a, hs, pm] = await Promise.all([
       api.listGrants(pid, jwt, signal),
       api.listAudit(pid, jwt, signal),
+      c
+        ? api.getHandoffSummary(pid, undefined, jwt, signal).catch((err) => {
+            if (err instanceof ApiError && err.status === 401) throw err;
+            if (err instanceof DOMException && err.name === "AbortError") throw err;
+            return null;
+          })
+        : Promise.resolve(null),
+      c
+        ? api.listPatientMessages(pid, jwt, signal).catch((err) => {
+            if (err instanceof ApiError && err.status === 401) throw err;
+            if (err instanceof DOMException && err.name === "AbortError") throw err;
+            setMessagesErr(err instanceof Error ? err.message : String(err));
+            return null;
+          })
+        : Promise.resolve(null),
     ]);
     if (signal?.aborted) return;
     if (c) setChart(c.chart);
     setGrants(g);
     setAudit(a);
+    setHandoffSummary(hs);
+    setHandoffLoading(false);
+    if (pm) {
+      setPatientMessages(pm);
+      setMessagesErr(null);
+    }
+    setMessagesLoading(false);
   }
 
   useEffect(() => {
@@ -401,6 +453,69 @@ export function PatientPage() {
     }
   }
 
+  async function handleRefreshMessages() {
+    if (!patientJwt) return;
+    setMessagesLoading(true);
+    setMessagesErr(null);
+    try {
+      const pm = await api.listPatientMessages(patientId, patientJwt);
+      setPatientMessages(pm);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handlePatientLogout();
+        return;
+      }
+      setMessagesErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMessagesLoading(false);
+    }
+  }
+
+  async function handleSendCareTeamMessage(
+    subject: string,
+    body: string
+  ): Promise<SendPatientMessageResponse | void> {
+    if (!patientJwt || sendingMessage) return;
+    setSendingMessage(true);
+    setMessagesErr(null);
+    setActionErr(null);
+    try {
+      const res = await api.sendPatientMessage(
+        patientId,
+        { subject: subject.trim(), body: body.trim() },
+        patientJwt
+      );
+      if (res.red_flag.triggered) {
+        setMsgRedFlagBanner(res.red_flag.emergency_banner);
+      }
+      setPatientMessages((prev) =>
+        prev
+          ? {
+              ...prev,
+              emergency_disclaimer: res.emergency_disclaimer,
+              messages: [res.item, ...prev.messages.filter((m) => m.item_id !== res.item.item_id)],
+            }
+          : {
+              patient_id: patientId,
+              emergency_disclaimer: res.emergency_disclaimer,
+              messages: [res.item],
+            }
+      );
+      refreshAll(patientId, patientJwt).catch(() => null);
+      return res;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handlePatientLogout();
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessagesErr(msg);
+      throw err;
+    } finally {
+      setSendingMessage(false);
+    }
+  }
+
   async function inspectCite(citeRef: string) {
     if (!patientJwt) return;
     const [rtype, rid] = citeRef.split("#")[0].split("/");
@@ -498,12 +613,16 @@ export function PatientPage() {
     );
   }
 
+  const urgentBannerText = chatReply?.redFlagUrgent ? chatReply.banner : msgRedFlagBanner;
+
   return (
     <div>
-      <div className={chatReply?.redFlagUrgent ? "emergency-banner urgent" : "emergency-banner"} role={chatReply?.redFlagUrgent ? "alert" : undefined}>
-        {chatReply?.redFlagUrgent
-          ? chatReply.banner
-          : "Not for medical emergencies — NextEHR explains your existing records only (non-diagnostic). For emergencies call 911 or 988."}
+      <div
+        className={urgentBannerText ? "emergency-banner urgent" : "emergency-banner"}
+        role={urgentBannerText ? "alert" : undefined}
+      >
+        {urgentBannerText ??
+          "Not for medical emergencies — NextEHR explains your existing records only (non-diagnostic). For emergencies call 911 or 988."}
       </div>
 
       <div className="container">
@@ -517,7 +636,7 @@ export function PatientPage() {
             </p>
           </div>
           <div className="pv-row">
-            <div className="seg" role="tablist" aria-label="Vault sections">
+            <div className="seg pv-tabs" role="tablist" aria-label="Vault sections">
               {VAULT_TABS.map((t) => (
                 <button
                   key={t.id}
@@ -624,6 +743,36 @@ export function PatientPage() {
                 onCiteClick={inspectCite}
               />
             )}
+          </div>
+        )}
+
+        {tab === "avs" && (
+          <div>
+            {chart ? (
+              <PatientAvsAndVaccinesPanel
+                chart={chart}
+                summary={handoffSummary}
+                loading={handoffLoading && !handoffSummary}
+                onCiteClick={inspectCite}
+              />
+            ) : (
+              <section className="card">
+                <p className="muted">Loading after-visit summary and immunizations…</p>
+              </section>
+            )}
+          </div>
+        )}
+
+        {tab === "messages" && (
+          <div>
+            <PatientCareTeamMessagesPanel
+              data={patientMessages}
+              loading={messagesLoading && !patientMessages}
+              sending={sendingMessage}
+              error={messagesErr}
+              onSend={handleSendCareTeamMessage}
+              onRefresh={handleRefreshMessages}
+            />
           </div>
         )}
 
@@ -826,7 +975,7 @@ export function PatientPage() {
                   title="My labs, vitals & medication timeline"
                   onCiteClick={inspectCite}
                 />
-                <MedicationTimelineCard chart={chart} onCiteClick={inspectCite} />
+                <MedicationTimelineCard chart={chart} readOnly onCiteClick={inspectCite} />
               </>
             )}
 

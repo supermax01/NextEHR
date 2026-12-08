@@ -181,6 +181,124 @@ pub struct StepUpChallengeRecord {
     pub expires_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InBasketCategory {
+    LabResult,
+    RxRefill,
+    PatientMessage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InBasketPriority {
+    Routine,
+    Urgent,
+    Stat,
+}
+
+impl InBasketPriority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Routine => "routine",
+            Self::Urgent => "urgent",
+            Self::Stat => "stat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InBasketStatus {
+    Unread,
+    Acknowledged,
+    Resolved,
+}
+
+impl InBasketStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unread => "unread",
+            Self::Acknowledged => "acknowledged",
+            Self::Resolved => "resolved",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InBasketRefillCandidate {
+    pub medication_name: String,
+    pub rxnorm_code: Option<String>,
+    pub dose_mg: Option<f64>,
+    pub daily_frequency: Option<f64>,
+    pub sig: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InBasketReply {
+    pub reply_id: String,
+    pub author_kind: String, // "clinician" | "patient"
+    pub author_display: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InBasketItem {
+    pub item_id: String,
+    pub patient_id: String,
+    pub patient_name: String,
+    pub category: InBasketCategory,
+    pub priority: InBasketPriority,
+    pub status: InBasketStatus,
+    pub subject: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub lab_citation: Option<String>,
+    #[serde(default)]
+    pub refill_candidate: Option<InBasketRefillCandidate>,
+    #[serde(default)]
+    pub red_flag: Option<nextehr_core::grounding::RedFlagAssessment>,
+    #[serde(default)]
+    pub replies: Vec<InBasketReply>,
+    #[serde(default)]
+    pub acknowledged_by: Option<String>,
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+    #[serde(default)]
+    pub staged_proposal_id: Option<String>,
+    #[serde(default)]
+    pub lexicon_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MedicationStatusUpdateOutcome {
+    pub resource_type: String,
+    pub resource_id: String,
+    pub previous_status: String,
+    pub new_status: String,
+    pub new_version_id: String,
+    pub written_ref: String,
+    pub audit_id: String,
+    pub pharmacy_notice: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MedicationLifecycleError {
+    #[error("patient not found: {0}")]
+    PatientNotFound(String),
+    #[error("medication not found: {0}")]
+    MedicationNotFound(String),
+    #[error("invalid transition: {0}")]
+    InvalidTransition(String),
+    #[error("stale read-set conflict: {0}")]
+    StaleReadSet(String),
+    #[error("storage error: {0}")]
+    Backend(String),
+}
+
 #[derive(Clone)]
 pub struct SqliteFhirStore {
     conn: Arc<Mutex<Connection>>,
@@ -423,6 +541,19 @@ impl SqliteFhirStore {
                 entry_hmac TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS inbasket_items (
+                item_id TEXT PRIMARY KEY,
+                patient_id TEXT NOT NULL,
+                coarse_priority TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                encrypted_payload TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_inbasket_patient_status
+                ON inbasket_items(patient_id, status, updated_at);
             ",
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -1827,7 +1958,8 @@ impl SqliteFhirStore {
                   + (SELECT COUNT(*) FROM proposals WHERE patient_id = ?1)
                   + (SELECT COUNT(*) FROM consent_grants WHERE patient_id = ?1)
                   + (SELECT COUNT(*) FROM share_links WHERE patient_id = ?1)
-                  + (SELECT COUNT(*) FROM oauth_auth_codes WHERE json_extract(record_json, '$.patient_id') = ?1)",
+                  + (SELECT COUNT(*) FROM oauth_auth_codes WHERE json_extract(record_json, '$.patient_id') = ?1)
+                  + (SELECT COUNT(*) FROM inbasket_items WHERE patient_id = ?1)",
                 params![patient_id],
                 |r| r.get(0),
             )
@@ -1850,7 +1982,8 @@ impl SqliteFhirStore {
                 "SELECT (EXISTS(SELECT 1 FROM patient_keys WHERE patient_id = ?1)
                          OR EXISTS(SELECT 1 FROM fhir_resources WHERE patient_id = ?1)
                          OR EXISTS(SELECT 1 FROM proposals WHERE patient_id = ?1)
-                         OR EXISTS(SELECT 1 FROM consent_grants WHERE patient_id = ?1))",
+                         OR EXISTS(SELECT 1 FROM consent_grants WHERE patient_id = ?1)
+                         OR EXISTS(SELECT 1 FROM inbasket_items WHERE patient_id = ?1))",
                 params![patient_id],
                 |r| r.get(0),
             )
@@ -1904,6 +2037,11 @@ impl SqliteFhirStore {
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         tx.execute(
             "DELETE FROM oauth_auth_codes WHERE json_extract(record_json, '$.patient_id') = ?1",
+            params![patient_id],
+        )
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM inbasket_items WHERE patient_id = ?1",
             params![patient_id],
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -2842,6 +2980,444 @@ impl SqliteFhirStore {
             } else {
                 Some((sum_tlx / fb_count as f64 * 10.0).round() / 10.0)
             },
+        })
+    }
+
+    // ---- Encrypted In Basket / Message Center (v0.9.0) ----
+
+    fn inbasket_aad(
+        patient_id: &str,
+        item_id: &str,
+        coarse_priority: &str,
+        status: &str,
+    ) -> String {
+        format!(
+            "{}|InBasket|{}|{}|{}",
+            patient_id, item_id, coarse_priority, status
+        )
+    }
+
+    pub fn has_inbasket_item(&self, item_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbasket_items WHERE item_id = ?1)",
+                params![item_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(exists != 0)
+    }
+
+    pub fn save_inbasket_item(
+        &self,
+        item: &InBasketItem,
+        audit_actor: Option<(&str, &str, &str)>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>, StoreError> {
+        let kp = self.current_key_provider();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let dek = Self::get_or_create_patient_dek(&tx, kp.as_ref(), &item.patient_id)?;
+        let coarse_priority = item.priority.as_str();
+        let status_s = item.status.as_str();
+        let aad = Self::inbasket_aad(&item.patient_id, &item.item_id, coarse_priority, status_s);
+        let plain_s =
+            serde_json::to_string(item).map_err(|e| StoreError::Backend(e.to_string()))?;
+        let enc_s = EnvelopeCipher::encrypt_resource_json(&dek, &aad, &plain_s)
+            .map_err(StoreError::Backend)?;
+
+        tx.execute(
+            "INSERT INTO inbasket_items (
+                item_id, patient_id, coarse_priority, status, created_at, updated_at, encrypted_payload
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(item_id) DO UPDATE SET
+                coarse_priority = excluded.coarse_priority,
+                status = excluded.status,
+                updated_at = excluded.updated_at,
+                encrypted_payload = excluded.encrypted_payload",
+            params![
+                item.item_id,
+                item.patient_id,
+                coarse_priority,
+                status_s,
+                item.created_at.to_rfc3339(),
+                item.updated_at.to_rfc3339(),
+                enc_s,
+            ],
+        )
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+
+        let audit_id = if let Some((actor_kind, actor_id, action)) = audit_actor {
+            let payload_sha256 = sha256_hex(
+                format!(
+                    "inbasket-v1|{}|{}|{}",
+                    item.item_id,
+                    status_s,
+                    now.to_rfc3339()
+                )
+                .as_bytes(),
+            );
+            Some(Self::append_audit_locked(
+                &tx,
+                &self.audit_hmac_key,
+                &item.patient_id,
+                actor_kind,
+                actor_id,
+                action,
+                vec![format!("InBasket/{}", item.item_id)],
+                &payload_sha256,
+                now,
+            )?)
+        } else {
+            None
+        };
+
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(audit_id)
+    }
+
+    pub fn get_inbasket_item(&self, item_id: &str) -> Result<Option<InBasketItem>, StoreError> {
+        let kp = self.current_key_provider();
+        let conn = self.lock_conn()?;
+        let row: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT patient_id, coarse_priority, status, encrypted_payload
+                 FROM inbasket_items WHERE item_id = ?1",
+                params![item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let Some((pid, prio_s, status_s, enc_s)) = row else {
+            return Ok(None);
+        };
+        let dek = Self::fetch_patient_dek(&conn, kp.as_ref(), &pid)?
+            .ok_or_else(|| StoreError::Backend("Missing patient DEK for InBasket item".into()))?;
+        let aad = Self::inbasket_aad(&pid, item_id, &prio_s, &status_s);
+        let plain_s = EnvelopeCipher::decrypt_resource_json(&dek, &aad, &enc_s)
+            .map_err(StoreError::Backend)?;
+        let item: InBasketItem =
+            serde_json::from_str(&plain_s).map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(Some(item))
+    }
+
+    pub fn list_inbasket_items(
+        &self,
+        patient_id: Option<&str>,
+        status: Option<InBasketStatus>,
+    ) -> Result<Vec<InBasketItem>, StoreError> {
+        let kp = self.current_key_provider();
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT i.item_id, i.patient_id, i.coarse_priority, i.status, i.encrypted_payload, k.shredded_at
+                 FROM inbasket_items i
+                 LEFT JOIN patient_keys k ON i.patient_id = k.patient_id
+                 WHERE (?1 IS NULL OR i.patient_id = ?1)
+                   AND (?2 IS NULL OR i.status = ?2)",
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let status_filter = status.map(|s| s.as_str().to_string());
+        let rows = stmt
+            .query_map(params![patient_id, status_filter], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            let (iid, pid, prio_s, status_s, enc_s, shredded_at) =
+                row.map_err(|e| StoreError::Backend(e.to_string()))?;
+            if shredded_at.is_some() {
+                continue;
+            }
+            let dek = Self::fetch_patient_dek(&conn, kp.as_ref(), &pid)?.ok_or_else(|| {
+                StoreError::Backend(format!("Missing patient DEK for InBasket item {}", iid))
+            })?;
+            let aad = Self::inbasket_aad(&pid, &iid, &prio_s, &status_s);
+            let plain_s = EnvelopeCipher::decrypt_resource_json(&dek, &aad, &enc_s)
+                .map_err(StoreError::Backend)?;
+            let item: InBasketItem =
+                serde_json::from_str(&plain_s).map_err(|e| StoreError::Backend(e.to_string()))?;
+            items.push(item);
+        }
+
+        items.sort_by(|a, b| {
+            (a.status == InBasketStatus::Resolved)
+                .cmp(&(b.status == InBasketStatus::Resolved))
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        Ok(items)
+    }
+
+    pub fn list_patient_messages(&self, patient_id: &str) -> Result<Vec<InBasketItem>, StoreError> {
+        let kp = self.current_key_provider();
+        {
+            let conn = self.lock_conn()?;
+            // Fails closed with StoreError::Backend if patient vault was crypto-shredded
+            let _ = Self::fetch_patient_dek(&conn, kp.as_ref(), patient_id)?;
+            let pat_exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM fhir_resources WHERE patient_id = ?1 AND resource_type = 'Patient')",
+                    params![patient_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            if pat_exists == 0 {
+                return Err(StoreError::PatientNotFound(patient_id.to_string()));
+            }
+        }
+        let all = self.list_inbasket_items(Some(patient_id), None)?;
+        Ok(all
+            .into_iter()
+            .filter(|i| i.category == InBasketCategory::PatientMessage)
+            .collect())
+    }
+
+    pub fn raw_inbasket_ciphertexts_for_test(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let conn = self.lock_conn().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT encrypted_payload FROM inbasket_items WHERE patient_id = ?1 ORDER BY item_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![patient_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    // ---- Atomic Medication Lifecycle Mutation (v0.9.0) ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_medication_status(
+        &self,
+        patient_id: &str,
+        med_resource_id: &str,
+        new_status: &str,
+        status_reason_code: Option<&str>,
+        reason_text: &str,
+        hold_resume_date: Option<&str>,
+        expected_readset_sha256: Option<&str>,
+        clinician_id: &str,
+        clinician_name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<MedicationStatusUpdateOutcome, MedicationLifecycleError> {
+        if !matches!(new_status, "stopped" | "on-hold") {
+            return Err(MedicationLifecycleError::InvalidTransition(format!(
+                "Invalid target status '{}'; only 'stopped' or 'on-hold' allowed (resuming must be staged via create_proposal)",
+                new_status
+            )));
+        }
+
+        let kp = self.current_key_provider();
+        let mut conn = self
+            .lock_conn()
+            .map_err(|e| MedicationLifecycleError::Backend(e.to_string()))?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| MedicationLifecycleError::Backend(e.to_string()))?;
+
+        let current_envs =
+            Self::fetch_envelopes_locked(&tx, kp.as_ref(), patient_id).map_err(|e| match e {
+                StoreError::PatientNotFound(p) => MedicationLifecycleError::PatientNotFound(p),
+                StoreError::Backend(msg) => MedicationLifecycleError::Backend(msg),
+            })?;
+        if current_envs.is_empty() {
+            return Err(MedicationLifecycleError::PatientNotFound(
+                patient_id.to_string(),
+            ));
+        }
+
+        if let Some(exp_sha) = expected_readset_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let actual_sha = compute_safety_readset_sha256(current_envs.iter());
+            if actual_sha != exp_sha {
+                return Err(MedicationLifecycleError::StaleReadSet(format!(
+                    "expected safety_readset_sha256 {}, live is {}",
+                    exp_sha, actual_sha
+                )));
+            }
+        }
+
+        let old_env = current_envs
+            .iter()
+            .find(|env| {
+                matches!(
+                    env.resource_type.as_str(),
+                    "MedicationRequest" | "MedicationStatement"
+                ) && env.resource_id == med_resource_id
+            })
+            .ok_or_else(|| {
+                MedicationLifecycleError::MedicationNotFound(med_resource_id.to_string())
+            })?;
+
+        let previous_status = old_env
+            .raw_json
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active")
+            .to_lowercase();
+        if matches!(
+            previous_status.as_str(),
+            "stopped" | "cancelled" | "entered-in-error"
+        ) {
+            return Err(MedicationLifecycleError::InvalidTransition(
+                "Medication is already discontinued".to_string(),
+            ));
+        }
+
+        let new_version_id = old_env
+            .version_id
+            .strip_prefix('v')
+            .and_then(|n| n.parse::<u32>().ok())
+            .map(|n| format!("v{}", n + 1))
+            .unwrap_or_else(|| format!("{}-next", old_env.version_id));
+
+        let mut updated_raw = old_env.raw_json.clone();
+        if let Some(obj) = updated_raw.as_object_mut() {
+            obj.insert("status".to_string(), json!(new_status));
+            let meta_entry = obj.entry("meta").or_insert_with(|| json!({}));
+            if !meta_entry.is_object() {
+                *meta_entry = json!({});
+            }
+            if let Some(meta_obj) = meta_entry.as_object_mut() {
+                meta_obj.insert("versionId".to_string(), json!(new_version_id));
+            }
+
+            let trimmed_reason = reason_text.trim();
+            let status_reason_val =
+                if let Some(code) = status_reason_code.map(str::trim).filter(|s| !s.is_empty()) {
+                    json!({
+                        "coding": [{
+                            "system": "http://snomed.info/sct",
+                            "code": code,
+                            "display": trimmed_reason
+                        }],
+                        "text": trimmed_reason
+                    })
+                } else {
+                    json!({ "text": trimmed_reason })
+                };
+            obj.insert("statusReason".to_string(), status_reason_val);
+
+            let reserved_urls = [
+                "https://nextehr.org/fhir/StructureDefinition/medication-status-reason",
+                "https://nextehr.org/fhir/StructureDefinition/status-updated-by",
+                "https://nextehr.org/fhir/StructureDefinition/hold-resume-date",
+            ];
+            let mut exts: Vec<Value> = obj
+                .get("extension")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|e| {
+                            e.get("url")
+                                .and_then(|u| u.as_str())
+                                .is_none_or(|u| !reserved_urls.contains(&u))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            exts.push(json!({
+                "url": "https://nextehr.org/fhir/StructureDefinition/medication-status-reason",
+                "valueString": trimmed_reason
+            }));
+            exts.push(json!({
+                "url": "https://nextehr.org/fhir/StructureDefinition/status-updated-by",
+                "valueString": clinician_name
+            }));
+            if new_status == "on-hold"
+                && let Some(hrd) = hold_resume_date.map(str::trim).filter(|s| !s.is_empty())
+            {
+                exts.push(json!({
+                    "url": "https://nextehr.org/fhir/StructureDefinition/hold-resume-date",
+                    "valueString": hrd
+                }));
+            }
+            obj.insert("extension".to_string(), Value::Array(exts));
+        }
+
+        let mut updated_env = StoredResourceEnvelope::new(
+            patient_id,
+            &old_env.source_system,
+            TrustTier::ClinicianVerifiedEhr,
+            &new_version_id,
+            now,
+            old_env.effective_time,
+            updated_raw,
+        )
+        .map_err(MedicationLifecycleError::Backend)?;
+        updated_env.is_part2_protected |= old_env.is_part2_protected;
+        for tag in &old_env.sensitivity_tags {
+            if !updated_env.sensitivity_tags.contains(tag) {
+                updated_env.sensitivity_tags.push(*tag);
+            }
+        }
+
+        let dek = Self::fetch_patient_dek(&tx, kp.as_ref(), patient_id)
+            .map_err(|e| MedicationLifecycleError::Backend(e.to_string()))?
+            .ok_or_else(|| MedicationLifecycleError::PatientNotFound(patient_id.to_string()))?;
+        Self::upsert_envelope_locked(&tx, &dek, &updated_env)
+            .map_err(|e| MedicationLifecycleError::Backend(e.to_string()))?;
+
+        let rtype = updated_env.resource_type.clone();
+        let action = if rtype == "MedicationRequest" {
+            "CLINICIAN_MEDICATION_STATUS_UPDATED"
+        } else {
+            "CLINICIAN_MED_STATEMENT_RECONCILED"
+        };
+        let written_ref = format!("{}/{}#{}", rtype, med_resource_id, new_version_id);
+        let audit_id = Self::append_audit_locked(
+            &tx,
+            &self.audit_hmac_key,
+            patient_id,
+            "clinician",
+            clinician_id,
+            action,
+            vec![written_ref.clone()],
+            &updated_env.content_sha256,
+            now,
+        )
+        .map_err(|e| MedicationLifecycleError::Backend(e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| MedicationLifecycleError::Backend(e.to_string()))?;
+
+        Ok(MedicationStatusUpdateOutcome {
+            resource_type: rtype,
+            resource_id: med_resource_id.to_string(),
+            previous_status,
+            new_status: new_status.to_string(),
+            new_version_id,
+            written_ref,
+            audit_id,
+            pharmacy_notice:
+                "EHR medication status updated locally. Transmit NCPDP CancelRx or contact the dispensing pharmacy directly to halt automated refills."
+                    .to_string(),
         })
     }
 

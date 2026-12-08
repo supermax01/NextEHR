@@ -6,10 +6,13 @@ import {
   CompiledChart,
   CompiledLabTrend,
   CompiledMedication,
+  DiscontinuationHazard,
+  MedicationStatusWriteResponse,
   RejectProposalResponse,
   SafetyFinding,
   SafetyReport,
   SafetySeverity,
+  UpdateMedicationStatusRequest,
 } from "../types";
 import { CheckCircle2, Plus } from "lucide-react";
 import { citationFor, displayUnit, formatClinicalValue, trustTierLabel } from "./ClinicalCharts";
@@ -603,14 +606,92 @@ export function LabTrendCard({ chart, focusCodes = [], onCiteClick, activeCiteRe
 // MedicationTimelineCard
 // ---------------------------------------------------------------------------
 
+export const MED_STATUS_REASON_OPTIONS: readonly { code: string; label: string; defaultReason: string }[] = [
+  {
+    code: "236425005",
+    label: "Renal impairment / eGFR threshold",
+    defaultReason: "Renal impairment — contraindicated or dose-unsafe at current verified eGFR",
+  },
+  {
+    code: "281647001",
+    label: "Adverse drug reaction / intolerance",
+    defaultReason: "Discontinued due to documented adverse drug reaction or intolerance",
+  },
+  {
+    code: "405535002",
+    label: "Drug-drug or PGx interaction",
+    defaultReason: "High-risk drug interaction or actionable pharmacogenomic phenotype",
+  },
+  {
+    code: "182840001",
+    label: "Therapy completed / no longer indicated",
+    defaultReason: "Clinical course completed or medication no longer indicated",
+  },
+  {
+    code: "395675007",
+    label: "Peri-procedural or temporary clinical hold",
+    defaultReason: "Temporary clinical hold pending lab or procedural clearance",
+  },
+];
+
+export function extractDiscontinuationHazards(err: unknown): {
+  message: string;
+  hazards: DiscontinuationHazard[];
+} | null {
+  if (!(err instanceof ApiError) || err.status !== 422) return null;
+  try {
+    const parsed = JSON.parse(err.message) as {
+      error?: string;
+      discontinuation_hazards?: DiscontinuationHazard[];
+    };
+    if (Array.isArray(parsed.discontinuation_hazards) && parsed.discontinuation_hazards.length > 0) {
+      return {
+        message:
+          parsed.error || "High-risk medication discontinuation hazard requires explicit clinician acknowledgment.",
+        hazards: parsed.discontinuation_hazards,
+      };
+    }
+  } catch {
+    // Non-JSON 422 payload falls back to standard error handling.
+  }
+  return null;
+}
+
 export interface MedicationTimelineCardProps {
   chart: CompiledChart;
   onCiteClick: (citeRef: string) => void;
   activeCiteRef?: string | null;
+  readOnly?: boolean;
+  isShare?: boolean;
+  replayMode?: boolean;
+  onRequestMedicationLifecycle?: (
+    medResourceId: string,
+    medicationName: string,
+    action: "stopped" | "on-hold"
+  ) => void;
+  onUpdateMedStatus?: (
+    medResourceId: string,
+    req: UpdateMedicationStatusRequest
+  ) => Promise<MedicationStatusWriteResponse | void>;
 }
 
 function medStatusTone(status: string): Tone {
-  return status === "active" ? "ok" : status === "draft" ? "watch" : "indeterminate";
+  if (status === "active") return "ok";
+  if (status === "on-hold" || status === "draft") return "watch";
+  return "indeterminate";
+}
+
+function medStatusLabel(status: string): string {
+  if (status === "on-hold") return "On-hold";
+  return capitalize(status);
+}
+
+function todayIsoDate(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
 function MedRow({
@@ -618,43 +699,297 @@ function MedRow({
   stopped,
   onCiteClick,
   activeCiteRef,
+  canMutate,
+  chartReadsetSha,
+  onRequestMedicationLifecycle,
+  onUpdateMedStatus,
 }: {
   m: CompiledMedication;
   stopped: boolean;
   onCiteClick: (citeRef: string) => void;
   activeCiteRef: string | null;
+  canMutate: boolean;
+  chartReadsetSha: string;
+  onRequestMedicationLifecycle?: (
+    medResourceId: string,
+    medicationName: string,
+    action: "stopped" | "on-hold"
+  ) => void;
+  onUpdateMedStatus?: (
+    medResourceId: string,
+    req: UpdateMedicationStatusRequest
+  ) => Promise<MedicationStatusWriteResponse | void>;
 }) {
   const prov = m.provenances[0];
   const cite = prov ? citationFor(prov) : null;
   const isActive = cite !== null && activeCiteRef !== null && activeCiteRef === cite;
+  const medResourceId = prov?.resource_id ?? null;
+
+  const [inlineAction, setInlineAction] = useState<"stopped" | "on-hold" | null>(null);
+  const [reasonCode, setReasonCode] = useState<string>(MED_STATUS_REASON_OPTIONS[0].code);
+  const [reasonText, setReasonText] = useState<string>(MED_STATUS_REASON_OPTIONS[0].defaultReason);
+  const [holdResumeDate, setHoldResumeDate] = useState<string>("");
+  const [hazards, setHazards] = useState<DiscontinuationHazard[]>([]);
+  const [ackHazard, setAckHazard] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const showActions = !stopped && canMutate && Boolean(medResourceId) && Boolean(onRequestMedicationLifecycle || onUpdateMedStatus);
+
+  const openAction = (action: "stopped" | "on-hold") => {
+    if (!medResourceId) return;
+    if (onRequestMedicationLifecycle) {
+      onRequestMedicationLifecycle(medResourceId, m.medication_name, action);
+      return;
+    }
+    const defaultOpt = action === "on-hold" ? MED_STATUS_REASON_OPTIONS[4] : MED_STATUS_REASON_OPTIONS[0];
+    setInlineAction(action);
+    setReasonCode(defaultOpt.code);
+    setReasonText(defaultOpt.defaultReason);
+    setHoldResumeDate("");
+    setHazards([]);
+    setAckHazard(false);
+    setErrMsg(null);
+  };
+
+  const submitInlineLifecycle = async () => {
+    if (!medResourceId || !inlineAction || !onUpdateMedStatus || submitting) return;
+    const cleanReason = reasonText.trim();
+    if (cleanReason.length < 4) {
+      setErrMsg("Clinical reason must be at least 4 characters.");
+      return;
+    }
+    if (hazards.length > 0 && !ackHazard) {
+      setErrMsg("Acknowledge the high-risk withdrawal / discontinuation hazard before confirming.");
+      return;
+    }
+    setSubmitting(true);
+    setErrMsg(null);
+    try {
+      const res = await onUpdateMedStatus(medResourceId, {
+        status: inlineAction,
+        reason: cleanReason,
+        status_reason_code: reasonCode || null,
+        hold_resume_date: inlineAction === "on-hold" && holdResumeDate.trim() ? holdResumeDate.trim() : null,
+        expected_readset_sha256: chartReadsetSha,
+        acknowledge_withdrawal_risk: hazards.length > 0 ? ackHazard : false,
+      });
+      if (res && Array.isArray(res.discontinuation_hazards) && res.discontinuation_hazards.length > 0 && !ackHazard) {
+        setHazards(res.discontinuation_hazards);
+      }
+      setInlineAction(null);
+      setHazards([]);
+      setAckHazard(false);
+    } catch (e) {
+      const extracted = extractDiscontinuationHazards(e);
+      if (extracted) {
+        setHazards(extracted.hazards);
+        setErrMsg(extracted.message);
+      } else {
+        setErrMsg(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
-    <li className={`mtc-row${isActive ? " is-active" : ""}${stopped ? " is-stopped" : ""}`}>
-      <div className="mtc-main">
-        <div className="mtc-name">{m.medication_name}</div>
-        {m.sig_text && <div className="mtc-sig">{m.sig_text}</div>}
+    <li className={`mtc-row-wrap${isActive ? " is-active" : ""}${stopped ? " is-stopped" : ""}`}>
+      <div className="mtc-row">
+        <div className="mtc-main">
+          <div className="mtc-name">{m.medication_name}</div>
+          {m.sig_text && <div className="mtc-sig">{m.sig_text}</div>}
+          {(m.status_reason || m.hold_resume_date) && (
+            <div className="mtc-lifecycle-note">
+              {m.status_reason && <span>Reason: {m.status_reason}</span>}
+              {m.hold_resume_date && (
+                <span className="mtc-hold-date">Target resume: {fmtDate(m.hold_resume_date)}</span>
+              )}
+            </div>
+          )}
+        </div>
+        <div className="mtc-meta">
+          <span className={`status status-${medStatusTone(m.status)}`}>{medStatusLabel(m.status)}</span>
+          <span className="tag">{trustTierLabel(m.primary_trust_tier)}</span>
+          {prov && cite && (
+            <button
+              type="button"
+              className={`cite-chip${isActive ? " is-active" : ""}`}
+              onClick={() => onCiteClick(cite)}
+              title={`Inspect FHIR source ${cite}`}
+              aria-pressed={isActive}
+            >
+              {prov.resource_type}/{prov.resource_id}
+            </button>
+          )}
+          {showActions && (
+            <span className="mtc-actions">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => openAction("on-hold")}
+              >
+                Hold
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => openAction("stopped")}
+              >
+                Discontinue
+              </button>
+            </span>
+          )}
+        </div>
       </div>
-      <div className="mtc-meta">
-        <span className={`status status-${medStatusTone(m.status)}`}>{capitalize(m.status)}</span>
-        <span className="tag">{trustTierLabel(m.primary_trust_tier)}</span>
-        {prov && cite && (
-          <button
-            type="button"
-            className={`cite-chip${isActive ? " is-active" : ""}`}
-            onClick={() => onCiteClick(cite)}
-            title={`Inspect FHIR source ${cite}`}
-            aria-pressed={isActive}
-          >
-            {prov.resource_type}/{prov.resource_id}
-          </button>
-        )}
-      </div>
+
+      {inlineAction && !onRequestMedicationLifecycle && onUpdateMedStatus && (
+        <div className="mtc-inline-form" role="region" aria-label={`${inlineAction === "on-hold" ? "Hold" : "Discontinue"} ${m.medication_name}`}>
+          <div className="field-grid">
+            <label className="field">
+              <span>Coded reason (SNOMED CT)</span>
+              <select
+                className="input input-sm"
+                value={reasonCode}
+                onChange={(ev) => {
+                  const nextCode = ev.target.value;
+                  setReasonCode(nextCode);
+                  const found = MED_STATUS_REASON_OPTIONS.find((o) => o.code === nextCode);
+                  if (found) setReasonText(found.defaultReason);
+                }}
+              >
+                {MED_STATUS_REASON_OPTIONS.map((opt) => (
+                  <option key={opt.code} value={opt.code}>
+                    {opt.label} ({opt.code})
+                  </option>
+                ))}
+                <option value="">Other clinical reason</option>
+              </select>
+            </label>
+            {inlineAction === "on-hold" && (
+              <label className="field">
+                <span>Expected resume / review date (optional)</span>
+                <input
+                  type="date"
+                  className="input input-sm"
+                  min={todayIsoDate()}
+                  value={holdResumeDate}
+                  onChange={(ev) => setHoldResumeDate(ev.target.value)}
+                />
+              </label>
+            )}
+            <label className="field field-span-2">
+              <span>Clinical rationale (required, 4–300 chars)</span>
+              <input
+                type="text"
+                className="input input-sm"
+                maxLength={300}
+                value={reasonText}
+                onChange={(ev) => setReasonText(ev.target.value)}
+                placeholder="Document clinical rationale for EHR medication lifecycle update"
+              />
+            </label>
+          </div>
+
+          {hazards.length > 0 && (
+            <div className="notice notice-critical mtc-hazard-box">
+              <div className="v9-stack-xs">
+                <strong>High-risk withdrawal / discontinuation guard</strong>
+                {hazards.map((h) => (
+                  <div key={h.rule_id} className="v9-hazard-item">
+                    <div>
+                      <strong>{h.title}</strong> <span className="mono">({h.rule_id})</span> — {h.rationale}
+                    </div>
+                    {h.evidence_refs.length > 0 && (
+                      <div className="sfc-evidence">
+                        {h.evidence_refs.map((ref, idx) =>
+                          EVIDENCE_REF_RE.test(ref) ? (
+                            <button
+                              key={`${ref}-${idx}`}
+                              type="button"
+                              className="cite-chip"
+                              onClick={() => onCiteClick(ref)}
+                            >
+                              {ref}
+                            </button>
+                          ) : (
+                            <span key={`${ref}-${idx}`} className="mono">
+                              {ref}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+                <label className="psc-ack">
+                  <input
+                    type="checkbox"
+                    checked={ackHazard}
+                    onChange={(ev) => setAckHazard(ev.target.checked)}
+                  />
+                  <span>
+                    I acknowledge this high-risk discontinuation hazard and confirm appropriate clinical coverage or
+                    monitoring.
+                  </span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {errMsg && hazards.length === 0 && <div className="notice notice-critical">{errMsg}</div>}
+
+          <div className="psc-actions">
+            <button
+              type="button"
+              className={inlineAction === "stopped" ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm"}
+              disabled={submitting || reasonText.trim().length < 4 || (hazards.length > 0 && !ackHazard)}
+              onClick={() => void submitInlineLifecycle()}
+            >
+              {submitting
+                ? "Updating…"
+                : hazards.length > 0
+                ? `Acknowledge & ${inlineAction === "on-hold" ? "place on hold" : "discontinue"}`
+                : inlineAction === "on-hold"
+                ? "Confirm hold"
+                : "Confirm discontinue"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={submitting}
+              onClick={() => {
+                setInlineAction(null);
+                setHazards([]);
+                setAckHazard(false);
+                setErrMsg(null);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </li>
   );
 }
 
-export function MedicationTimelineCard({ chart, onCiteClick, activeCiteRef = null }: MedicationTimelineCardProps) {
+export function MedicationTimelineCard({
+  chart,
+  onCiteClick,
+  activeCiteRef = null,
+  readOnly = false,
+  isShare = false,
+  replayMode = false,
+  onRequestMedicationLifecycle,
+  onUpdateMedStatus,
+}: MedicationTimelineCardProps) {
   const active = chart.active_medications;
   const stopped = chart.stopped_medications;
+  const heldCount = stopped.filter((m) => m.status === "on-hold").length;
+  const discCount = stopped.length - heldCount;
+  const canMutate = !readOnly && !isShare && !replayMode;
+
   return (
     <section className="card mtc">
       <header className="card-header">
@@ -663,7 +998,8 @@ export function MedicationTimelineCard({ chart, onCiteClick, activeCiteRef = nul
           <h3 className="section-title">Active &amp; stopped</h3>
         </div>
         <span className="mtc-count">
-          {active.length} active · {stopped.length} stopped
+          {active.length} active
+          {heldCount > 0 ? ` · ${heldCount} on-hold` : ""} · {discCount} stopped
         </span>
       </header>
       {active.length === 0 ? (
@@ -671,16 +1007,36 @@ export function MedicationTimelineCard({ chart, onCiteClick, activeCiteRef = nul
       ) : (
         <ul className="mtc-list">
           {active.map((m, i) => (
-            <MedRow key={`a-${i}`} m={m} stopped={false} onCiteClick={onCiteClick} activeCiteRef={activeCiteRef} />
+            <MedRow
+              key={`a-${m.provenances[0]?.resource_id ?? i}`}
+              m={m}
+              stopped={false}
+              onCiteClick={onCiteClick}
+              activeCiteRef={activeCiteRef}
+              canMutate={canMutate}
+              chartReadsetSha={chart.safety_readset_sha256}
+              onRequestMedicationLifecycle={onRequestMedicationLifecycle}
+              onUpdateMedStatus={onUpdateMedStatus}
+            />
           ))}
         </ul>
       )}
       {stopped.length > 0 && (
-        <details className="mtc-stopped">
-          <summary>Discontinued ({stopped.length})</summary>
+        <details className="mtc-stopped" open={heldCount > 0 || undefined}>
+          <summary>
+            {heldCount > 0 ? `Discontinued & held (${stopped.length})` : `Discontinued (${stopped.length})`}
+          </summary>
           <ul className="mtc-list">
             {stopped.map((m, i) => (
-              <MedRow key={`s-${i}`} m={m} stopped onCiteClick={onCiteClick} activeCiteRef={activeCiteRef} />
+              <MedRow
+                key={`s-${m.provenances[0]?.resource_id ?? i}`}
+                m={m}
+                stopped
+                onCiteClick={onCiteClick}
+                activeCiteRef={activeCiteRef}
+                canMutate={false}
+                chartReadsetSha={chart.safety_readset_sha256}
+              />
             ))}
           </ul>
         </details>

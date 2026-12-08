@@ -130,7 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         seed_synthetic_patients(&store, Utc::now())?;
         tracing::info!("Seeded synthetic US patients into NextEHR encrypted store");
     } else if data_class == DataClass::SyntheticOnly {
-        nextehr_server::fixtures::ensure_v08_demo_fixtures(&store, Utc::now())?;
+        nextehr_server::fixtures::ensure_v09_demo_fixtures(&store, Utc::now())?;
     }
 
     let baa_eligible = std::env::var("NEXTEHR_LLM_BAA_ELIGIBLE")

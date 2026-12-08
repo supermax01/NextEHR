@@ -16,6 +16,8 @@ pub enum ResourceCategory {
     Observation,
     Encounter,
     Document,
+    Immunization,
+    Order,
     Other,
 }
 
@@ -29,6 +31,8 @@ impl ResourceCategory {
             "Observation" => Self::Observation,
             "Encounter" => Self::Encounter,
             "DocumentReference" | "DiagnosticReport" | "ClinicalImpression" => Self::Document,
+            "Immunization" => Self::Immunization,
+            "ServiceRequest" => Self::Order,
             _ => Self::Other,
         }
     }
@@ -163,6 +167,7 @@ pub fn extract_fhir_effective_time(res: &Value) -> Option<DateTime<Utc>> {
         res.get("effectiveInstant").and_then(|v| v.as_str()),
         res.pointer("/effectivePeriod/start")
             .and_then(|v| v.as_str()),
+        res.get("occurrenceDateTime").and_then(|v| v.as_str()),
         res.get("authoredOn").and_then(|v| v.as_str()),
         res.get("recordedDate").and_then(|v| v.as_str()),
     ];

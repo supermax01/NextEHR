@@ -7,16 +7,16 @@
 [![CI](https://github.com/supermax01/NextEHR/actions/workflows/ci.yml/badge.svg)](https://github.com/supermax01/NextEHR/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/supermax01/NextEHR?color=0f766e)](https://github.com/supermax01/NextEHR/releases/latest)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-000000?logo=rust)](Cargo.toml)
-[![Eval Gates](https://img.shields.io/badge/eval%20suite-15%2F15%20gates%20(101%2F101%20checks)-16a34a)](#kernel-invariants--15-gate-evaluation-suite)
+[![Eval Gates](https://img.shields.io/badge/eval%20suite-16%2F16%20gates%20(109%2F109%20checks)-16a34a)](#kernel-invariants--16-gate-evaluation-suite)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-[Why NextEHR](#why-healthcare-software-needs-a-new-kernel) · [60-Second Tour](#60-second-tour-two-worlds-one-deterministic-kernel) · [Architecture](#system-architecture) · [Clinical Safety](#deterministic-clinical-safety-engine-nextehr-safety-v080) · [MCP & Interop](#cryptography-privacy--interoperability) · [15-Gate Eval](#kernel-invariants--15-gate-evaluation-suite) · [Quickstart](#try-it-in-2-minutes-quickstart) · [Roadmap](#roadmap-post-v080)
+[Why NextEHR](#why-healthcare-software-needs-a-new-kernel) · [60-Second Tour](#60-second-tour-two-worlds-one-deterministic-kernel) · [Architecture](#system-architecture) · [Clinical Safety](#deterministic-clinical-safety-engine-nextehr-safety-v090) · [MCP & Interop](#cryptography-privacy--interoperability) · [16-Gate Eval](#kernel-invariants--16-gate-evaluation-suite) · [Quickstart](#try-it-in-2-minutes-quickstart) · [Roadmap](#roadmap-post-v090)
 
 </div>
 
 > [!WARNING]
 > **Prototype / Non-Clinical Software Disclaimer**  
-> NextEHR v0.8 is an open-source research and architecture prototype verified on synthetic patient data. It is **not** ONC-certified, **not** cleared as Software as a Medical Device (SaMD), and **not** intended for live clinical care or production Protected Health Information (PHI) without independent security, regulatory, HIPAA/BAA, and clinical validation.
+> NextEHR v0.9 is an open-source research and architecture prototype verified on synthetic patient data. It is **not** ONC-certified, **not** cleared as Software as a Medical Device (SaMD), and **not** intended for live clinical care or production Protected Health Information (PHI) without independent security, regulatory, HIPAA/BAA, and clinical validation.
 
 ---
 
@@ -35,7 +35,7 @@ Electronic Health Records were engineered for 1990s billing capture—not for lo
 
 ### Architectural Comparison
 
-| Dimension | Legacy Monolithic EHRs | Naive LLM + FHIR Wrappers | NextEHR (`v0.8.0`) |
+| Dimension | Legacy Monolithic EHRs | Naive LLM + FHIR Wrappers | NextEHR (`v0.9.0`) |
 |---|---|---|---|
 | **Core Model** | Static billing forms | Unconstrained chat over JSON | **Deterministic Rust kernel + untrusted AI read/draft surfaces** |
 | **Patient AI Access** | Portal exports | Entire chart pasted in prompt | **OAuth 2.1 + MCP (`2026-07-28` CIMD, PKCE `S256`, RFC 8707/9207)** |
@@ -66,9 +66,18 @@ NextEHR inverts the legacy EHR stack: **AI models and MCP clients act purely as 
 - **Standards Interop & KMS Operations**: Includes SSRF-guarded **HL7 SMART App Launch v2.2.0**, real `ring` P-256/ES256 **SMART Backend Services `$export`** pulls (`POST /api/v1/fhir/bulk/pull-export` using `/.well-known/jwks.json`), Bulk FHIR NDJSON import/export, and runtime master KEK rotation (`POST /api/v1/system/rotate-kek`) inside `/pilot`.
 
 ### 3. v0.8 — Daily-Driver EHR Workflows
-- **Severity-Sorted Clinician Worklist & Deterministic Care Gaps**: `GET /api/v1/clinician/worklist` and `GET /api/v1/clinician/patients/{id}/care-gaps` (supporting bi-temporal `?as_of=` and read-only Doctor Share sessions) compute 13 deterministic care-gap rules across active safety blocks, unknown allergy status, overdue renal/INR/HbA1c/RAAS monitoring, stale clinic vitals, HFrEF GDMT pillars, and unsigned visit notes.
+- **Severity-Sorted Clinician Worklist & Deterministic Care Gaps**: `GET /api/v1/clinician/worklist` and `GET /api/v1/clinician/patients/{id}/care-gaps` (supporting bi-temporal `?as_of=` and read-only Doctor Share sessions) compute deterministic care-gap rules across active safety blocks, unknown allergy status, overdue renal/INR/HbA1c/RAAS monitoring, stale clinic vitals, HFrEF GDMT pillars, senior ACIP immunizations, and unsigned visit notes.
 - **Clinician Direct Entry & Proposal Rejection Lifecycle**: Strictly clinician-JWT-gated writes for clinic vitals with physiologic range checks and `°F -> Cel` UCUM normalization (`POST /api/v1/clinician/patients/{id}/vitals`), RxNorm-resolved allergies or NKDA (`POST /api/v1/clinician/patients/{id}/allergies`), SNOMED problem-list entries (`POST /api/v1/clinician/patients/{id}/conditions`), and audited proposal rejections (`POST /api/v1/clinician/proposals/{proposal_id}/reject`)—each returning an atomic `{ chart, safety_report, care_gaps, proposals }` snapshot with zero-PHI HMAC audit chaining.
 - **Expanded Longitudinal Clinical Suite**: Adds tabular lab/vital flowsheets (`HeartRate`, `Spo2`, `Temperature`, BP, weight, labs), encounter timelines with signed clinical notes and a structured SOAP editor, `⌘K` command palette navigation, a third seeded synthetic patient (`patient-david-chen`, passcode `1234`) exercising HFrEF + CPIC `CYP2C19 *2/*2` clopidogrel PGx blocking, and **Gate 15** end-to-end verification.
+
+### 4. v0.9 — Modern Ambulatory EHR & ONC HTI-1 Regulatory Suite (Seven Clinical Pillars)
+- **Encrypted In Basket & Red-Flag Patient Messaging**: Per-patient AES-256-GCM DEK-encrypted `inbasket_items` (`enc:v1:...` with AAD metadata binding and crypto-shredding completeness), bidirectional Patient Vault ↔ Clinician In Basket messaging (`GET/POST /api/v1/patient/{id}/messages`, `GET/POST /api/v1/clinician/inbasket`, `POST /api/v1/clinician/inbasket/{item_id}/action`) with deterministic emergency red-flag escalation (`Stat`), critical-lab acknowledgment hygiene, and `stage_refill` routing directly into the two-phase `Orders` safety gate (never bypassing `Block` checks).
+- **Medication Lifecycle, Withdrawal Guards & Reconciliation**: Atomic `Discontinue` (`stopped`) and `Hold` (`on-hold` + resume date) transitions (`POST /api/v1/clinician/patients/{id}/medications/{med_id}/status`) protected by optimistic `expected_readset_sha256` concurrency, high-risk withdrawal/rebound guards (`DISC-DAPT-P2Y12`, `DISC-AFIB-ANTICOAG`, `DISC-BETABLOCKER-REBOUND`, `DISC-PART2-BUPRENORPHINE` returning `422` without explicit acknowledgment), `version_id` bump + `fhir_resource_history` append, and a multi-source Medication Reconciliation diff panel.
+- **Governed SmartSets & Non-Medication CPOE (`ServiceRequest`)**: Five clinical-owner-governed outpatient SmartSets (`GET /api/v1/clinician/order-sets`) combining US Core `ServiceRequest` lab/imaging/referral/procedure CPOE (`POST /api/v1/clinician/patients/{id}/service-requests` with 7-day duplicate guard) and unchecked-by-default medication candidates that stage strictly through `create_proposal`, backed by `ResourceCategory::Order` and automatic default-deny sensitivity inference (`HIV/STI`, `BehavioralHealth`, `SubstanceUsePart2`, `ReproductiveHealth`, `Genetic`).
+- **Provenance-Cited Clinical Risk Calculators & ACIP `Immunization` Registry**: `GET /api/v1/clinician/patients/{id}/clinical-scores` computes `CHA₂DS₂-VASc` alongside sex-neutral 2024 ESC `CHA₂DS₂-VA`, `HAS-BLED` (lower-bound + explicit `unknown_components`), `KDIGO CKD` G/A staging with problem-list discordance detection, `Cockcroft-Gault CrCl` vs race-free `CKD-EPI 2021 eGFR` drug-dosing divergence, and `4-Pillar HFrEF GDMT` target-dose tracking exclusively from `ClinicianVerifiedEhr` inputs (immune to self-reported lab/vaccine poisoning), paired with US Core `Immunization` recording (`POST /api/v1/clinician/patients/{id}/immunizations`) and `>= 65y` preventive care gaps (`GAP-IMM-INFLUENZA`, `GAP-IMM-PNEUMOCOCCAL`).
+- **Deterministic 2021+ AMA E/M MDM (`99213`–`99215`), Rule-Aware ICD-10-CM & Prior Auth Readiness**: `GET /api/v1/clinician/patients/{id}/coding-preview` delivers non-auto-billed documentation decision support (2-of-3 AMA Outpatient MDM matrix, 2024+ CMS time thresholds, `+G2211` longitudinal complexity eligibility), SNOMED-to-ICD-10-CM mapping (`E11.22`, `N18.32`, `I48.91`, `I50.22`, `I25.10`, status `Z79.01`/`Z95.5`/`Z88.0`, and 42 CFR Part 2 TPO-gated `F11.20`), and Prior Authorization Readiness Packets (`Ticagrelor` PGx step-therapy exception, HFrEF `Empagliflozin` & `Sacubitril/Valsartan`, and ABC renal-adjusted `Apixaban 2.5 mg BID`).
+- **Audience-Bound Clinician I-PASS Handoff & Patient After-Visit Summary (AVS)**: `GET /api/v1/patients/{id}/handoff-summary` runs post-`authorize_snapshot` across `clinician`, `clinician_share`, and `patient` audiences—withholding `ipass` on patient views, preventing any 42 CFR Part 2 or sensitive order leakage on unconsented Doctor Shares with a constant non-disclosing privacy notice, and surfacing stopped/held medication pharmacy cancellation reminders.
+- **ONC HTI-1 (`45 CFR 170.315(b)(11)`) DSI Source Attributes Transparency**: `GET /api/v1/system/dsi-attributes` exposes 6 structured Evidence-Based and Predictive/Generative Decision Support Intervention cards with live `TerminologyManifest` SHA-256, `nextehr-safety-v0.9.0` governance versions, FAVES risk-management summaries, and 21st Century Cures Act §3060(a) Non-Device CDS citation posture.
 
 ---
 
@@ -194,7 +203,7 @@ sequenceDiagram
 
 ---
 
-## Deterministic Clinical Safety Engine (`nextehr-safety-v0.8.0`)
+## Deterministic Clinical Safety Engine (`nextehr-safety-v0.9.0`)
 
 Every order and chart check resolves deterministically across a strict **4-valued lattice** (`Pass` < `Warn` < `Indeterminate` < `Block`)—where missing, uncoded, or quarantined clinical evidence returns `Indeterminate` rather than silently passing.
 
@@ -213,6 +222,7 @@ Under **Asymmetric `TrustTier` Resolution**, self-reported or agent-logged input
 | **AGS Beers & Cumulative ACB** | Flags Beers high-risk agents in adults `>= 65y` and sums `acb_score` across active + candidate medications (`Warn >= 3`, `Block >= 5` or `>= 3` with dementia/delirium/falls). | `GERIATRIC-BEERS-HIGH-RISK`, `GERIATRIC-ACB-BURDEN` |
 | **Hepatic Impairment** | Detects cirrhosis/liver failure or elevated `ALT`/`AST`/`Bilirubin`, blocking hepatotoxins (`Methotrexate`, `Valproate`, `Carbamazepine`, `Abacavir`) and lowering APAP ceiling to `2000 mg/day`. | `HEPATIC-CONTRAINDICATION`, `DOSE-HEPATIC-ACETAMINOPHEN` |
 | **CPIC Pharmacogenomics + `GDIS`** | Compiles PGx FHIR Observations (`CYP2C19`, `CYP2D6`, `HLA-B*5701`, `HLA-B*1502`, `TPMT`) behind `SensitivityTag::Genetic` consent; blocks high-risk gene-drug pairs. | `PGX-CYP2C19-CLOPIDOGREL`, `PGX-CYP2D6-OPIOID-TOXICITY`, `PGX-HLAB5701-ABACAVIR`, `PGX-HLAB1502-CARBAMAZEPINE`, `PGX-TPMT-AZATHIOPRINE` |
+| **Medication Discontinuation & Withdrawal Guards** | Protects active `Discontinue` / `Hold` transitions against post-PCI DAPT stent thrombosis, sole AFib anticoagulant withdrawal, abrupt beta-blocker rebound, and Part 2 OUD therapy cessation (`422` without explicit clinician acknowledgment). | `DISC-DAPT-P2Y12`, `DISC-AFIB-ANTICOAG`, `DISC-BETABLOCKER-REBOUND`, `DISC-PART2-BUPRENORPHINE` |
 | **Verified Terminology Packs** | Pins canonical `TerminologyManifest` `dataset_sha256` onto every `CompiledChart` and fails closed on mismatched overlay digests via `with_verified_overlay_json`. | `TerminologyManifest`, `/api/v1/system/security-posture` |
 
 ---
@@ -235,18 +245,18 @@ Under **Asymmetric `TrustTier` Resolution**, self-reported or agent-logged input
 
 | Surface / Route | Source | Capabilities |
 |---|---|---|
-| `/` | [`HomePage.tsx`](frontend/src/pages/HomePage.tsx) | Overview of Patient Vault, Visual Clinical Cockpit, `/mcp/clinician`, ES256 SMART Backend & `15/15` Eval Gate status |
-| `/patient` | [`PatientPage.tsx`](frontend/src/pages/PatientPage.tsx) | Grounded patient health chat, visits & signed clinical notes + tabular flowsheet, MCP token minting & revocation, Apple Health / FHIR R4 / C-CDA XML import & export, IPS export, passcode Doctor Share Links, audit viewer, and vault crypto-shredding |
+| `/` | [`HomePage.tsx`](frontend/src/pages/HomePage.tsx) | Overview of Patient Vault, Modern Clinical Cockpit, `/mcp/clinician`, ES256 SMART Backend, ONC HTI-1 DSI transparency & `16/16 (109/109 checks)` Eval Gate status |
+| `/patient` | [`PatientPage.tsx`](frontend/src/pages/PatientPage.tsx) | Grounded patient health chat, After-Visit Summary (AVS) & Immunizations, Care Team Message Center (with emergency red-flag escalation into Clinician In Basket), visits & signed clinical notes + tabular flowsheet, MCP token minting & revocation, Apple Health / FHIR R4 / C-CDA XML import & export, IPS export, passcode Doctor Share Links, audit viewer, and vault crypto-shredding |
 | `/oauth/consent` | [`OAuthConsentPage.tsx`](frontend/src/pages/OAuthConsentPage.tsx) | MCP `2026-07-28` OAuth 2.1 consent UI showing verified CIMD identity, localhost warnings, sensitivity toggles, and Approve/Deny |
-| `/clinician` | [`ClinicianPage.tsx`](frontend/src/pages/ClinicianPage.tsx) | Daily-Driver Clinical Workspace: severity-sorted worklist, deterministic care gaps, organ-system KPI grid, longitudinal SVG charts & tabular flowsheet, visits/notes & SOAP editor, quick vitals/allergy/problem entry, `⌘K` command palette, read-only Safety Simulator, multi-turn AI assistant, sticky safety strip, bi-temporal `as_of` replay, ambient SOAP & Read-Back drawer, clickable FHIR provenance, two-phase signing & rejection, eRx transmission, remote FHIR R4 sync, and read-only `/mcp/clinician` config drawer |
-| `/share/:shareId` | [`ClinicianPage.tsx`](frontend/src/pages/ClinicianPage.tsx) | `POST`-only passcode-redeemed read-only clinician view over a consent-filtered chart |
-| `/pilot` | [`PilotPage.tsx`](frontend/src/pages/PilotPage.tsx) | SUS / NASA-TLX telemetry, External Audit Chain Anchor, System Security & Terminology Posture, US Core 6.1 validator, Bulk NDJSON import/export, and runtime KEK rotation |
+| `/clinician` | [`ClinicianPage.tsx`](frontend/src/pages/ClinicianPage.tsx) | Modern Ambulatory EHR Workspace: severity-sorted worklist, encrypted In Basket (`Stat` red-flag triage, critical-lab sign-off, `stage_refill`), Medication Reconciliation & `Discontinue`/`Hold` lifecycle, SmartSets & `ServiceRequest` CPOE + Safety Simulator, Clinical Risk Calculators (`CHA₂DS₂-VASc`/`VA`, `HAS-BLED`, `KDIGO`, renal divergence, `4-Pillar HFrEF`) & CVX Immunizations, 2021+ AMA E/M MDM (`99213`–`99215`) + ICD-10-CM + Prior Auth packets, Clinician I-PASS & Patient AVS drawer, ONC HTI-1 DSI transparency drawer, organ-system KPI grid, SVG charts & flowsheet, SOAP editor, `⌘K` palette, bi-temporal `as_of` replay, ambient Read-Back, two-phase signing & rejection, eRx, remote FHIR sync, and read-only `/mcp/clinician` |
+| `/share/:shareId` | [`ClinicianPage.tsx`](frontend/src/pages/ClinicianPage.tsx) | `POST`-only passcode-redeemed read-only clinician view over a consent-filtered chart (including consent-redacted clinical calculators, I-PASS handoff & AVS) |
+| `/pilot` | [`PilotPage.tsx`](frontend/src/pages/PilotPage.tsx) | SUS / NASA-TLX telemetry, ONC HTI-1 (`45 CFR 170.315(b)(11)`) DSI Source Attributes & Content Governance, External Audit Chain Anchor, System Security & Terminology Posture, US Core 6.1 validator, Bulk NDJSON import/export, and runtime KEK rotation |
 
 ---
 
-## Kernel Invariants & 15-Gate Evaluation Suite
+## Kernel Invariants & 16-Gate Evaluation Suite
 
-NextEHR includes a standalone 15-gate evaluation harness ([`crates/nextehr-eval/src/main.rs`](crates/nextehr-eval/src/main.rs)) verifying **101/101 automated checks (100%)** out of the box (using an in-process Axum mock FHIR R4 server by default, or live Helios HFS when `NEXTEHR_FHIR_BASE_URL` is configured):
+NextEHR includes a standalone 16-gate evaluation harness ([`crates/nextehr-eval/src/main.rs`](crates/nextehr-eval/src/main.rs)) verifying **109/109 automated checks (100%)** out of the box (using an in-process Axum mock FHIR R4 server by default, or live Helios HFS when `NEXTEHR_FHIR_BASE_URL` is configured):
 
 | Gate | Domain Verified | Key Invariants Checked |
 |---|---|---|
@@ -263,23 +273,24 @@ NextEHR includes a standalone 15-gate evaluation harness ([`crates/nextehr-eval/
 | **Gate 11** | Drug-Lab, MME, Lactation, MCP & Benchmark (`6/6`) | Lab blocks (`K+ > 5.2`, `K+ < 3.5` + QTc, `INR > 3.5`, `Glucose < 70`), active breastfeeding `COND-LACTATION-CONTRAINDICATED`, CDC 2022 opioid MME (`>= 50` Warn, `>= 90` Block), live `/mcp/patient` `check_medication_safety` & `get_ips_summary`, Apple Health wrapper normalization, 100-case adversarial safety benchmark (`100/100`) |
 | **Gate 12** | CPIC PGx, ACB, C-CDA Export, Bulk & Headers (`6/6`) | CPIC PGx (`CYP2C19`, `CYP2D6`, `HLA-B*5701`, `HLA-B*1502`, `TPMT`) + `GDIS` default-deny firewall, Geriatric ACB (`>= 5` Block), bidirectional C-CDA export & 5-section round-trip, authenticated Bulk NDJSON export, PHI HTTP security headers, versioned security posture |
 | **Gate 13** | ES256 Bulk Pull, Clinician MCP, KeyRing & Overlay (`6/6`) | Live `/.well-known/jwks.json` + ES256 `SmartBackendSigner` sign/verify & 1-byte tamper rejection, end-to-end `POST /api/v1/fhir/bulk/pull-export` (`202` poll -> manifest -> NDJSON ingest, zero token leak), live read-only `/mcp/clinician` (`401` on unauth/patient JWT, 4 tools, zero auto-commit), `MultiVersionKeyRing` + `POST /api/v1/system/rotate-kek`, `with_verified_overlay_json` + hyponatremia/thrombocytopenia/hypotension guards, `CARGO_PKG_VERSION`-aligned posture |
-| **Gate 14** | v0.7 Cockpit Safety Simulator (`6/6`) | `POST /api/v1/clinician/safety/simulate` fails closed (`401` unauth / patient JWT / share-session, `400` invalid input, `404` unknown patient), bit-for-bit HTTP ↔ kernel parity (severity, rule IDs, readset & terminology SHA-256, policy version), cockpit presets (Amoxicillin / Ibuprofen `COND-NSAID-CKD` / Metformin Block, Ceftriaxone not Block), zero proposal/envelope/pilot mutation, exact zero-PHI `CLINICIAN_SAFETY_SIMULATION` audit rows, `nextehr-safety-v0.8.0` alignment & staged simulated Block → `422` without override |
-| **Gate 15** | v0.8 EHR Workflows & Care Gaps (`6/6`) | Fail-closed `401`/`404` guards across worklist, care-gaps & direct-entry writes; physiologic vitals validation + `°F -> Cel` UCUM normalization (`HeartRate`/`Spo2`/`Temperature`); NKDA/RxNorm allergy & SNOMED problem entry with `409` contradiction locks; proposal reject lifecycle + TOCTOU readset staleness `409` + zero-PHI HMAC audits; `patient-david-chen` HFrEF + `CYP2C19 *2/*2` clopidogrel PGx Block & signed notes; deterministic worklist/care-gaps & `v0.8.0` alignment |
+| **Gate 14** | v0.7 Cockpit Safety Simulator (`6/6`) | `POST /api/v1/clinician/safety/simulate` fails closed (`401` unauth / patient JWT / share-session, `400` invalid input, `404` unknown patient), bit-for-bit HTTP ↔ kernel parity (severity, rule IDs, readset & terminology SHA-256, policy version), cockpit presets (Amoxicillin / Ibuprofen `COND-NSAID-CKD` / Metformin Block, Ceftriaxone not Block), zero proposal/envelope/pilot mutation, exact zero-PHI `CLINICIAN_SAFETY_SIMULATION` audit rows, `nextehr-safety-v0.9.0` alignment & staged simulated Block → `422` without override |
+| **Gate 15** | v0.8 EHR Workflows & Care Gaps (`6/6`) | Fail-closed `401`/`404` guards across worklist, care-gaps & direct-entry writes; physiologic vitals validation + `°F -> Cel` UCUM normalization (`HeartRate`/`Spo2`/`Temperature`); NKDA/RxNorm allergy & SNOMED problem entry with `409` contradiction locks; proposal reject lifecycle + TOCTOU readset staleness `409` + zero-PHI HMAC audits; `patient-david-chen` HFrEF + `CYP2C19 *2/*2` clopidogrel PGx Block & signed notes; deterministic worklist/care-gaps & `v0.9.0` alignment |
+| **Gate 16** | v0.9 Modern EHR & HTI-1 Suite (`8/8`) | Fail-closed authz/Share/malformed-JSON guards across all 13 v0.9 endpoints; AES-256-GCM `enc:v1:` In Basket + red-flag `Stat` patient messaging + critical-lab sign-off + `stage_refill` two-phase `Block`; DAPT `422` discontinuation guard + atomic Maria Metformin `v2` stop clearing Block/gap + TOCTOU `409` invalidation; 5 governed SmartSets + `ServiceRequest` CPOE + 7-day duplicate `409` + HIV/Psychiatry order default-deny firewall; `CHA₂DS₂-VASc`/`VA`, `HAS-BLED`, `KDIGO G4` discordance, `CG vs CKD-EPI` & `4-Pillar HFrEF` poisoning immunity + `Immunization` senior gap closure; 2021+ AMA E/M MDM (`99215`/`99214`/`99213`), Part 2 TPO-gated `F11.20` & Prior Auth packets; audience-bound I-PASS/AVS zero-leak Share redaction; ONC HTI-1 `45 CFR 170.315(b)(11)` DSI cards & In Basket crypto-shredding completeness (`0` residual rows) |
 
 ### Repository Structure
 
 ```text
 NextEHR/
 ├── crates/
-│   ├── nextehr-core/     # Consent firewall (AuthorizedSnapshot), bi-temporal FHIR compiler, UCUM normalization,
-│   │                     # C-CDA XML parser & exporter, IPS (ISO 27269), US Core 6.1 validator, verified terminology pack
+│   ├── nextehr-core/     # Consent firewall (AuthorizedSnapshot), bi-temporal FHIR compiler, clinical intelligence
+│   │                     # (calculators, E/M MDM/ICD-10/PA, I-PASS/AVS, SmartSets, HTI-1 DSI), C-CDA, IPS, US Core 6.1
 │   ├── nextehr-safety/   # Deterministic DDI/allergy/renal/QTc/pregnancy/lactation/pediatric/Beers/ACB/hepatic/
-│   │                     # lab/vital/MME/PGx safety rules, deterministic care gaps & two-phase write gate
+│   │                     # lab/vital/MME/PGx safety rules, clinical & ACIP care gaps & two-phase write gate
 │   ├── nextehr-server/   # Axum REST + rmcp /mcp/patient & /mcp/clinician, CIMD/OAuth 2.1 PKCE, SMART v2.2 +
-│   │                     # ring ES256 JWKS/Bulk $export, SSRF guard, MultiVersionKeyRing, AES-256-GCM SQLite, HMAC audit
-│   └── nextehr-eval/     # 15-gate clinical safety, privacy, cryptography & FHIR integration harness (+ 500-patient corpus)
+│   │                     # ring ES256 JWKS/Bulk $export, SSRF guard, MultiVersionKeyRing, AES-256-GCM SQLite & In Basket
+│   └── nextehr-eval/     # 16-gate clinical safety, privacy, cryptography & FHIR integration harness (+ 500-patient corpus)
 ├── frontend/             # React 19 + TypeScript + Vite SPA (/, /patient, /clinician, /oauth/consent, /share/:shareId, /pilot)
-├── .github/workflows/    # Strict CI (rustfmt, clippy -D warnings, workspace tests, 15-gate eval, frontend build)
+├── .github/workflows/    # Strict CI (rustfmt, clippy -D warnings, workspace tests, 16-gate eval, frontend build)
 ├── CONTRIBUTING.md       # Architecture invariants & pull request checklist
 ├── Dockerfile            # Multi-stage Rust API server container with --healthcheck
 ├── docker-compose.yml    # Full stack (API + Vite frontend + optional Helios HFS FHIR R4 profile)
@@ -323,7 +334,7 @@ docker compose up --build
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Workspace unit tests & 15-gate clinical/security evaluation harness (101/101 checks)
+# Workspace unit tests & 16-gate clinical/security evaluation harness (109/109 checks)
 cargo test --workspace --locked
 cargo run --locked -p nextehr-eval
 
@@ -411,14 +422,14 @@ NEXTEHR_SMART_ALLOWED_ISSUERS=https://launch.smarthealthit.org/v/r4/fhir cargo r
 
 ---
 
-## Roadmap (Post-`v0.8.0`)
+## Roadmap (Post-`v0.9.0`)
 
 NextEHR is under active open-source development. Key areas where contributions and design reviews are welcome:
 
 - **Production Storage & Cloud KMS Adapters**: Implementing PostgreSQL / SQLCipher backends behind `VaultStore` and envelope-wrapping `KeyProvider` adapters (AWS KMS, GCP KMS, HashiCorp Vault).
 - **Full Terminology Graph Scaling**: Loading large NLM RxNorm, SNOMED CT, LOINC, and renal/interaction datasets through signed `with_verified_overlay_json` packs.
-- **Live External FHIR Service Container in CI**: Running Gate 8/13/14/15 against a live `helios-hfs` container in GitHub Actions alongside the in-process harness.
-- **ONC USCDI / HTI-1 & Apple Health Fixture Suites**: Expanding automated conformance testing with anonymized C-CDA, Bulk NDJSON, and Apple Health Clinical Records fixture corpora.
+- **Live External FHIR Service Container in CI**: Running Gate 8/13/14/15/16 against a live `helios-hfs` container in GitHub Actions alongside the in-process harness.
+- **NCPDP SCRIPT CancelRx & Da Vinci Prior Auth (`CRD`/`DTR`/`PAS`)**: Extending local medication status updates and structured Prior Authorization Readiness Packets into live sandboxed NCPDP CancelRx and HL7 Da Vinci PAS FHIR R4 workflows.
 
 ---
 

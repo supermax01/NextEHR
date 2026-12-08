@@ -1,4 +1,5 @@
 pub mod ccda;
+pub mod clinical_intel;
 pub mod compiler;
 pub mod consent;
 pub mod fhir;

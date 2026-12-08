@@ -61,6 +61,8 @@ export interface CompiledMedication {
   is_uncoded: boolean;
   primary_trust_tier: TrustTier;
   provenances: ProvenanceRef[];
+  status_reason?: string | null;
+  hold_resume_date?: string | null;
 }
 
 export interface CompiledCondition {
@@ -143,10 +145,41 @@ export interface CompiledDocument {
   doc_type?: string | null;
 }
 
+export interface CompiledImmunization {
+  id: string;
+  vaccine_display: string;
+  cvx_code?: string | null;
+  status: string;
+  occurrence_time?: string | null;
+  lot_number?: string | null;
+  performer?: string | null;
+  trust_tier: TrustTier;
+  provenance: ProvenanceRef;
+}
+
+export interface CompiledServiceRequest {
+  id: string;
+  category: string;
+  code?: string | null;
+  code_system?: string | null;
+  display: string;
+  status: string;
+  intent: string;
+  priority: string;
+  authored_on?: string | null;
+  reason_text?: string | null;
+  requester?: string | null;
+  order_set_id?: string | null;
+  trust_tier: TrustTier;
+  provenance: ProvenanceRef;
+}
+
+export type ChartCompleteness = "complete" | "partial_record_withheld";
+
 export interface CompiledChart {
   patient_id: string;
   as_of: string;
-  completeness: "complete" | "partial_record_withheld";
+  completeness: ChartCompleteness;
   notices: { code: string; text: string }[];
   safety_banner: SafetyBanner;
   active_medications: CompiledMedication[];
@@ -160,6 +193,8 @@ export interface CompiledChart {
   safety_readset_sha256: string;
   terminology_sha256?: string;
   pgx_markers?: CompiledPgxMarker[];
+  immunizations?: CompiledImmunization[];
+  service_requests?: CompiledServiceRequest[];
 }
 
 export interface SafetyFinding {
@@ -404,7 +439,8 @@ export type CareGapAction =
   | "record_vitals"
   | "document_allergy"
   | "review_meds"
-  | "draft_note";
+  | "draft_note"
+  | "immunize";
 
 export interface CareGapItem {
   gap_id: string;
@@ -532,4 +568,459 @@ export interface AssistantTurn {
   query: string;
   workspace: WorkspaceResponse;
   asked_at: string;
+}
+
+// ===========================================================================
+// NextEHR v0.9.0 — Modern EHR Clinical & Regulatory Contracts
+// ===========================================================================
+
+export type DataClass = "synthetic_only" | "live_phi";
+
+export interface RedFlagAssessment {
+  triggered: boolean;
+  category?: string | null;
+  emergency_banner: string;
+}
+
+export interface TerminologyManifest {
+  pack_id: string;
+  version: string;
+  dataset_sha256: string;
+  drug_count: number;
+  combo_count: number;
+  analyte_count: number;
+}
+
+// 1. In Basket & Patient Messaging
+export type InBasketCategory = "lab_result" | "rx_refill" | "patient_message";
+
+export type InBasketPriority = "routine" | "urgent" | "stat";
+
+export type InBasketStatus = "unread" | "acknowledged" | "resolved";
+
+export interface InBasketRefillCandidate {
+  medication_name: string;
+  rxnorm_code?: string | null;
+  dose_mg?: number | null;
+  daily_frequency?: number | null;
+  sig: string;
+}
+
+export interface InBasketReply {
+  reply_id: string;
+  author_kind: string;
+  author_display: string;
+  body: string;
+  created_at: string;
+}
+
+export interface InBasketItem {
+  item_id: string;
+  patient_id: string;
+  patient_name: string;
+  category: InBasketCategory;
+  priority: InBasketPriority;
+  status: InBasketStatus;
+  subject: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  lab_citation?: string | null;
+  refill_candidate?: InBasketRefillCandidate | null;
+  red_flag?: RedFlagAssessment | null;
+  replies: InBasketReply[];
+  acknowledged_by?: string | null;
+  resolved_by?: string | null;
+  staged_proposal_id?: string | null;
+  lexicon_version: string;
+}
+
+export interface InBasketCounts {
+  unread: number;
+  stat_unread: number;
+  total_open: number;
+}
+
+export interface InBasketListResponse {
+  generated_at: string;
+  counts: InBasketCounts;
+  items: InBasketItem[];
+}
+
+export type InBasketActionKind = "acknowledge" | "reply" | "resolve" | "stage_refill";
+
+export interface InBasketActionRequest {
+  action: InBasketActionKind;
+  reply_body?: string | null;
+  note?: string | null;
+}
+
+export interface InBasketActionResponse {
+  item: InBasketItem;
+  staged_proposal?: ClinicalProposal | null;
+  audit_id?: string | null;
+}
+
+export interface PatientMessagesResponse {
+  patient_id: string;
+  emergency_disclaimer: string;
+  messages: InBasketItem[];
+}
+
+export interface SendPatientMessageRequest {
+  subject: string;
+  body: string;
+}
+
+export interface SendPatientMessageResponse {
+  item: InBasketItem;
+  red_flag: RedFlagAssessment;
+  emergency_disclaimer: string;
+}
+
+// 2. Medication Lifecycle & Reconciliation
+export interface DiscontinuationHazard {
+  rule_id: string;
+  severity: string;
+  title: string;
+  rationale: string;
+  evidence_refs: string[];
+}
+
+export interface UpdateMedicationStatusRequest {
+  status: "stopped" | "on-hold";
+  reason: string;
+  status_reason_code?: string | null;
+  hold_resume_date?: string | null;
+  expected_readset_sha256?: string | null;
+  acknowledge_withdrawal_risk?: boolean;
+}
+
+export interface MedicationStatusWriteResponse {
+  patient_id: string;
+  written_refs: string[];
+  audit_id: string;
+  pharmacy_notice: string;
+  discontinuation_hazards: DiscontinuationHazard[];
+  chart: CompiledChart;
+  safety_report: SafetyReport;
+  care_gaps: CareGapItem[];
+  proposals: ClinicalProposal[];
+}
+
+// 3. SmartSets & Non-Medication CPOE (ServiceRequest)
+export interface OrderSetServiceItem {
+  item_id: string;
+  category: string;
+  code: string;
+  code_system: string;
+  display: string;
+  default_priority: string;
+  reason_text: string;
+  default_selected: boolean;
+}
+
+export interface OrderSetMedCandidate {
+  item_id: string;
+  medication_name: string;
+  rxnorm_code: string;
+  dose_mg: number;
+  daily_frequency: number;
+  sig: string;
+  clinical_note: string;
+  default_selected: boolean;
+}
+
+export interface OrderSetDefinition {
+  order_set_id: string;
+  title: string;
+  specialty: string;
+  description: string;
+  version: string;
+  clinical_owner: string;
+  last_reviewed: string;
+  review_due: string;
+  guideline_citation: string;
+  service_items: OrderSetServiceItem[];
+  medication_candidates: OrderSetMedCandidate[];
+}
+
+export interface ServiceRequestOrderItemRequest {
+  category: string;
+  code?: string | null;
+  code_system?: string | null;
+  display: string;
+  priority?: string | null;
+  reason_text?: string | null;
+}
+
+export interface CreateServiceRequestsRequest {
+  orders: ServiceRequestOrderItemRequest[];
+  order_set_id?: string | null;
+  allow_duplicate?: boolean;
+}
+
+// 4. Clinical Risk Calculators & Immunizations
+export interface ScoreComponent {
+  label: string;
+  points: number;
+  status: string;
+  detail?: string | null;
+  evidence_refs: string[];
+}
+
+export interface Cha2ds2VascResult {
+  applicable: boolean;
+  cha2ds2_vasc_score: number;
+  cha2ds2_va_score: number;
+  risk_tier: string;
+  anticoagulation_recommendation: string;
+  components: ScoreComponent[];
+  unscored_hints: string[];
+}
+
+export interface HasBledResult {
+  applicable: boolean;
+  known_score: number;
+  max_possible_with_unknowns: number;
+  high_bleeding_risk: boolean;
+  components: ScoreComponent[];
+  unknown_components: string[];
+}
+
+export interface KdigoCkdResult {
+  g_stage?: string | null;
+  a_stage: string;
+  verified_egfr?: number | null;
+  chronicity_confirmed: boolean;
+  chronicity_note: string;
+  problem_list_discordance?: string | null;
+  evidence_refs: string[];
+}
+
+export interface RenalDosingDivergenceResult {
+  ckd_epi_2021_egfr?: number | null;
+  cockcroft_gault_crcl?: number | null;
+  weight_basis: string;
+  divergence_ml_min?: number | null;
+  dosing_divergence_alert: boolean;
+  clinical_note: string;
+  evidence_refs: string[];
+}
+
+export interface GdmtPillarStatus {
+  pillar_id: string;
+  pillar_label: string;
+  active: boolean;
+  active_medication?: string | null;
+  current_daily_dose_mg?: number | null;
+  target_daily_dose_mg?: number | null;
+  at_target_dose: boolean;
+  eligibility_note: string;
+  evidence_refs: string[];
+}
+
+export interface HfrefGdmtResult {
+  applicable: boolean;
+  verified_lvef_percent?: number | null;
+  active_pillars: number;
+  total_pillars: number;
+  pillars: GdmtPillarStatus[];
+  summary: string;
+}
+
+export interface ImmunizationAdvisory {
+  advisory_id: string;
+  vaccine_group: string;
+  status: string;
+  headline: string;
+  guideline_source: string;
+  recommended_cvx?: string | null;
+  recommended_display?: string | null;
+  evidence_refs: string[];
+}
+
+export interface ClinicalScoresResponse {
+  patient_id: string;
+  as_of: string;
+  completeness: ChartCompleteness;
+  restricted_records_notice?: string | null;
+  verified_inputs_only: boolean;
+  unverified_exclusions_note?: string | null;
+  cha2ds2_vasc: Cha2ds2VascResult;
+  has_bled: HasBledResult;
+  kdigo_ckd: KdigoCkdResult;
+  renal_divergence: RenalDosingDivergenceResult;
+  hfref_gdmt: HfrefGdmtResult;
+  immunization_advisories: ImmunizationAdvisory[];
+}
+
+export interface RecordImmunizationRequest {
+  vaccine_display: string;
+  cvx_code?: string | null;
+  occurrence_date?: string | null;
+  lot_number?: string | null;
+}
+
+// 5. E/M MDM Coding, ICD-10-CM Mapping & Prior Auth Readiness
+export interface MdmElementAssessment {
+  element: string;
+  level: string;
+  rationale: string;
+  evidence_refs: string[];
+}
+
+export interface MdmLevelPreview {
+  suggested_cpt: string;
+  mdm_complexity: string;
+  time_alternative_threshold: string;
+  g2211_complexity_eligible: boolean;
+  g2211_rationale: string;
+  compliance_disclaimer: string;
+  elements: MdmElementAssessment[];
+}
+
+export interface MappedIcd10Diagnosis {
+  condition_display: string;
+  snomed_code?: string | null;
+  icd10_code: string;
+  icd10_description: string;
+  mapping_rule: string;
+  part2_tpo_consent_required: boolean;
+  coding_warning?: string | null;
+  evidence_refs: string[];
+}
+
+export interface PriorAuthCriterion {
+  label: string;
+  satisfied: boolean;
+  detail: string;
+  evidence_refs: string[];
+}
+
+export interface PriorAuthPacket {
+  packet_id: string;
+  medication_or_service: string;
+  rxnorm_or_code: string;
+  indication_icd10: string[];
+  readiness_status: string;
+  clinical_justification: string;
+  criteria: PriorAuthCriterion[];
+  missing_actions: string[];
+}
+
+export interface CodingPreviewResponse {
+  patient_id: string;
+  generated_at: string;
+  completeness: ChartCompleteness;
+  non_billing_attestation_notice: string;
+  mdm: MdmLevelPreview;
+  diagnoses: MappedIcd10Diagnosis[];
+  status_z_codes: MappedIcd10Diagnosis[];
+  prior_auth_packets: PriorAuthPacket[];
+}
+
+// 6. Clinician I-PASS Handoff & Patient After-Visit Summary (AVS)
+export type HandoffAudience = "clinician" | "clinician_share" | "patient";
+
+export type IpassSeverity = "stable" | "watcher" | "unstable";
+
+export interface IpassHandoff {
+  illness_severity: IpassSeverity;
+  severity_rationale: string;
+  patient_summary: string;
+  action_list: string[];
+  situation_awareness_and_contingencies: string[];
+  synthesis_citations: string[];
+}
+
+export interface AvsMedicationItem {
+  medication_name: string;
+  instructions: string;
+  status: string;
+  change_note?: string | null;
+  citation?: string | null;
+}
+
+export interface AvsOrderItem {
+  category: string;
+  display: string;
+  priority: string;
+  status: string;
+  citation: string;
+}
+
+export interface AvsImmunizationItem {
+  vaccine_display: string;
+  date_display: string;
+  status: string;
+  citation: string;
+}
+
+export interface PatientAvs {
+  plain_language_overview: string;
+  active_medications: AvsMedicationItem[];
+  changed_or_stopped_medications: AvsMedicationItem[];
+  pharmacy_cancellation_notice?: string | null;
+  pending_tests_and_referrals: AvsOrderItem[];
+  immunizations: AvsImmunizationItem[];
+  patient_action_items: string[];
+  return_precautions: string[];
+}
+
+export interface HandoffSummaryResponse {
+  patient_id: string;
+  audience: HandoffAudience;
+  generated_at: string;
+  completeness: ChartCompleteness;
+  privacy_notice?: string | null;
+  ipass?: IpassHandoff | null;
+  patient_avs: PatientAvs;
+}
+
+// 7. ONC HTI-1 (45 CFR 170.315(b)(11)) DSI Source Attributes
+export type DsiKind = "evidence_based" | "predictive_generative";
+
+export interface DsiRiskManagementSummary {
+  validity_and_testing: string;
+  fairness_and_equity: string;
+  safety_and_human_gate: string;
+  security_and_privacy: string;
+  governance_and_review_cadence: string;
+}
+
+export interface DsiInterventionCard {
+  dsi_id: string;
+  title: string;
+  kind: DsiKind;
+  version: string;
+  developer_and_funding: string;
+  intended_use: string;
+  target_population: string;
+  out_of_scope_and_cautions: string[];
+  bibliographic_citations: string[];
+  input_data_and_trust_boundary: string;
+  output_and_fda_cds_posture: string;
+  risk_management: DsiRiskManagementSummary;
+}
+
+export interface ContentGovernanceVersion {
+  artifact_id: string;
+  title: string;
+  version: string;
+  clinical_owner: string;
+  source_effective_date: string;
+}
+
+export interface Hti1DsiAttributesResponse {
+  schema_statement: string;
+  regulatory_note: string;
+  runtime_version: string;
+  policy_engine_version: string;
+  terminology_manifest: TerminologyManifest;
+  active_llm_provider: string;
+  llm_baa_eligible: boolean;
+  data_class: DataClass;
+  content_governance: ContentGovernanceVersion[];
+  interventions: DsiInterventionCard[];
 }

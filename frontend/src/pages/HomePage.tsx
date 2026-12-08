@@ -17,9 +17,10 @@ export function HomePage() {
           <span className="eyebrow">Patient · App + MCP</span>
           <h2 className="home-entry-title">Patient Personal Health Vault</h2>
           <p>
-            Talk to a grounded non-SaMD health companion, mint scoped MCP tokens for Claude/ChatGPT,
-            gate sensitive/Part 2 records off by default, inspect your HMAC-signed audit log, and
-            create passcode-protected Doctor Share Links.
+            Talk to a grounded non-SaMD health companion, review your plain-language After-Visit
+            Summary and immunization record, message your care team with deterministic red-flag
+            triage, mint scoped MCP tokens, inspect your HMAC-signed audit log, and create
+            passcode-protected Doctor Share Links.
           </p>
           <span className="link">Open vault</span>
         </Link>
@@ -28,9 +29,10 @@ export function HomePage() {
           <span className="eyebrow">Clinician · 2-phase write gate</span>
           <h2 className="home-entry-title">Visual Clinical Cockpit</h2>
           <p>
-            Organ-system KPIs, longitudinal lab, vital, and medication timelines with clickable
-            FHIR provenance, a read-only pre-draft Safety Simulator, and unforgeable two-phase
-            human sign-off.
+            In Basket triage, governed SmartSets &amp; ServiceRequest CPOE, medication
+            reconciliation, verified-input clinical calculators, 2021+ AMA E/M MDM &amp; Prior Auth
+            readiness, I-PASS handoff, pre-draft Safety Simulator, ONC HTI-1 DSI transparency, and
+            unforgeable two-phase human sign-off.
           </p>
           <span className="link">Open cockpit</span>
         </Link>
@@ -38,7 +40,7 @@ export function HomePage() {
 
       <dl className="home-proof" aria-label="Rust kernel invariants">
         <dt>Eval gates</dt>
-        <dd>14/14 (95/95 checks)</dd>
+        <dd>16/16 (109/109 checks)</dd>
         <dt>Consent</dt>
         <dd>
           precedes compilation (<code>AuthorizedSnapshot</code>)

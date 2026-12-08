@@ -672,6 +672,8 @@ mod tests {
                 is_uncoded: false,
                 primary_trust_tier: TrustTier::ClinicianVerifiedEhr,
                 provenances: vec![prov("MedicationRequest", "med-1")],
+                status_reason: None,
+                hold_resume_date: None,
             }],
             stopped_medications: Vec::new(),
             conditions: vec![CompiledCondition {
@@ -706,6 +708,8 @@ mod tests {
             safety_readset_sha256: "hash".to_string(),
             terminology_sha256: "term".to_string(),
             pgx_markers: Vec::new(),
+            immunizations: Vec::new(),
+            service_requests: Vec::new(),
         };
 
         let xml = export_chart_to_ccda_xml(&chart);

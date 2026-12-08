@@ -75,6 +75,8 @@ impl ConsentGrant {
                 ResourceCategory::Condition,
                 ResourceCategory::Observation,
                 ResourceCategory::Encounter,
+                ResourceCategory::Immunization,
+                ResourceCategory::Order,
             ],
             allowed_sensitivities: Vec::new(),
             allow_unstructured_notes: false,
@@ -209,6 +211,8 @@ pub fn authorize_snapshot(
                     ResourceCategory::Observation,
                     ResourceCategory::Encounter,
                     ResourceCategory::Document,
+                    ResourceCategory::Immunization,
+                    ResourceCategory::Order,
                     ResourceCategory::Other,
                 ] {
                     allowed_categories.insert(c);
@@ -432,6 +436,166 @@ pub fn infer_effective_sensitivities(
             }
             infer_text_sensitivities(&text, lexicon, &mut tags);
         }
+        "Immunization" => {
+            let (_, text) =
+                extract_code_and_text(raw.get("vaccineCode"), "http://hl7.org/fhir/sid/cvx");
+            infer_text_sensitivities(&text, lexicon, &mut tags);
+            if let Some(notes) = raw.get("note").and_then(|v| v.as_array()) {
+                for n in notes {
+                    if let Some(t) = n.get("text").and_then(|v| v.as_str()) {
+                        infer_text_sensitivities(t, lexicon, &mut tags);
+                    }
+                }
+            }
+            if let Some(reasons) = raw.get("reasonCode").and_then(|v| v.as_array()) {
+                for r in reasons {
+                    let (_, rtext) = extract_code_and_text(Some(r), "");
+                    infer_text_sensitivities(&rtext, lexicon, &mut tags);
+                }
+            }
+        }
+        "ServiceRequest" => {
+            let (loinc, code_text) = extract_code_and_text(raw.get("code"), "http://loinc.org");
+            if let Some(analyte) = lexicon.lookup_analyte(loinc.as_deref(), &code_text)
+                && let Some(s) = analyte.inferred_sensitivity
+            {
+                tags.insert(s);
+            }
+            let code_lower = code_text.to_lowercase();
+            let is_pgx_loinc = loinc.as_deref().is_some_and(|c| {
+                matches!(
+                    c.trim(),
+                    "57132-3" | "79716-7" | "50956-2" | "79712-6" | "79723-3"
+                )
+            });
+            let is_pgx_text = [
+                "cyp2c19",
+                "cyp2d6",
+                "pharmacogen",
+                "hla-b",
+                "genetic",
+                "genotype",
+            ]
+            .iter()
+            .any(|kw| code_lower.contains(kw));
+            if is_pgx_loinc || is_pgx_text {
+                tags.insert(SensitivityTag::Genetic);
+            }
+
+            let mut fragments = Vec::new();
+            if !code_text.is_empty() {
+                fragments.push(code_text);
+            }
+            if let Some(codings) = raw.pointer("/code/coding").and_then(|v| v.as_array()) {
+                for cd in codings {
+                    if let Some(d) = cd.get("display").and_then(|v| v.as_str()) {
+                        fragments.push(d.to_string());
+                    }
+                }
+            }
+            for arr_field in ["category", "reasonCode", "orderDetail"] {
+                if let Some(arr) = raw.get(arr_field).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let (_, t) = extract_code_and_text(Some(item), "");
+                        if !t.is_empty() {
+                            fragments.push(t);
+                        }
+                    }
+                }
+            }
+            for ref_field in ["reasonReference", "performer", "supportingInfo"] {
+                if let Some(arr) = raw.get(ref_field).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(r) = item.get("reference").and_then(|v| v.as_str()) {
+                            fragments.push(r.to_string());
+                        }
+                        if let Some(d) = item.get("display").and_then(|v| v.as_str()) {
+                            fragments.push(d.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(notes) = raw.get("note").and_then(|v| v.as_array()) {
+                for n in notes {
+                    if let Some(t) = n.get("text").and_then(|v| v.as_str()) {
+                        fragments.push(t.to_string());
+                    }
+                }
+            }
+
+            let combined = fragments.join(" ");
+            infer_text_sensitivities(&combined, lexicon, &mut tags);
+            let lower = combined.to_lowercase();
+            if [
+                "psychiatr",
+                "psycholog",
+                "behavioral health",
+                "mental health",
+                "suicid",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw))
+            {
+                tags.insert(SensitivityTag::BehavioralHealth);
+            }
+            if [
+                "addiction",
+                "substance use",
+                "part 2",
+                "part2",
+                "buprenorphine",
+                "methadone",
+                "opioid treatment",
+                "toxicology",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw))
+            {
+                tags.insert(SensitivityTag::SubstanceUsePart2);
+            }
+            if [
+                "hiv",
+                "viral load",
+                "chlamydia",
+                "gonorrh",
+                "syphilis",
+                "rpr",
+                "sti ",
+                "std ",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw))
+            {
+                tags.insert(SensitivityTag::HivSti);
+            }
+            if [
+                "pregnancy",
+                "beta-hcg",
+                "chorionic gonadotropin",
+                "prenatal",
+                "abortion",
+                "fertility",
+                "contracept",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw))
+            {
+                tags.insert(SensitivityTag::ReproductiveHealth);
+            }
+            if [
+                "cyp2c19",
+                "cyp2d6",
+                "pharmacogen",
+                "hla-b",
+                "genetic",
+                "genotype",
+            ]
+            .iter()
+            .any(|kw| lower.contains(kw))
+            {
+                tags.insert(SensitivityTag::Genetic);
+            }
+        }
         _ => {}
     }
 
@@ -529,4 +693,125 @@ pub fn extract_code_and_text(
     }
 
     (best_code, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trust::TrustTier;
+    use serde_json::json;
+
+    #[test]
+    fn default_patient_mcp_allows_routine_orders_and_vaccines_but_blocks_sensitive_orders() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let grant = ConsentGrant::default_patient_mcp("g-1", "p-1", "MCP", "sha", now, 24);
+
+        let imm_flu = StoredResourceEnvelope::new(
+            "p-1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            json!({
+                "resourceType": "Immunization",
+                "id": "imm-flu",
+                "status": "completed",
+                "vaccineCode": {
+                    "coding": [{ "system": "http://hl7.org/fhir/sid/cvx", "code": "197", "display": "Influenza, high-dose seasonal" }]
+                },
+                "patient": { "reference": "Patient/p-1" },
+                "occurrenceDateTime": now.to_rfc3339()
+            }),
+        )
+        .unwrap();
+
+        let sr_uacr = StoredResourceEnvelope::new(
+            "p-1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            json!({
+                "resourceType": "ServiceRequest",
+                "id": "sr-uacr",
+                "status": "active",
+                "intent": "order",
+                "code": {
+                    "coding": [{ "system": "http://loinc.org", "code": "14959-1", "display": "Microalbumin/Creatinine [Mass Ratio] in Urine" }]
+                },
+                "subject": { "reference": "Patient/p-1" }
+            }),
+        )
+        .unwrap();
+
+        let sr_hiv = StoredResourceEnvelope::new(
+            "p-1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            json!({
+                "resourceType": "ServiceRequest",
+                "id": "sr-hiv",
+                "status": "active",
+                "intent": "order",
+                "code": {
+                    "coding": [{ "system": "http://loinc.org", "code": "20447-9", "display": "HIV 1 RNA [#/volume] (viral load)" }]
+                },
+                "subject": { "reference": "Patient/p-1" }
+            }),
+        )
+        .unwrap();
+
+        let sr_psych = StoredResourceEnvelope::new(
+            "p-1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            json!({
+                "resourceType": "ServiceRequest",
+                "id": "sr-psych",
+                "status": "active",
+                "intent": "order",
+                "category": [{ "text": "referral" }],
+                "code": { "text": "Outpatient consultation" },
+                "performer": [{ "display": "Addiction Psychiatry & Behavioral Health Clinic" }],
+                "subject": { "reference": "Patient/p-1" }
+            }),
+        )
+        .unwrap();
+
+        let snap = authorize_snapshot(
+            "p-1",
+            ActorRole::ExternalMcpAgent {
+                grant_id: "g-1".into(),
+                client_name: "MCP".into(),
+            },
+            &PolicyMode::ConsentFilteredGrant(grant),
+            vec![imm_flu, sr_uacr, sr_hiv, sr_psych],
+            &lex,
+            now,
+        )
+        .unwrap();
+
+        let kept_ids: Vec<&str> = snap
+            .envelopes()
+            .iter()
+            .map(|e| e.resource_id.as_str())
+            .collect();
+        assert!(kept_ids.contains(&"imm-flu"));
+        assert!(kept_ids.contains(&"sr-uacr"));
+        assert!(!kept_ids.contains(&"sr-hiv"));
+        assert!(!kept_ids.contains(&"sr-psych"));
+        assert_eq!(
+            *snap.completeness(),
+            ChartCompleteness::PartialRecordWithheld
+        );
+    }
 }

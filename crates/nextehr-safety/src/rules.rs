@@ -12,7 +12,7 @@ use nextehr_core::lexicon::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.8.0";
+pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.9.0";
 
 /// 4-valued (+ Info) clinical safety lattice.
 /// Missing or uncoded critical clinical data returns `Indeterminate` (never silently `Pass`).
@@ -83,6 +83,7 @@ pub enum CareGapAction {
     DocumentAllergy,
     ReviewMeds,
     DraftNote,
+    Immunize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -709,6 +710,108 @@ pub fn compute_care_gaps_with_context(
                 action_label: "Write visit note".to_string(),
                 evidence_refs: vec![newest_enc.provenance.citation_tag()],
                 last_observed_at: Some(t),
+            });
+        }
+    }
+
+    // 14 & 15. Senior Preventive Immunization Care Gaps (strictly gated to age >= 65.0)
+    if chart.safety_banner.age_years.is_some_and(|age| age >= 65.0) {
+        let cutoff = as_of + Duration::days(1);
+        let verified_imms: Vec<_> = chart
+            .immunizations
+            .iter()
+            .filter(|i| i.trust_tier.is_clinician_verified() && i.status == "completed")
+            .collect();
+
+        // GAP-IMM-INFLUENZA
+        let flu_records: Vec<_> = verified_imms
+            .iter()
+            .copied()
+            .filter(|i| {
+                let cvx = i.cvx_code.as_deref().unwrap_or("").trim();
+                let low = i.vaccine_display.to_lowercase();
+                matches!(cvx, "141" | "197" | "150" | "158" | "161" | "88" | "205")
+                    || low.contains("influenza")
+                    || low.contains("flu")
+            })
+            .collect();
+        let has_fresh_flu = flu_records.iter().any(|i| {
+            i.occurrence_time
+                .is_some_and(|occ| occ <= cutoff && (as_of - occ).num_days() <= 365)
+        });
+        if !has_fresh_flu {
+            let latest_prior = flu_records
+                .iter()
+                .copied()
+                .max_by_key(|i| i.occurrence_time);
+            let last_dt = latest_prior.and_then(|i| i.occurrence_time);
+            let ev = latest_prior
+                .map(|i| vec![i.provenance.citation_tag()])
+                .unwrap_or_default();
+            let rationale = match last_dt {
+                Some(dt) => format!(
+                    "Last clinician-verified influenza vaccine on {} (> 365 days ago) — high-dose or adjuvanted seasonal influenza vaccine (CVX 197) preferred for adults >= 65.",
+                    fmt_date(dt)
+                ),
+                None => "No clinician-verified seasonal influenza vaccine on file — high-dose or adjuvanted influenza vaccine (CVX 197) preferred for adults >= 65."
+                    .to_string(),
+            };
+            gaps.push(CareGapItem {
+                gap_id: "GAP-IMM-INFLUENZA".to_string(),
+                priority: CareGapPriority::Routine,
+                title: "Annual senior influenza vaccine due".to_string(),
+                rationale,
+                action_kind: CareGapAction::Immunize,
+                action_label: "Record influenza vaccine".to_string(),
+                evidence_refs: sorted_dedup(ev),
+                last_observed_at: last_dt,
+            });
+        }
+
+        // GAP-IMM-PNEUMOCOCCAL
+        let has_pcv20_or_21 = verified_imms.iter().any(|i| {
+            let cvx = i.cvx_code.as_deref().unwrap_or("").trim();
+            let low = i.vaccine_display.to_lowercase();
+            matches!(cvx, "216" | "327")
+                || low.contains("pcv20")
+                || low.contains("pcv21")
+                || low.contains("prevnar 20")
+                || low.contains("capvaxive")
+        });
+        let pcv15_rec = verified_imms.iter().copied().find(|i| {
+            i.cvx_code.as_deref().unwrap_or("").trim() == "215"
+                || i.vaccine_display.to_lowercase().contains("pcv15")
+        });
+        let ppsv23_rec = verified_imms.iter().copied().find(|i| {
+            let cvx = i.cvx_code.as_deref().unwrap_or("").trim();
+            let low = i.vaccine_display.to_lowercase();
+            cvx == "33" || low.contains("ppsv23") || low.contains("pneumovax")
+        });
+        let pneumo_complete = has_pcv20_or_21 || (pcv15_rec.is_some() && ppsv23_rec.is_some());
+        if !pneumo_complete {
+            let partial = ppsv23_rec.or(pcv15_rec);
+            let last_dt = partial.and_then(|i| i.occurrence_time);
+            let ev = partial
+                .map(|i| vec![i.provenance.citation_tag()])
+                .unwrap_or_default();
+            let rationale = if let Some(p) = partial {
+                format!(
+                    "Incomplete pneumococcal series ({} alone does not complete conjugate coverage) — administer PCV20 (CVX 216) or PCV21 (CVX 327).",
+                    p.vaccine_display
+                )
+            } else {
+                "No clinician-verified PCV20 (CVX 216) or PCV21 (CVX 327) pneumococcal conjugate vaccine on file for adult >= 65."
+                    .to_string()
+            };
+            gaps.push(CareGapItem {
+                gap_id: "GAP-IMM-PNEUMOCOCCAL".to_string(),
+                priority: CareGapPriority::Routine,
+                title: "Pneumococcal conjugate vaccine (PCV20/PCV21) due".to_string(),
+                rationale,
+                action_kind: CareGapAction::Immunize,
+                action_label: "Record PCV20/PCV21 vaccine".to_string(),
+                evidence_refs: sorted_dedup(ev),
+                last_observed_at: last_dt,
             });
         }
     }
@@ -2478,6 +2581,8 @@ mod tests {
             safety_readset_sha256: "test-readset".to_string(),
             terminology_sha256: "test-term".to_string(),
             pgx_markers: Vec::new(),
+            immunizations: Vec::new(),
+            service_requests: Vec::new(),
         }
     }
 
@@ -2527,8 +2632,8 @@ mod tests {
     }
 
     #[test]
-    fn policy_engine_version_is_v0_8_0() {
-        assert_eq!(POLICY_ENGINE_VERSION, "nextehr-safety-v0.8.0");
+    fn policy_engine_version_is_v0_9_0() {
+        assert_eq!(POLICY_ENGINE_VERSION, "nextehr-safety-v0.9.0");
         assert_eq!(
             POLICY_ENGINE_VERSION,
             concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"))
@@ -2794,6 +2899,8 @@ mod tests {
                 &format!("med-{}", rxnorm),
                 t,
             )],
+            status_reason: None,
+            hold_resume_date: None,
         }
     }
 
@@ -3191,6 +3298,127 @@ mod tests {
                 watch: 4,
                 routine: 1,
             }
+        );
+    }
+
+    #[test]
+    fn senior_immunization_care_gaps_gate_on_age_65_and_verified_trust_tier() {
+        use nextehr_core::compiler::CompiledImmunization;
+
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+
+        // 1. 55.0-year-old chart must emit ZERO GAP-IMM-* gaps
+        let chart_55 = make_test_chart(now, Vec::new());
+        let safety_55 = evaluate_chart_read_side(&chart_55, &lex, now);
+        let gaps_55 = compute_care_gaps(&chart_55, &safety_55);
+        assert!(
+            !gaps_55.iter().any(|g| g.gap_id.starts_with("GAP-IMM-")),
+            "under-65 chart must not emit senior GAP-IMM-* gaps"
+        );
+
+        // 2. 68.0-year-old chart with 420-day-old flu shot and PPSV23 alone emits both GAP-IMM-* gaps
+        let mut chart_68 = make_test_chart(now, Vec::new());
+        chart_68.safety_banner.age_years = Some(68.0);
+        let stale_flu_dt = now - Duration::days(420);
+        chart_68.immunizations = vec![
+            CompiledImmunization {
+                id: "imm-flu-stale".to_string(),
+                vaccine_display: "Influenza, high-dose seasonal".to_string(),
+                cvx_code: Some("197".to_string()),
+                status: "completed".to_string(),
+                occurrence_time: Some(stale_flu_dt),
+                lot_number: None,
+                performer: None,
+                trust_tier: TrustTier::ClinicianVerifiedEhr,
+                provenance: test_prov("Immunization", "imm-flu-stale", stale_flu_dt),
+            },
+            CompiledImmunization {
+                id: "imm-ppsv23-only".to_string(),
+                vaccine_display: "Pneumococcal polysaccharide PPSV23".to_string(),
+                cvx_code: Some("33".to_string()),
+                status: "completed".to_string(),
+                occurrence_time: Some(now - Duration::days(600)),
+                lot_number: None,
+                performer: None,
+                trust_tier: TrustTier::ClinicianVerifiedEhr,
+                provenance: test_prov("Immunization", "imm-ppsv23-only", now - Duration::days(600)),
+            },
+        ];
+        let safety_68 = evaluate_chart_read_side(&chart_68, &lex, now);
+        let gaps_68 = compute_care_gaps(&chart_68, &safety_68);
+        assert!(gaps_68.iter().any(|g| g.gap_id == "GAP-IMM-INFLUENZA"
+            && g.priority == CareGapPriority::Routine
+            && g.action_kind == CareGapAction::Immunize));
+        assert!(gaps_68.iter().any(|g| g.gap_id == "GAP-IMM-PNEUMOCOCCAL"
+            && g.priority == CareGapPriority::Routine
+            && g.action_kind == CareGapAction::Immunize));
+
+        // 3. Unverified PatientSelfReported PCV20 + fresh flu must NOT clear either gap
+        let mut unverified_prov = test_prov("Immunization", "imm-self-pcv20", now);
+        unverified_prov.trust_tier = TrustTier::PatientSelfReported;
+        chart_68.immunizations.push(CompiledImmunization {
+            id: "imm-self-pcv20".to_string(),
+            vaccine_display: "Pneumococcal conjugate PCV20".to_string(),
+            cvx_code: Some("216".to_string()),
+            status: "completed".to_string(),
+            occurrence_time: Some(now - Duration::days(2)),
+            lot_number: None,
+            performer: None,
+            trust_tier: TrustTier::PatientSelfReported,
+            provenance: unverified_prov.clone(),
+        });
+        chart_68.immunizations.push(CompiledImmunization {
+            id: "imm-self-flu".to_string(),
+            vaccine_display: "Influenza, high-dose seasonal".to_string(),
+            cvx_code: Some("197".to_string()),
+            status: "completed".to_string(),
+            occurrence_time: Some(now - Duration::days(2)),
+            lot_number: None,
+            performer: None,
+            trust_tier: TrustTier::PatientSelfReported,
+            provenance: unverified_prov,
+        });
+        let gaps_after_unverified = compute_care_gaps(&chart_68, &safety_68);
+        assert!(
+            gaps_after_unverified
+                .iter()
+                .any(|g| g.gap_id == "GAP-IMM-INFLUENZA")
+        );
+        assert!(
+            gaps_after_unverified
+                .iter()
+                .any(|g| g.gap_id == "GAP-IMM-PNEUMOCOCCAL")
+        );
+
+        // 4. ClinicianVerifiedEhr completed PCV20 (CVX 216) + fresh high-dose flu (CVX 197) clear both
+        chart_68.immunizations.push(CompiledImmunization {
+            id: "imm-clin-pcv20".to_string(),
+            vaccine_display: "Pneumococcal conjugate PCV20".to_string(),
+            cvx_code: Some("216".to_string()),
+            status: "completed".to_string(),
+            occurrence_time: Some(now - Duration::days(1)),
+            lot_number: Some("PCV-2026".to_string()),
+            performer: Some("Dr. Rostova".to_string()),
+            trust_tier: TrustTier::ClinicianVerifiedEhr,
+            provenance: test_prov("Immunization", "imm-clin-pcv20", now - Duration::days(1)),
+        });
+        chart_68.immunizations.push(CompiledImmunization {
+            id: "imm-clin-flu".to_string(),
+            vaccine_display: "Influenza, high-dose seasonal".to_string(),
+            cvx_code: Some("197".to_string()),
+            status: "completed".to_string(),
+            occurrence_time: Some(now - Duration::days(1)),
+            lot_number: Some("FLU-2026".to_string()),
+            performer: Some("Dr. Rostova".to_string()),
+            trust_tier: TrustTier::ClinicianVerifiedEhr,
+            provenance: test_prov("Immunization", "imm-clin-flu", now - Duration::days(1)),
+        });
+        let gaps_cleared = compute_care_gaps(&chart_68, &safety_68);
+        assert!(
+            !gaps_cleared
+                .iter()
+                .any(|g| g.gap_id.starts_with("GAP-IMM-"))
         );
     }
 }

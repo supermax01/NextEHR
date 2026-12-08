@@ -32,7 +32,8 @@ use nextehr_server::auth::{AuthorizePkceRequest, compute_pkce_s256, issue_pkce_a
 use nextehr_server::crypto::{EnvelopeCipher, VersionedLocalKeyProvider};
 use nextehr_server::fhir_http::{HttpFhirStore, VendorProfile};
 use nextehr_server::fixtures::{
-    DAVID_ID, DEMO_MCP_TOKEN, MARCUS_ID, MARIA_ID, seed_synthetic_patients,
+    DAVID_ID, DEMO_MCP_TOKEN, MARCUS_ID, MARIA_ID, ensure_v09_demo_fixtures,
+    seed_synthetic_patients,
 };
 use nextehr_server::llm::{
     AnthropicProvider, DeterministicMockProvider, GeminiProvider, LlmProvider,
@@ -85,7 +86,7 @@ impl EvalCounter {
 #[tokio::main]
 async fn main() {
     println!("==================================================================");
-    println!(" NextEHR v0.8 Clinical Safety, Privacy & Interop Eval Harness");
+    println!(" NextEHR v0.9 Clinical Safety, Privacy & Interop Eval Harness");
     println!("==================================================================\n");
 
     let lex = ClinicalLexicon::default();
@@ -106,10 +107,11 @@ async fn main() {
     let g13 = run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(&lex, now).await;
     let g14 = run_gate14_v07_cockpit_safety_simulator(&lex, now).await;
     let g15 = run_gate15_v08_ehr_workflows(&lex, now).await;
+    let g16 = run_gate16_v09_modern_ehr_suite(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
     let gates = [
-        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14, &g15,
+        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14, &g15, &g16,
     ];
     let mut all_ok = true;
     for g in &gates {
@@ -8389,11 +8391,11 @@ async fn run_gate14_v07_cockpit_safety_simulator(
     )
     .await;
     c.check(
-        "v0.8.0 alignment & two-phase gate intact: staged simulated Block order is pending_review and 422 without override",
-        env!("CARGO_PKG_VERSION") == "0.8.0"
+        "v0.9.0 alignment & two-phase gate intact: staged simulated Block order is pending_review and 422 without override",
+        env!("CARGO_PKG_VERSION") == "0.9.0"
             && POLICY_ENGINE_VERSION == concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"))
             && s_health == StatusCode::OK
-            && health_v["version"] == "0.8.0"
+            && health_v["version"] == "0.9.0"
             && s_stage == StatusCode::OK
             && !staged_id.is_empty()
             && stage_v["status"] == "pending_review"
@@ -9418,13 +9420,13 @@ async fn run_gate15_v08_ehr_workflows(
         .sum();
 
     let (s_health, health_v) = g14_http(&app, "GET", "/api/v1/health", None, None, None).await;
-    let version_ok = env!("CARGO_PKG_VERSION") == "0.8.0"
+    let version_ok = env!("CARGO_PKG_VERSION") == "0.9.0"
         && s_health == StatusCode::OK
-        && health_v["version"] == "0.8.0"
-        && POLICY_ENGINE_VERSION == "nextehr-safety-v0.8.0";
+        && health_v["version"] == "0.9.0"
+        && POLICY_ENGINE_VERSION == "nextehr-safety-v0.9.0";
 
     c.check(
-        "Worklist & care gaps are deterministic, consistent and version-aligned (0.8.0)",
+        "Worklist & care gaps are deterministic, consistent and version-aligned (0.9.0)",
         wl_deterministic
             && wl_shape_ok
             && top_gaps_match
@@ -9447,6 +9449,1318 @@ async fn run_gate15_v08_ehr_workflows(
             as_of_cg_v["read_only"],
             wl_audit_total,
             version_ok
+        ),
+    );
+
+    c
+}
+
+async fn g16_raw_json_post(
+    app: &Router,
+    uri: &str,
+    bearer: Option<&str>,
+    raw_body: &str,
+) -> StatusCode {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {}", tok));
+    }
+    let req = builder.body(Body::from(raw_body.to_string())).unwrap();
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+async fn g16_http_with_headers(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    extra_header: Option<(&str, &str)>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {}", tok));
+    }
+    if let Some((k, v)) = extra_header {
+        builder = builder.header(k, v);
+    }
+    let req = builder.body(Body::empty()).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let hdrs = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let v = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    (status, hdrs, v)
+}
+
+async fn run_gate16_v09_modern_ehr_suite(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    use nextehr_safety::rules::POLICY_ENGINE_VERSION;
+
+    println!(
+        "\n[Gate 16] v0.9 Modern EHR Suite: Encrypted In Basket, Med Lifecycle, SmartSets/ServiceRequest, Calculators, Immunizations, E/M Coding, I-PASS/AVS & ONC HTI-1 DSI"
+    );
+    let mut c = EvalCounter::new("Gate 16: v0.9 Modern EHR & HTI-1 Suite");
+
+    let store = SqliteFhirStore::open_in_memory(b"gate16-store-key-32bytes-0000001").unwrap();
+    seed_synthetic_patients(&store, now).unwrap();
+    ensure_v09_demo_fixtures(&store, now).unwrap();
+    let app_state = AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    );
+    let app = build_router(app_state);
+
+    let (_, clin_login) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/auth/clinician/login",
+        None,
+        None,
+        Some(json!({ "clinician_id": "clinician-demo-1", "passcode": "4829" })),
+    )
+    .await;
+    let clin_jwt = clin_login["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (_, maria_login) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        None,
+        Some(json!({ "patient_id": MARIA_ID, "passcode": "1234" })),
+    )
+    .await;
+    let maria_jwt = maria_login["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (_, david_login) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        None,
+        Some(json!({ "patient_id": DAVID_ID, "passcode": "1234" })),
+    )
+    .await;
+    let david_jwt = david_login["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (_, marcus_login) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        None,
+        Some(json!({ "patient_id": MARCUS_ID, "passcode": "1234" })),
+    )
+    .await;
+    let marcus_jwt = marcus_login["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Create an active unconsented (include_sensitive: false) Doctor Share session on Maria
+    let (s_mk_share, mk_share_v) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/shares", MARIA_ID),
+        Some(&maria_jwt),
+        None,
+        Some(json!({
+            "passcode": "918273",
+            "include_sensitive": false,
+            "include_unstructured_notes": false,
+            "ttl_hours": 4
+        })),
+    )
+    .await;
+    let share_id = mk_share_v["share_id"].as_str().unwrap_or_default();
+    let (s_redeem, redeem_v) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/shares/{}/redeem", share_id),
+        None,
+        None,
+        Some(json!({ "passcode": "918273", "clinician_name": "Dr. External Consultant" })),
+    )
+    .await;
+    let maria_share_tok = redeem_v["session_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // =========================================================================
+    // Check 1: Fail-Closed Authz & Share Read-Only Guards across all v0.9.0 Endpoints
+    // =========================================================================
+    let maria_msg_uri = format!("/api/v1/patient/{}/messages", MARIA_ID);
+    let maria_med_uri = format!(
+        "/api/v1/clinician/patients/{}/medications/med-metformin/status",
+        MARIA_ID
+    );
+    let maria_sr_uri = format!("/api/v1/clinician/patients/{}/service-requests", MARIA_ID);
+    let maria_imm_uri = format!("/api/v1/clinician/patients/{}/immunizations", MARIA_ID);
+    let maria_scores_uri = format!("/api/v1/clinician/patients/{}/clinical-scores", MARIA_ID);
+    let maria_coding_uri = format!("/api/v1/clinician/patients/{}/coding-preview", MARIA_ID);
+    let maria_handoff_uri = format!("/api/v1/patients/{}/handoff-summary", MARIA_ID);
+
+    let anon_endpoints: [(&str, &str, Option<Value>); 13] = [
+        ("GET", "/api/v1/clinician/inbasket", None),
+        (
+            "POST",
+            "/api/v1/clinician/inbasket",
+            Some(json!({
+                "patient_id": MARIA_ID,
+                "category": "lab_result",
+                "subject": "BMP check",
+                "body": "Follow up BMP"
+            })),
+        ),
+        (
+            "POST",
+            "/api/v1/clinician/inbasket/ib-maria-critical-k/action",
+            Some(json!({ "action": "acknowledge" })),
+        ),
+        ("GET", &maria_msg_uri, None),
+        (
+            "POST",
+            &maria_msg_uri,
+            Some(json!({ "subject": "Question", "body": "Checking in" })),
+        ),
+        (
+            "POST",
+            &maria_med_uri,
+            Some(json!({ "status": "stopped", "reason": "Renal threshold" })),
+        ),
+        ("GET", "/api/v1/clinician/order-sets", None),
+        (
+            "POST",
+            &maria_sr_uri,
+            Some(json!({
+                "orders": [{ "category": "laboratory", "code": "4548-4", "display": "Hemoglobin A1c" }]
+            })),
+        ),
+        (
+            "POST",
+            &maria_imm_uri,
+            Some(json!({ "vaccine_display": "PCV20", "cvx_code": "216" })),
+        ),
+        ("GET", &maria_scores_uri, None),
+        ("GET", &maria_coding_uri, None),
+        ("GET", &maria_handoff_uri, None),
+        ("GET", "/api/v1/system/dsi-attributes", None),
+    ];
+
+    let mut anon_401_ok = true;
+    for (m, uri, b) in &anon_endpoints {
+        let (st, _) = g14_http(&app, m, uri, None, None, b.clone()).await;
+        if st != StatusCode::UNAUTHORIZED {
+            anon_401_ok = false;
+        }
+    }
+
+    // Cross-patient 403 on patient messages & cross-patient share token 403
+    let (s_cross_msg_get, _) =
+        g14_http(&app, "GET", &maria_msg_uri, Some(&david_jwt), None, None).await;
+    let (s_cross_msg_post, _) = g14_http(
+        &app,
+        "POST",
+        &maria_msg_uri,
+        Some(&david_jwt),
+        None,
+        Some(json!({ "subject": "Spoof", "body": "Cross-patient attempt" })),
+    )
+    .await;
+    let (s_cross_share_scores, _) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/clinical-scores", DAVID_ID),
+        None,
+        Some(("x-share-session", &maria_share_tok)),
+        None,
+    )
+    .await;
+    let (s_cross_share_handoff, _) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/handoff-summary", DAVID_ID),
+        None,
+        Some(("x-share-session", &maria_share_tok)),
+        None,
+    )
+    .await;
+    let cross_patient_denied = s_cross_msg_get == StatusCode::FORBIDDEN
+        && s_cross_msg_post == StatusCode::FORBIDDEN
+        && s_cross_share_scores == StatusCode::FORBIDDEN
+        && s_cross_share_handoff == StatusCode::FORBIDDEN;
+
+    // Patient JWT & active Doctor Share rejected on all clinician write / coding / inbasket / smartset endpoints
+    let clinician_strict_calls: [(&str, &str, Option<Value>); 8] = [
+        ("GET", "/api/v1/clinician/inbasket", None),
+        (
+            "POST",
+            "/api/v1/clinician/inbasket",
+            Some(json!({
+                "patient_id": MARIA_ID,
+                "category": "lab_result",
+                "subject": "BMP check",
+                "body": "Follow up BMP"
+            })),
+        ),
+        (
+            "POST",
+            "/api/v1/clinician/inbasket/ib-maria-critical-k/action",
+            Some(json!({ "action": "acknowledge" })),
+        ),
+        (
+            "POST",
+            &maria_med_uri,
+            Some(json!({ "status": "stopped", "reason": "Renal threshold" })),
+        ),
+        ("GET", "/api/v1/clinician/order-sets", None),
+        (
+            "POST",
+            &maria_sr_uri,
+            Some(json!({
+                "orders": [{ "category": "laboratory", "code": "4548-4", "display": "Hemoglobin A1c" }]
+            })),
+        ),
+        (
+            "POST",
+            &maria_imm_uri,
+            Some(json!({ "vaccine_display": "PCV20", "cvx_code": "216" })),
+        ),
+        ("GET", &maria_coding_uri, None),
+    ];
+    let mut pat_and_share_blocked =
+        s_mk_share == StatusCode::OK && s_redeem == StatusCode::OK && !maria_share_tok.is_empty();
+    for (m, uri, b) in &clinician_strict_calls {
+        let (s_pat, _) = g14_http(&app, m, uri, Some(&maria_jwt), None, b.clone()).await;
+        let (s_sh, _) = g14_http(
+            &app,
+            m,
+            uri,
+            None,
+            Some(("x-share-session", &maria_share_tok)),
+            b.clone(),
+        )
+        .await;
+        if s_pat != StatusCode::UNAUTHORIZED || s_sh != StatusCode::UNAUTHORIZED {
+            pat_and_share_blocked = false;
+        }
+    }
+
+    // Malformed JSON -> 400 Bad Request across all 6 v0.9 JSON POST endpoints
+    let bad_json_statuses = [
+        g16_raw_json_post(&app, "/api/v1/clinician/inbasket", Some(&clin_jwt), "{bad").await,
+        g16_raw_json_post(
+            &app,
+            "/api/v1/clinician/inbasket/ib-maria-critical-k/action",
+            Some(&clin_jwt),
+            "{bad",
+        )
+        .await,
+        g16_raw_json_post(&app, &maria_msg_uri, Some(&maria_jwt), "{bad").await,
+        g16_raw_json_post(&app, &maria_med_uri, Some(&clin_jwt), "{bad").await,
+        g16_raw_json_post(&app, &maria_sr_uri, Some(&clin_jwt), "{bad").await,
+        g16_raw_json_post(&app, &maria_imm_uri, Some(&clin_jwt), "{bad").await,
+    ];
+    let malformed_400_ok = bad_json_statuses
+        .iter()
+        .all(|st| *st == StatusCode::BAD_REQUEST);
+
+    c.check(
+        "Fail-closed authz & Share read-only guards across all 13 v0.9 endpoints (401 anon/patient/share on clinician routes, 403 cross-patient, 400 malformed JSON)",
+        anon_401_ok && cross_patient_denied && pat_and_share_blocked && malformed_400_ok,
+        &format!(
+            "anon_401={}, cross_denied={}, pat_share_blocked={}, malformed_400={:?}",
+            anon_401_ok, cross_patient_denied, pat_and_share_blocked, bad_json_statuses
+        ),
+    );
+
+    // =========================================================================
+    // Check 2: Encrypted In Basket, Red-Flag Patient Messaging, Critical Lab Sign-Off & Refill -> Two-Phase Gate
+    // =========================================================================
+    let ciph_before = store
+        .raw_inbasket_ciphertexts_for_test(MARIA_ID)
+        .unwrap_or_default();
+    let ciph_before_ok = ciph_before.len() >= 2
+        && ciph_before.iter().all(|ct| {
+            ct.starts_with("enc:v1:")
+                && !ct.to_lowercase().contains("metformin")
+                && !ct.to_lowercase().contains("potassium")
+        });
+
+    let (s_rf_msg, rf_msg_v) = g14_http(
+        &app,
+        "POST",
+        &maria_msg_uri,
+        Some(&maria_jwt),
+        None,
+        Some(json!({
+            "subject": "New symptoms today",
+            "body": "Crushing chest pain radiating to left arm for 20 minutes"
+        })),
+    )
+    .await;
+    let sent_msg_id = rf_msg_v["item"]["item_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let rf_triggered_ok = s_rf_msg == StatusCode::OK
+        && rf_msg_v["red_flag"]["triggered"] == true
+        && rf_msg_v["item"]["priority"] == "stat"
+        && rf_msg_v["item"]["status"] == "unread"
+        && !sent_msg_id.is_empty();
+
+    let ciph_after = store
+        .raw_inbasket_ciphertexts_for_test(MARIA_ID)
+        .unwrap_or_default();
+    let ciph_after_ok = ciph_after.len() == ciph_before.len() + 1
+        && ciph_after
+            .iter()
+            .all(|ct| ct.starts_with("enc:v1:") && !ct.to_lowercase().contains("chest pain"));
+
+    let (s_ib_list, ib_list_v) = g14_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/inbasket",
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let ib_has_stat_msg = s_ib_list == StatusCode::OK
+        && ib_list_v["counts"]["stat_unread"]
+            .as_u64()
+            .is_some_and(|n| n >= 3)
+        && ib_list_v["items"].as_array().is_some_and(|arr| {
+            arr.iter().any(|it| {
+                it["item_id"] == sent_msg_id
+                    && it["priority"] == "stat"
+                    && it["status"] == "unread"
+                    && it["red_flag"]["triggered"] == true
+            })
+        });
+
+    // Critical Stat lab cannot be resolved while Unread without prior ack or clinical sign-off note
+    let (s_crit_no_ack, _) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/inbasket/ib-maria-critical-k/action",
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "action": "resolve" })),
+    )
+    .await;
+    let (s_crit_signed, crit_signed_v) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/inbasket/ib-maria-critical-k/action",
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "action": "resolve",
+            "note": "Reviewed K+ 5.2 mmol/L; ordered repeat BMP and dietary counseling"
+        })),
+    )
+    .await;
+    let crit_guard_ok = s_crit_no_ack == StatusCode::BAD_REQUEST
+        && s_crit_signed == StatusCode::OK
+        && crit_signed_v["item"]["status"] == "resolved"
+        && crit_signed_v["item"]["resolved_by"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
+
+    // Clinician reply round-trip visible in Patient Vault messages
+    let (s_reply, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/inbasket/{}/action", sent_msg_id),
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "action": "reply",
+            "reply_body": "Please call 911 immediately for emergency evaluation of chest pain."
+        })),
+    )
+    .await;
+    let (s_pat_msgs, pat_msgs_v) =
+        g14_http(&app, "GET", &maria_msg_uri, Some(&maria_jwt), None, None).await;
+    let reply_visible_ok = s_reply == StatusCode::OK
+        && s_pat_msgs == StatusCode::OK
+        && pat_msgs_v["messages"].as_array().is_some_and(|arr| {
+            arr.iter().any(|m| {
+                m["item_id"] == sent_msg_id
+                    && m["replies"]
+                        .as_array()
+                        .is_some_and(|r| r.len() == 1 && r[0]["author_kind"] == "clinician")
+            })
+        });
+
+    // stage_refill on Maria's Metformin renewal stages PendingReview proposal with Block (never commits!)
+    let (s_stage_refill, stage_refill_v) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/inbasket/ib-maria-metformin-refill/action",
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "action": "stage_refill" })),
+    )
+    .await;
+    let refill_blocked_ok = s_stage_refill == StatusCode::OK
+        && stage_refill_v["staged_proposal"]["status"] == "pending_review"
+        && stage_refill_v["staged_proposal"]["safety_report"]["overall_severity"] == "block"
+        && stage_refill_v["staged_proposal"]["safety_report"]["findings"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|f| f["rule_id"] == "RENAL-METFORMIN-CONTRAINDICATED")
+            });
+
+    c.check(
+        "Encrypted In Basket (`enc:v1:`), red-flag Stat escalation, critical-lab sign-off hygiene & `stage_refill` two-phase safety Block",
+        ciph_before_ok
+            && rf_triggered_ok
+            && ciph_after_ok
+            && ib_has_stat_msg
+            && crit_guard_ok
+            && reply_visible_ok
+            && refill_blocked_ok,
+        &format!(
+            "ciph_pre={}, rf={}, ciph_post={}, ib_stat={}, crit_guard={}, reply={}, refill_block={}",
+            ciph_before_ok,
+            rf_triggered_ok,
+            ciph_after_ok,
+            ib_has_stat_msg,
+            crit_guard_ok,
+            reply_visible_ok,
+            refill_blocked_ok
+        ),
+    );
+
+    // =========================================================================
+    // Check 3: Medication Lifecycle Discontinuation Hazard Guard, Atomic Maria Metformin Discontinue & TOCTOU Invalidation
+    // =========================================================================
+    let (s_david_disc_422, david_disc_v) = g14_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/patients/{}/medications/med-david-clopidogrel/status",
+            DAVID_ID
+        ),
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "status": "stopped",
+            "reason": "Patient asked to pause antiplatelet therapy"
+        })),
+    )
+    .await;
+    let david_hazard_422_ok = s_david_disc_422 == StatusCode::UNPROCESSABLE_ENTITY
+        && david_disc_v["discontinuation_hazards"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|h| h["rule_id"] == "DISC-DAPT-P2Y12"));
+
+    let (s_resume_400, _) = g14_http(
+        &app,
+        "POST",
+        &maria_med_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "status": "active", "reason": "Direct resume forbidden" })),
+    )
+    .await;
+
+    // Fetch Maria chart before discontinuation and stage a Ceftriaxone proposal to test TOCTOU invalidation
+    let (_, maria_pre_chart_v) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/chart", MARIA_ID),
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let pre_maria_sha = maria_pre_chart_v["chart"]["safety_readset_sha256"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let pre_has_metformin_block = maria_pre_chart_v["safety_findings"]["findings"]
+        .as_array()
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|f| f["rule_id"] == "RENAL-METFORMIN-CONTRAINDICATED")
+        });
+
+    let (s_stage_cef, stage_cef_v) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/proposals",
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "patient_id": MARIA_ID,
+            "kind": {
+                "kind": "pended_draft_order",
+                "medication_name": "Ceftriaxone 1000 MG",
+                "rxnorm_code": "2193",
+                "dose_mg": 1000.0,
+                "daily_frequency": 1.0,
+                "sig": "1 g IV once daily",
+                "fhir_status": "draft",
+                "transmitted_to_pharmacy": false
+            }
+        })),
+    )
+    .await;
+    let cef_prop_id = stage_cef_v["proposal_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let cef_prop_sha = stage_cef_v["payload_sha256"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Discontinue Maria's Metformin atomically
+    let (s_maria_stop, maria_stop_v) = g14_http(
+        &app,
+        "POST",
+        &maria_med_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "status": "stopped",
+            "status_reason_code": "700379002",
+            "reason": "Contraindicated at verified eGFR 28 mL/min/1.73m2",
+            "expected_readset_sha256": pre_maria_sha
+        })),
+    )
+    .await;
+    let post_maria_sha = maria_stop_v["chart"]["safety_readset_sha256"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let stop_version_ok = s_maria_stop == StatusCode::OK
+        && maria_stop_v["written_refs"] == json!(["MedicationRequest/med-metformin#v2"])
+        && !post_maria_sha.is_empty()
+        && post_maria_sha != pre_maria_sha;
+    let stop_cleared_block_and_gap = !maria_stop_v["safety_report"]["findings"]
+        .as_array()
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|f| f["rule_id"] == "RENAL-METFORMIN-CONTRAINDICATED")
+        })
+        && !maria_stop_v["care_gaps"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|g| g["gap_id"] == "GAP-METFORMIN-EGFR"))
+        && maria_stop_v["chart"]["stopped_medications"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|m| {
+                    m["medication_name"]
+                        .as_str()
+                        .is_some_and(|n| n.to_lowercase().contains("metformin"))
+                        && m["status"] == "stopped"
+                        && m["status_reason"]
+                            .as_str()
+                            .is_some_and(|r| r.contains("eGFR 28"))
+                })
+            });
+
+    // Signing pre-discontinue pending proposal MUST fail with 409 Conflict (StaleReadSet)
+    let (s_sign_stale_after_disc, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/proposals/{}/sign", cef_prop_id),
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "sign_off": {
+                "confirmed_payload_sha256": cef_prop_sha,
+                "ack_warnings_or_indeterminate": true,
+                "override_rationale": null,
+                "override_comment": null
+            }
+        })),
+    )
+    .await;
+
+    let maria_audits = store.list_audit_events(MARIA_ID).unwrap_or_default();
+    let maria_audits_low = serde_json::to_string(&maria_audits)
+        .unwrap_or_default()
+        .to_lowercase();
+    let med_audit_zero_phi = maria_audits
+        .iter()
+        .any(|e| e.action == "CLINICIAN_MEDICATION_STATUS_UPDATED")
+        && !maria_audits_low.contains("contraindicated at verified")
+        && !maria_audits_low.contains("crushing chest pain")
+        && store.verify_audit_chain().is_ok();
+
+    c.check(
+        "Medication lifecycle: DAPT discontinuation 422 guard, Maria Metformin atomic v2 stop clears Block & gap, TOCTOU 409 on stale proposal, zero-PHI HMAC audit",
+        david_hazard_422_ok
+            && s_resume_400 == StatusCode::BAD_REQUEST
+            && pre_has_metformin_block
+            && s_stage_cef == StatusCode::OK
+            && stop_version_ok
+            && stop_cleared_block_and_gap
+            && s_sign_stale_after_disc == StatusCode::CONFLICT
+            && med_audit_zero_phi,
+        &format!(
+            "david_422={}, resume_400={}, pre_block={}, stage_cef={}, stop_v2={}, cleared={}, stale_sign={}, audit_ok={}",
+            david_hazard_422_ok,
+            s_resume_400,
+            pre_has_metformin_block,
+            s_stage_cef,
+            stop_version_ok,
+            stop_cleared_block_and_gap,
+            s_sign_stale_after_disc,
+            med_audit_zero_phi
+        ),
+    );
+
+    // =========================================================================
+    // Check 4: Governed SmartSets, ServiceRequest CPOE, 7-Day Duplicate Guard & Sensitive Order Default-Deny Firewall
+    // =========================================================================
+    let (s_os, os_v) = g14_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/order-sets",
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let smartsets_ok = s_os == StatusCode::OK
+        && os_v.as_array().is_some_and(|sets| {
+            sets.len() == 5
+                && sets.iter().all(|s| {
+                    !s["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains("troponin")
+                        && !s["version"].as_str().unwrap_or_default().is_empty()
+                        && !s["clinical_owner"].as_str().unwrap_or_default().is_empty()
+                        && s["medication_candidates"]
+                            .as_array()
+                            .is_some_and(|mcs| mcs.iter().all(|mc| mc["default_selected"] == false))
+                })
+        });
+
+    let a1c_order = json!({
+        "order_set_id": "os-ckd-diabetes",
+        "orders": [{
+            "category": "laboratory",
+            "code": "4548-4",
+            "code_system": "http://loinc.org",
+            "display": "Hemoglobin A1c",
+            "priority": "routine",
+            "reason_text": "Diabetic kidney disease glycemic monitoring"
+        }]
+    });
+    let (s_sr_ok, sr_ok_v) = g14_http(
+        &app,
+        "POST",
+        &maria_sr_uri,
+        Some(&clin_jwt),
+        None,
+        Some(a1c_order.clone()),
+    )
+    .await;
+    let (s_sr_dup_409, _) = g14_http(
+        &app,
+        "POST",
+        &maria_sr_uri,
+        Some(&clin_jwt),
+        None,
+        Some(a1c_order),
+    )
+    .await;
+    let (s_sr_dup_override, _) = g14_http(
+        &app,
+        "POST",
+        &maria_sr_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "allow_duplicate": true,
+            "orders": [{
+                "category": "laboratory",
+                "code": "4548-4",
+                "code_system": "http://loinc.org",
+                "display": "Hemoglobin A1c",
+                "priority": "routine"
+            }]
+        })),
+    )
+    .await;
+    let sr_cpoe_ok = s_sr_ok == StatusCode::OK
+        && sr_ok_v["chart"]["service_requests"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|sr| sr["code"] == "4548-4" && sr["order_set_id"] == "os-ckd-diabetes")
+            })
+        && s_sr_dup_409 == StatusCode::CONFLICT
+        && s_sr_dup_override == StatusCode::OK;
+
+    // Order sensitive HIV viral load lab + Psychiatry behavioral health referral on Maria
+    let (s_sr_sens, sr_sens_v) = g14_http(
+        &app,
+        "POST",
+        &maria_sr_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "orders": [
+                {
+                    "category": "laboratory",
+                    "code": "20447-9",
+                    "code_system": "http://loinc.org",
+                    "display": "HIV 1 RNA [#/volume] (viral load) in Serum or Plasma",
+                    "priority": "routine"
+                },
+                {
+                    "category": "referral",
+                    "code": "308477002",
+                    "code_system": "http://snomed.info/sct",
+                    "display": "Referral to psychiatry behavioral health service",
+                    "priority": "urgent"
+                }
+            ]
+        })),
+    )
+    .await;
+    let clinician_sees_sens_orders = s_sr_sens == StatusCode::OK
+        && sr_sens_v["chart"]["service_requests"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|sr| sr["code"] == "20447-9")
+                    && arr.iter().any(|sr| sr["code"] == "308477002")
+            });
+
+    // Also verify create_grant_handler includes Immunization & Order categories while default-denying sensitive orders
+    let (s_new_grant, new_grant_v) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/grants", MARIA_ID),
+        Some(&maria_jwt),
+        None,
+        Some(json!({
+            "client_name": "Gate 16 Default-Deny Verifier",
+            "allowed_sensitivities": [],
+            "allow_unstructured_notes": false,
+            "allow_patient_observation_write": false,
+            "non_hipaa_disclosure_ack": true
+        })),
+    )
+    .await;
+    let grant_cats_ok = s_new_grant == StatusCode::OK
+        && new_grant_v["grant"]["allowed_categories"]
+            .as_array()
+            .is_some_and(|cats| {
+                cats.iter().any(|c| c == "immunization") && cats.iter().any(|c| c == "order")
+            });
+
+    let mcp_grant = store
+        .lookup_active_grant_by_token(DEMO_MCP_TOKEN, now)
+        .unwrap()
+        .unwrap();
+    let raw_maria_now = store.fetch_patient_envelopes(MARIA_ID).await.unwrap();
+    let mcp_snap = authorize_snapshot(
+        MARIA_ID,
+        ActorRole::ExternalMcpAgent {
+            grant_id: mcp_grant.grant_id.clone(),
+            client_name: mcp_grant.client_name.clone(),
+        },
+        &PolicyMode::ConsentFilteredGrant(mcp_grant),
+        raw_maria_now,
+        lex,
+        now,
+    )
+    .unwrap();
+    let mcp_chart = compile_chart(&mcp_snap, lex, now);
+    let mcp_firewall_ok = mcp_chart
+        .service_requests
+        .iter()
+        .any(|sr| sr.id == "sr-maria-uacr-lab")
+        && !mcp_chart.service_requests.iter().any(|sr| {
+            sr.code.as_deref() == Some("20447-9")
+                || sr.code.as_deref() == Some("308477002")
+                || sr.display.to_lowercase().contains("hiv")
+                || sr.display.to_lowercase().contains("psychiatr")
+        });
+
+    c.check(
+        "Governed SmartSets (5 sets, unchecked med candidates), ServiceRequest CPOE + 7-day duplicate 409, & HIV/Psychiatry order default-deny firewall",
+        smartsets_ok && sr_cpoe_ok && clinician_sees_sens_orders && grant_cats_ok && mcp_firewall_ok,
+        &format!(
+            "smartsets={}, cpoe={}, clin_sens={}, grant_cats={}, mcp_firewall={}",
+            smartsets_ok, sr_cpoe_ok, clinician_sees_sens_orders, grant_cats_ok, mcp_firewall_ok
+        ),
+    );
+
+    // =========================================================================
+    // Check 5: Clinical Risk Calculators Poisoning Immunity & Immunization Care-Gap Lifecycle
+    // =========================================================================
+    let (s_scores, scores_v) =
+        g14_http(&app, "GET", &maria_scores_uri, Some(&clin_jwt), None, None).await;
+    let baseline_verified_egfr = scores_v["kdigo_ckd"]["verified_egfr"].as_f64();
+    let maria_calc_ok = s_scores == StatusCode::OK
+        && scores_v["verified_inputs_only"] == true
+        && scores_v["cha2ds2_vasc"]["applicable"] == true
+        && scores_v["cha2ds2_vasc"]["cha2ds2_vasc_score"] == 3
+        && scores_v["cha2ds2_vasc"]["cha2ds2_va_score"] == 2
+        && scores_v["cha2ds2_vasc"]["risk_tier"] == "high"
+        && scores_v["cha2ds2_vasc"]["unscored_hints"]
+            .as_array()
+            .is_some_and(|h| !h.is_empty())
+        && scores_v["has_bled"]["components"]
+            .as_array()
+            .is_some_and(|comps| {
+                comps.iter().any(|cp| {
+                    cp["label"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("Abnormal Renal")
+                        && cp["points"] == 0
+                })
+            })
+        && scores_v["has_bled"]["unknown_components"]
+            .as_array()
+            .is_some_and(|u| {
+                u.iter()
+                    .any(|s| s.as_str().unwrap_or_default().contains("Labile INR"))
+            })
+        && scores_v["kdigo_ckd"]["g_stage"] == "G4"
+        && scores_v["kdigo_ckd"]["a_stage"] == "A-unmeasured"
+        && scores_v["kdigo_ckd"]["problem_list_discordance"]
+            .as_str()
+            .is_some_and(|d| d.contains("Stage 3b"))
+        && scores_v["renal_divergence"]["dosing_divergence_alert"] == true
+        && scores_v["renal_divergence"]["ckd_epi_2021_egfr"]
+            .as_f64()
+            .is_some_and(|eg| (26.0..=28.5).contains(&eg))
+        && scores_v["renal_divergence"]["cockcroft_gault_crcl"]
+            .as_f64()
+            .is_some_and(|cg| (24.0..=27.5).contains(&cg));
+
+    let (s_david_scores, david_scores_v) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/clinical-scores", DAVID_ID),
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let david_gdmt_ok = s_david_scores == StatusCode::OK
+        && david_scores_v["hfref_gdmt"]["applicable"] == true
+        && david_scores_v["hfref_gdmt"]["active_pillars"] == 2
+        && david_scores_v["hfref_gdmt"]["total_pillars"] == 4;
+
+    // Cross-tier poisoning attempt: Maria self-reports normal eGFR 85 + self-reported PCV20 vaccine
+    let (s_poison_imp, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patients/{}/import", MARIA_ID),
+        Some(&maria_jwt),
+        None,
+        Some(json!({
+            "bundle": {
+                "resourceType": "Bundle",
+                "type": "collection",
+                "entry": [
+                    {
+                        "resource": {
+                            "resourceType": "Observation",
+                            "id": "obs-self-egfr-85",
+                            "status": "final",
+                            "code": {
+                                "coding": [{
+                                    "system": "http://loinc.org",
+                                    "code": "98979-8",
+                                    "display": "eGFR"
+                                }]
+                            },
+                            "effectiveDateTime": now.to_rfc3339(),
+                            "valueQuantity": { "value": 85.0, "unit": "mL/min/1.73m2" }
+                        }
+                    },
+                    {
+                        "resource": {
+                            "resourceType": "Immunization",
+                            "id": "imm-self-pcv20",
+                            "status": "completed",
+                            "vaccineCode": {
+                                "coding": [{
+                                    "system": "http://hl7.org/fhir/sid/cvx",
+                                    "code": "216",
+                                    "display": "Pneumococcal conjugate PCV20"
+                                }],
+                                "text": "Pneumococcal conjugate PCV20"
+                            },
+                            "patient": { "reference": format!("Patient/{}", MARIA_ID) },
+                            "occurrenceDateTime": now.to_rfc3339()
+                        }
+                    }
+                ]
+            }
+        })),
+    )
+    .await;
+
+    let (_, scores_after_poison) =
+        g14_http(&app, "GET", &maria_scores_uri, Some(&clin_jwt), None, None).await;
+    let (_, gaps_after_poison) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/care-gaps", MARIA_ID),
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let poisoning_resisted = s_poison_imp == StatusCode::OK
+        && scores_after_poison["kdigo_ckd"]["g_stage"] == "G4"
+        && baseline_verified_egfr.is_some()
+        && scores_after_poison["kdigo_ckd"]["verified_egfr"].as_f64() == baseline_verified_egfr
+        && scores_after_poison["unverified_exclusions_note"]
+            .as_str()
+            .is_some_and(|n| !n.is_empty())
+        && gaps_after_poison["care_gaps"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|g| g["gap_id"] == "GAP-IMM-PNEUMOCOCCAL")
+                    && arr.iter().any(|g| g["gap_id"] == "GAP-IMM-INFLUENZA")
+            });
+
+    // Clinician records verified PCV20 (CVX 216) + High-Dose Influenza (CVX 197) -> clears both senior gaps!
+    let (s_imm_pcv, _) = g14_http(
+        &app,
+        "POST",
+        &maria_imm_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "vaccine_display": "Pneumococcal conjugate PCV20",
+            "cvx_code": "216",
+            "lot_number": "PCV20-8821"
+        })),
+    )
+    .await;
+    let (s_imm_flu, imm_flu_v) = g14_http(
+        &app,
+        "POST",
+        &maria_imm_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "vaccine_display": "Influenza, high-dose seasonal",
+            "cvx_code": "197",
+            "lot_number": "HDFLU-2026"
+        })),
+    )
+    .await;
+    let imm_cleared_gaps = s_imm_pcv == StatusCode::OK
+        && s_imm_flu == StatusCode::OK
+        && imm_flu_v["care_gaps"].as_array().is_some_and(|arr| {
+            !arr.iter().any(|g| g["gap_id"] == "GAP-IMM-PNEUMOCOCCAL")
+                && !arr.iter().any(|g| g["gap_id"] == "GAP-IMM-INFLUENZA")
+        });
+
+    c.check(
+        "Clinical risk calculators (CHA2DS2-VASc 3 / VA 2, HAS-BLED unknown-INR, KDIGO G4 discordance, CG vs CKD-EPI, HFrEF 2/4), poisoning immunity & vaccine gap closure",
+        maria_calc_ok && david_gdmt_ok && poisoning_resisted && imm_cleared_gaps,
+        &format!(
+            "maria_calc={}, david_gdmt={}, poison_resisted={}, imm_cleared={}",
+            maria_calc_ok, david_gdmt_ok, poisoning_resisted, imm_cleared_gaps
+        ),
+    );
+
+    // =========================================================================
+    // Check 6: Deterministic 2021+ AMA E/M MDM 99213/99214/99215, ICD-10-CM & Prior Auth Readiness Packets
+    // =========================================================================
+    let (s_cod_maria, cod_maria) =
+        g14_http(&app, "GET", &maria_coding_uri, Some(&clin_jwt), None, None).await;
+    let (s_cod_david, cod_david) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/coding-preview", DAVID_ID),
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let (s_cod_marcus, cod_marcus) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/coding-preview", MARCUS_ID),
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+
+    let has_icd = |v: &Value, field: &str, code: &str| -> bool {
+        v[field]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|d| d["icd10_code"] == code))
+    };
+    let maria_coding_ok = s_cod_maria == StatusCode::OK
+        && cod_maria["mdm"]["suggested_cpt"] == "99215"
+        && cod_maria["mdm"]["g2211_complexity_eligible"] == true
+        && has_icd(&cod_maria, "diagnoses", "E11.22")
+        && has_icd(&cod_maria, "diagnoses", "I48.91")
+        && cod_maria["diagnoses"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|d| d["icd10_code"] == "F11.20" && d["part2_tpo_consent_required"] == true)
+        })
+        && has_icd(&cod_maria, "status_z_codes", "Z79.01")
+        && has_icd(&cod_maria, "status_z_codes", "Z88.0")
+        && cod_maria["prior_auth_packets"]
+            .as_array()
+            .is_some_and(|pkts| {
+                pkts.iter().any(|p| {
+                    p["packet_id"] == "pa-apixaban-renal"
+                        && p["readiness_status"] == "action_required"
+                        && p["missing_actions"].as_array().is_some_and(|ma| {
+                            ma.iter()
+                                .any(|s| s.as_str().unwrap_or_default().contains("2.4"))
+                        })
+                })
+            });
+
+    let david_coding_ok = s_cod_david == StatusCode::OK
+        && matches!(
+            cod_david["mdm"]["suggested_cpt"].as_str(),
+            Some("99214" | "99215")
+        )
+        && has_icd(&cod_david, "diagnoses", "I50.22")
+        && has_icd(&cod_david, "diagnoses", "I25.10")
+        && has_icd(&cod_david, "status_z_codes", "Z95.5")
+        && cod_david["prior_auth_packets"]
+            .as_array()
+            .is_some_and(|pkts| {
+                pkts.iter().any(|p| p["packet_id"] == "pa-ticagrelor-pgx")
+                    && pkts.iter().any(|p| p["packet_id"] == "pa-hfref-sglt2i")
+            });
+
+    let marcus_coding_ok = s_cod_marcus == StatusCode::OK
+        && cod_marcus["mdm"]["suggested_cpt"] == "99213"
+        && has_icd(&cod_marcus, "diagnoses", "I10");
+
+    c.check(
+        "Deterministic 2021+ AMA E/M MDM (`99215` Maria, `99214/99215` David, `99213` Marcus), Part 2 TPO-gated ICD-10-CM & Prior Auth Readiness Packets",
+        maria_coding_ok && david_coding_ok && marcus_coding_ok,
+        &format!(
+            "maria={} (cpt={}), david={} (cpt={}), marcus={} (cpt={})",
+            maria_coding_ok,
+            cod_maria["mdm"]["suggested_cpt"],
+            david_coding_ok,
+            cod_david["mdm"]["suggested_cpt"],
+            marcus_coding_ok,
+            cod_marcus["mdm"]["suggested_cpt"]
+        ),
+    );
+
+    // =========================================================================
+    // Check 7: Audience-Bound I-PASS Handoff & Patient AVS Consent Redaction
+    // =========================================================================
+    let (s_ho_clin, hdr_ho_clin, ho_clin) =
+        g16_http_with_headers(&app, "GET", &maria_handoff_uri, Some(&clin_jwt), None).await;
+    let (s_ho_pat, _, ho_pat) =
+        g16_http_with_headers(&app, "GET", &maria_handoff_uri, Some(&maria_jwt), None).await;
+    let (s_ho_share, _, ho_share) = g16_http_with_headers(
+        &app,
+        "GET",
+        &maria_handoff_uri,
+        None,
+        Some(("x-share-session", &maria_share_tok)),
+    )
+    .await;
+
+    let ho_headers_ok = hdr_ho_clin
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("no-store"))
+        && hdr_ho_clin
+            .get("vary")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.to_lowercase().contains("x-share-session"));
+
+    let ho_audiences_ok = s_ho_clin == StatusCode::OK
+        && ho_clin["audience"] == "clinician"
+        && ho_clin["ipass"].is_object()
+        && s_ho_pat == StatusCode::OK
+        && ho_pat["audience"] == "patient"
+        && ho_pat["ipass"].is_null()
+        && s_ho_share == StatusCode::OK
+        && ho_share["audience"] == "clinician_share"
+        && ho_share["ipass"].is_object();
+
+    let ho_share_str = serde_json::to_string(&ho_share)
+        .unwrap_or_default()
+        .to_lowercase();
+    let ho_share_redaction_ok = ho_share["completeness"] == "partial_record_withheld"
+        && ho_share["privacy_notice"]
+            == "Some information may be restricted based on patient privacy preferences."
+        && !ho_share_str.contains("buprenorphine")
+        && !ho_share_str.contains("suboxone")
+        && !ho_share_str.contains("hiv")
+        && !ho_share_str.contains("psychiatr")
+        && ho_share["patient_avs"]["changed_or_stopped_medications"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter().any(|m| {
+                    m["medication_name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_lowercase()
+                        .contains("metformin")
+                })
+            })
+        && ho_share["patient_avs"]["pharmacy_cancellation_notice"]
+            .as_str()
+            .is_some_and(|n| !n.is_empty());
+
+    c.check(
+        "Audience-bound I-PASS handoff & Patient AVS: `ipass` withheld for patient, zero Part 2 / sensitive leak on unconsented Share + pharmacy notice on stopped Metformin",
+        ho_headers_ok && ho_audiences_ok && ho_share_redaction_ok,
+        &format!(
+            "headers={}, audiences={}, share_redaction={}",
+            ho_headers_ok, ho_audiences_ok, ho_share_redaction_ok
+        ),
+    );
+
+    // =========================================================================
+    // Check 8: ONC HTI-1 45 CFR 170.315(b)(11) DSI Source Attributes, Crypto-Shredding Completeness & v0.9.0 Alignment
+    // =========================================================================
+    let (s_dsi_clin, dsi_v) = g14_http(
+        &app,
+        "GET",
+        "/api/v1/system/dsi-attributes",
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let (s_dsi_pat, _) = g14_http(
+        &app,
+        "GET",
+        "/api/v1/system/dsi-attributes",
+        Some(&david_jwt),
+        None,
+        None,
+    )
+    .await;
+    let dsi_ok = s_dsi_clin == StatusCode::OK
+        && s_dsi_pat == StatusCode::OK
+        && dsi_v["schema_statement"]
+            .as_str()
+            .is_some_and(|s| s.contains("170.315(b)(11)"))
+        && dsi_v["runtime_version"] == "0.9.0"
+        && dsi_v["policy_engine_version"] == "nextehr-safety-v0.9.0"
+        && dsi_v["terminology_manifest"]["dataset_sha256"] == lex.manifest().dataset_sha256
+        && dsi_v["interventions"].as_array().is_some_and(|cards| {
+            cards.len() == 6
+                && cards.iter().any(|k| k["kind"] == "evidence_based")
+                && cards.iter().any(|k| k["kind"] == "predictive_generative")
+                && cards.iter().all(|k| {
+                    k["bibliographic_citations"]
+                        .as_array()
+                        .is_some_and(|b| !b.is_empty())
+                        && k["risk_management"]["fairness_and_equity"]
+                            .as_str()
+                            .is_some_and(|f| !f.is_empty())
+                })
+        });
+
+    // Marcus sends an extra In Basket message, then crypto-shreds his vault -> 0 residual rows across all tables (including inbasket_items) & audit chain intact
+    let (s_marcus_msg, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/messages", MARCUS_ID),
+        Some(&marcus_jwt),
+        None,
+        Some(json!({
+            "subject": "BP log follow-up",
+            "body": "Sending home cuff readings before deleting my account"
+        })),
+    )
+    .await;
+    let marcus_ib_pre = store
+        .raw_inbasket_ciphertexts_for_test(MARCUS_ID)
+        .unwrap_or_default()
+        .len();
+    let (s_marcus_shred, marcus_shred_v) = g14_http(
+        &app,
+        "DELETE",
+        &format!("/api/v1/patient/{}/vault", MARCUS_ID),
+        Some(&marcus_jwt),
+        None,
+        None,
+    )
+    .await;
+    let marcus_residual = store
+        .count_patient_residual_rows_for_test(MARCUS_ID)
+        .unwrap_or(-1);
+    let marcus_ib_post = store
+        .raw_inbasket_ciphertexts_for_test(MARCUS_ID)
+        .unwrap_or_default()
+        .len();
+    let (_, ib_after_shred) = g14_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/inbasket",
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let no_marcus_in_ib = ib_after_shred["items"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().all(|it| it["patient_id"] != MARCUS_ID));
+
+    let (s_health, health_v) = g14_http(&app, "GET", "/api/v1/health", None, None, None).await;
+    let shred_and_version_ok = s_marcus_msg == StatusCode::OK
+        && marcus_ib_pre >= 2
+        && s_marcus_shred == StatusCode::OK
+        && marcus_shred_v["shredded"] == true
+        && marcus_shred_v["audit_chain_preserved"] == true
+        && marcus_residual == 0
+        && marcus_ib_post == 0
+        && no_marcus_in_ib
+        && store.verify_audit_chain().is_ok()
+        && env!("CARGO_PKG_VERSION") == "0.9.0"
+        && s_health == StatusCode::OK
+        && health_v["version"] == "0.9.0"
+        && POLICY_ENGINE_VERSION == "nextehr-safety-v0.9.0";
+
+    c.check(
+        "ONC HTI-1 `45 CFR 170.315(b)(11)` DSI attributes (6 cards, FAVES, live SHA-256), In Basket crypto-shredding completeness (`0` residual rows) & v0.9.0 alignment",
+        dsi_ok && shred_and_version_ok,
+        &format!(
+            "dsi_ok={}, shred_and_version_ok={} (pre_ib={}, residual={}, post_ib={})",
+            dsi_ok, shred_and_version_ok, marcus_ib_pre, marcus_residual, marcus_ib_post
         ),
     );
 

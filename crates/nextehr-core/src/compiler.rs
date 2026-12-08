@@ -42,6 +42,10 @@ pub struct CompiledMedication {
     pub is_uncoded: bool,
     pub primary_trust_tier: TrustTier,
     pub provenances: Vec<ProvenanceRef>,
+    #[serde(default)]
+    pub status_reason: Option<String>,
+    #[serde(default)]
+    pub hold_resume_date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,6 +161,42 @@ pub struct CompiledPgxMarker {
     pub provenance: ProvenanceRef,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledImmunization {
+    pub id: String,
+    pub vaccine_display: String,
+    pub cvx_code: Option<String>,
+    pub status: String,
+    pub occurrence_time: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub lot_number: Option<String>,
+    #[serde(default)]
+    pub performer: Option<String>,
+    pub trust_tier: TrustTier,
+    pub provenance: ProvenanceRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompiledServiceRequest {
+    pub id: String,
+    pub category: String, // "laboratory" | "imaging" | "referral" | "procedure"
+    pub code: Option<String>,
+    pub code_system: Option<String>,
+    pub display: String,
+    pub status: String,
+    pub intent: String,
+    pub priority: String,
+    pub authored_on: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reason_text: Option<String>,
+    #[serde(default)]
+    pub requester: Option<String>,
+    #[serde(default)]
+    pub order_set_id: Option<String>,
+    pub trust_tier: TrustTier,
+    pub provenance: ProvenanceRef,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledChart {
     pub patient_id: String,
@@ -178,6 +218,10 @@ pub struct CompiledChart {
     pub terminology_sha256: String,
     #[serde(default)]
     pub pgx_markers: Vec<CompiledPgxMarker>,
+    #[serde(default)]
+    pub immunizations: Vec<CompiledImmunization>,
+    #[serde(default)]
+    pub service_requests: Vec<CompiledServiceRequest>,
 }
 
 /// Shared deterministic read-set digest across all non-quarantined safety-relevant envelopes.
@@ -244,6 +288,12 @@ impl CompiledChart {
         for p in &self.pgx_markers {
             candidates.push(&p.provenance);
         }
+        for imm in &self.immunizations {
+            candidates.push(&imm.provenance);
+        }
+        for sr in &self.service_requests {
+            candidates.push(&sr.provenance);
+        }
 
         candidates.into_iter().find(|p| {
             p.citation_tag() == ref_key
@@ -288,6 +338,8 @@ pub fn compile_chart(
     let mut quarantine: Vec<QuarantinedResource> = Vec::new();
     let mut contradictions: Vec<ContradictionFlag> = Vec::new();
     let mut pgx_markers: Vec<CompiledPgxMarker> = Vec::new();
+    let mut immunizations: Vec<CompiledImmunization> = Vec::new();
+    let mut service_requests: Vec<CompiledServiceRequest> = Vec::new();
     let mut readset_entries: Vec<String> = Vec::new();
 
     for env in sorted_envs {
@@ -480,6 +532,11 @@ pub fn compile_chart(
                     .and_then(|a| a.as_array())
                     .is_some_and(|a| !a.is_empty());
                 let (dose_mg, daily_freq, sig_text) = extract_dosage(raw);
+                let status_reason = extract_medication_status_reason(raw);
+                let hold_resume_date = extract_extension_string(
+                    raw,
+                    "https://nextehr.org/fhir/StructureDefinition/hold-resume-date",
+                );
                 let key = format!(
                     "{}::{}",
                     rxnorm.as_deref().unwrap_or("uncoded"),
@@ -489,6 +546,7 @@ pub fn compile_chart(
                 let target_map = if matches!(
                     status.as_str(),
                     "stopped"
+                        | "on-hold"
                         | "cancelled"
                         | "completed"
                         | "inactive"
@@ -507,6 +565,7 @@ pub fn compile_chart(
                         existing.provenances.push(prov.clone());
                         if prov.trust_tier < existing.primary_trust_tier {
                             existing.primary_trust_tier = prov.trust_tier;
+                            existing.status = status.clone();
                             if !text.is_empty() {
                                 existing.medication_name = text.clone();
                             }
@@ -517,6 +576,12 @@ pub fn compile_chart(
                             existing.daily_frequency = daily_freq.or(existing.daily_frequency);
                             if !sig_text.is_empty() {
                                 existing.sig_text = sig_text.clone();
+                            }
+                            if status_reason.is_some() {
+                                existing.status_reason = status_reason.clone();
+                            }
+                            if hold_resume_date.is_some() {
+                                existing.hold_resume_date = hold_resume_date.clone();
                             }
                             existing.is_uncoded = existing.is_uncoded && !has_coding;
                         } else if prov.trust_tier == existing.primary_trust_tier {
@@ -529,6 +594,15 @@ pub fn compile_chart(
                                 (Some(a), Some(b)) => Some(a.max(b)),
                                 (a, b) => a.or(b),
                             };
+                            if status == "on-hold" {
+                                existing.status = status.clone();
+                            }
+                            if existing.status_reason.is_none() {
+                                existing.status_reason = status_reason.clone();
+                            }
+                            if existing.hold_resume_date.is_none() {
+                                existing.hold_resume_date = hold_resume_date.clone();
+                            }
                         }
                     })
                     .or_insert(CompiledMedication {
@@ -545,6 +619,8 @@ pub fn compile_chart(
                         is_uncoded: !has_coding,
                         primary_trust_tier: env.trust_tier,
                         provenances: vec![prov],
+                        status_reason,
+                        hold_resume_date,
                     });
             }
             "Condition" => {
@@ -813,6 +889,166 @@ pub fn compile_chart(
                     author,
                     encounter_id,
                     doc_type,
+                });
+            }
+            "Immunization" => {
+                let (cvx_code, text) =
+                    extract_code_and_text(raw.get("vaccineCode"), "http://hl7.org/fhir/sid/cvx");
+                let trimmed_text = text.trim();
+                let cvx_clean = cvx_code
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty());
+                if trimmed_text.is_empty() && cvx_clean.is_none() {
+                    quarantine.push(QuarantinedResource {
+                        resource_type: env.resource_type.clone(),
+                        resource_id: env.resource_id.clone(),
+                        version_id: env.version_id.clone(),
+                        reason: QuarantineReason::MalformedRequiredField(
+                            "Immunization missing vaccineCode".to_string(),
+                        ),
+                        detail: "Immunization missing vaccineCode".to_string(),
+                    });
+                    continue;
+                }
+                let vaccine_display = if trimmed_text.is_empty() {
+                    format!("CVX {}", cvx_clean.as_deref().unwrap_or("unknown"))
+                } else {
+                    trimmed_text.to_string()
+                };
+                let status = raw
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("completed")
+                    .to_lowercase();
+                let occurrence_time = env.effective_time.or_else(|| {
+                    parse_fhir_datetime_opt(raw.get("occurrenceDateTime").and_then(|v| v.as_str()))
+                });
+                let lot_number = raw
+                    .get("lotNumber")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let performer = raw
+                    .pointer("/performer/0/actor/display")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                immunizations.push(CompiledImmunization {
+                    id: env.resource_id.clone(),
+                    vaccine_display,
+                    cvx_code: cvx_clean,
+                    status,
+                    occurrence_time,
+                    lot_number,
+                    performer,
+                    trust_tier: env.trust_tier,
+                    provenance: prov,
+                });
+            }
+            "ServiceRequest" => {
+                let coding0 = raw.pointer("/code/coding/0");
+                let code = coding0
+                    .and_then(|c| c.get("code"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let code_system = coding0
+                    .and_then(|c| c.get("system"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let coding_disp = coding0
+                    .and_then(|c| c.get("display"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let code_text = raw
+                    .pointer("/code/text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let display_opt = coding_disp.or(code_text);
+                if display_opt.is_none() && code.is_none() {
+                    quarantine.push(QuarantinedResource {
+                        resource_type: env.resource_type.clone(),
+                        resource_id: env.resource_id.clone(),
+                        version_id: env.version_id.clone(),
+                        reason: QuarantineReason::MalformedRequiredField(
+                            "ServiceRequest missing code".to_string(),
+                        ),
+                        detail: "ServiceRequest missing code".to_string(),
+                    });
+                    continue;
+                }
+                let display = display_opt
+                    .or_else(|| code.clone())
+                    .unwrap_or_else(|| "Order".to_string());
+                let raw_cat = raw
+                    .pointer("/category/0/coding/0/code")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        raw.pointer("/category/0/coding/0/display")
+                            .and_then(|v| v.as_str())
+                    })
+                    .or_else(|| raw.pointer("/category/0/text").and_then(|v| v.as_str()));
+                let category = normalize_service_request_category(raw_cat, code_system.as_deref());
+                let status = raw
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("active")
+                    .to_lowercase();
+                let intent = raw
+                    .get("intent")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("order")
+                    .to_lowercase();
+                let priority = raw
+                    .get("priority")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("routine")
+                    .to_lowercase();
+                let authored_on =
+                    parse_fhir_datetime_opt(raw.get("authoredOn").and_then(|v| v.as_str()))
+                        .or(env.effective_time)
+                        .or(Some(env.recorded_at));
+                let reason_text = raw
+                    .pointer("/reasonCode/0/text")
+                    .or_else(|| raw.pointer("/reasonCode/0/coding/0/display"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let requester = raw
+                    .pointer("/requester/display")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let order_set_id = extract_extension_string(
+                    raw,
+                    "https://nextehr.org/fhir/StructureDefinition/order-set-id",
+                );
+                service_requests.push(CompiledServiceRequest {
+                    id: env.resource_id.clone(),
+                    category,
+                    code,
+                    code_system,
+                    display,
+                    status,
+                    intent,
+                    priority,
+                    authored_on,
+                    reason_text,
+                    requester,
+                    order_set_id,
+                    trust_tier: env.trust_tier,
+                    provenance: prov,
                 });
             }
             _ => {
@@ -1091,6 +1327,16 @@ pub fn compile_chart(
             .then_with(|| a.provenance.resource_id.cmp(&b.provenance.resource_id))
             .then_with(|| a.provenance.version_id.cmp(&b.provenance.version_id))
     });
+    immunizations.sort_by(|a, b| {
+        b.occurrence_time
+            .cmp(&a.occurrence_time)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    service_requests.sort_by(|a, b| {
+        b.authored_on
+            .cmp(&a.authored_on)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let completeness = snapshot.completeness().clone();
     CompiledChart {
@@ -1127,6 +1373,8 @@ pub fn compile_chart(
         safety_readset_sha256,
         terminology_sha256,
         pgx_markers,
+        immunizations,
+        service_requests,
     }
 }
 
@@ -1382,6 +1630,80 @@ pub fn check_allergy_map_has_unknown(status: &AllergyStatus) -> bool {
     matches!(status, AllergyStatus::UnknownNoData)
 }
 
+fn parse_fhir_datetime_opt(raw_str: Option<&str>) -> Option<DateTime<Utc>> {
+    let trimmed = raw_str?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if trimmed.len() >= 10
+        && let Ok(d) = NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d")
+        && let Some(ndt) = d.and_hms_opt(0, 0, 0)
+    {
+        return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+    }
+    None
+}
+
+fn extract_extension_string(raw: &Value, url: &str) -> Option<String> {
+    let exts = raw.get("extension")?.as_array()?;
+    for ext in exts {
+        if ext.get("url").and_then(|v| v.as_str()) == Some(url)
+            && let Some(val) = ext.get("valueString").and_then(|v| v.as_str())
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_medication_status_reason(raw: &Value) -> Option<String> {
+    raw.pointer("/statusReason/text")
+        .or_else(|| raw.pointer("/statusReason/coding/0/display"))
+        .or_else(|| raw.pointer("/statusReason/0/text"))
+        .or_else(|| raw.pointer("/statusReason/0/coding/0/display"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            extract_extension_string(
+                raw,
+                "https://nextehr.org/fhir/StructureDefinition/medication-status-reason",
+            )
+        })
+}
+
+fn normalize_service_request_category(raw_cat: Option<&str>, code_system: Option<&str>) -> String {
+    if let Some(cat) = raw_cat {
+        let low = cat.trim().to_lowercase();
+        if low == "laboratory" || low.contains("lab") || low == "108252007" {
+            return "laboratory".to_string();
+        }
+        if low == "imaging" || low.contains("imag") || low.contains("radiol") || low == "363679005"
+        {
+            return "imaging".to_string();
+        }
+        if low == "referral" || low.contains("refer") || low.contains("consult") || low == "3457005"
+        {
+            return "referral".to_string();
+        }
+        if low == "procedure" || low.contains("proc") || low == "387713003" {
+            return "procedure".to_string();
+        }
+    }
+    if code_system.is_some_and(|s| s.eq_ignore_ascii_case("http://loinc.org")) {
+        "laboratory".to_string()
+    } else {
+        "procedure".to_string()
+    }
+}
+
 fn extract_document_body(raw: &Value) -> Option<String> {
     let contents = raw.get("content")?.as_array()?;
     let mut found: Option<String> = None;
@@ -1625,6 +1947,162 @@ mod tests {
         assert_eq!(
             chart.documents[0].doc_type.as_deref(),
             Some("Progress note")
+        );
+    }
+
+    #[test]
+    fn compiles_immunizations_service_requests_and_on_hold_meds() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let p = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            None,
+            json!({"resourceType":"Patient","id":"p1","name":[{"text":"Jane Doe"}]}),
+        )
+        .unwrap();
+        let base_sha = compute_safety_readset_sha256([&p]);
+
+        let imm_old = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now - chrono::Duration::days(400),
+            Some(now - chrono::Duration::days(400)),
+            json!({
+                "resourceType": "Immunization",
+                "id": "imm-old",
+                "status": "completed",
+                "vaccineCode": {
+                    "coding": [{ "system": "http://hl7.org/fhir/sid/cvx", "code": "197", "display": "Influenza, high-dose seasonal" }],
+                    "text": "Influenza, high-dose seasonal"
+                },
+                "occurrenceDateTime": (now - chrono::Duration::days(400)).to_rfc3339(),
+                "lotNumber": "LOT-99",
+                "performer": [{ "actor": { "display": "Dr. Rostova" } }]
+            }),
+        )
+        .unwrap();
+        let imm_new = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now - chrono::Duration::days(5),
+            Some(now - chrono::Duration::days(5)),
+            json!({
+                "resourceType": "Immunization",
+                "id": "imm-new",
+                "status": "completed",
+                "vaccineCode": {
+                    "coding": [{ "system": "http://hl7.org/fhir/sid/cvx", "code": "216", "display": "Pneumococcal conjugate PCV20" }]
+                },
+                "occurrenceDateTime": (now - chrono::Duration::days(5)).to_rfc3339()
+            }),
+        )
+        .unwrap();
+        let sr = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now - chrono::Duration::days(1),
+            Some(now - chrono::Duration::days(1)),
+            json!({
+                "resourceType": "ServiceRequest",
+                "id": "sr-uacr",
+                "status": "active",
+                "intent": "order",
+                "priority": "urgent",
+                "category": [{ "text": "laboratory" }],
+                "code": {
+                    "coding": [{ "system": "http://loinc.org", "code": "14959-1", "display": "Urine Albumin-to-Creatinine Ratio" }]
+                },
+                "authoredOn": (now - chrono::Duration::days(1)).to_rfc3339(),
+                "reasonCode": [{ "text": "CKD staging" }],
+                "requester": { "display": "Dr. Rostova" },
+                "extension": [{
+                    "url": "https://nextehr.org/fhir/StructureDefinition/order-set-id",
+                    "valueString": "os-ckd-diabetes"
+                }]
+            }),
+        )
+        .unwrap();
+
+        // Immunization and ServiceRequest must not mutate safety_readset_sha256
+        assert_eq!(
+            compute_safety_readset_sha256([&p, &imm_old, &imm_new, &sr]),
+            base_sha
+        );
+
+        let med_hold = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "v2",
+            now,
+            Some(now),
+            json!({
+                "resourceType": "MedicationRequest",
+                "id": "med-hold-1",
+                "status": "on-hold",
+                "medicationCodeableConcept": {
+                    "coding": [{ "system": "http://www.nlm.nih.gov/research/umls/rxnorm", "code": "11289", "display": "Warfarin 5 MG" }],
+                    "text": "Warfarin 5mg daily"
+                },
+                "statusReason": { "text": "Hold until INR < 2.0" },
+                "extension": [{
+                    "url": "https://nextehr.org/fhir/StructureDefinition/hold-resume-date",
+                    "valueString": "2026-12-15"
+                }]
+            }),
+        )
+        .unwrap();
+
+        let snap = authorize_snapshot(
+            "p1",
+            ActorRole::Clinician {
+                clinician_id: "c1".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            vec![p, imm_old, imm_new, sr, med_hold],
+            &lex,
+            now,
+        )
+        .unwrap();
+        let chart = compile_chart(&snap, &lex, now);
+
+        assert_eq!(chart.immunizations.len(), 2);
+        assert_eq!(chart.immunizations[0].id, "imm-new");
+        assert_eq!(chart.immunizations[0].cvx_code.as_deref(), Some("216"));
+        assert_eq!(chart.immunizations[1].id, "imm-old");
+        assert_eq!(chart.immunizations[1].lot_number.as_deref(), Some("LOT-99"));
+
+        assert_eq!(chart.service_requests.len(), 1);
+        assert_eq!(chart.service_requests[0].category, "laboratory");
+        assert_eq!(chart.service_requests[0].code.as_deref(), Some("14959-1"));
+        assert_eq!(
+            chart.service_requests[0].order_set_id.as_deref(),
+            Some("os-ckd-diabetes")
+        );
+        assert!(chart.find_provenance("Immunization/imm-new#v1").is_some());
+        assert!(chart.find_provenance("ServiceRequest/sr-uacr#v1").is_some());
+
+        assert!(chart.active_medications.is_empty());
+        assert_eq!(chart.stopped_medications.len(), 1);
+        assert_eq!(chart.stopped_medications[0].status, "on-hold");
+        assert_eq!(
+            chart.stopped_medications[0].status_reason.as_deref(),
+            Some("Hold until INR < 2.0")
+        );
+        assert_eq!(
+            chart.stopped_medications[0].hold_resume_date.as_deref(),
+            Some("2026-12-15")
         );
     }
 }

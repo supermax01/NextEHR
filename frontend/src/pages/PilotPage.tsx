@@ -3,10 +3,12 @@ import { ApiError, api } from "../api";
 import {
   AuditHeadAnchor,
   DemoAccountsInfo,
+  Hti1DsiAttributesResponse,
   PilotDashboardSummary,
   SecurityPosture,
   ValidationResult,
 } from "../types";
+import { Hti1DsiPanel } from "../components/ClinicalSuiteV09";
 import { Download, KeyRound, LogOut, Upload } from "lucide-react";
 
 /** Returns a stored JWT only if it is well-formed and not (nearly) expired; otherwise clears it. */
@@ -54,6 +56,9 @@ export function PilotPage() {
   const [dash, setDash] = useState<PilotDashboardSummary | null>(null);
   const [anchor, setAnchor] = useState<AuditHeadAnchor | null>(null);
   const [posture, setPosture] = useState<SecurityPosture | null>(null);
+  const [dsiAttributes, setDsiAttributes] = useState<Hti1DsiAttributesResponse | null>(null);
+  const [dsiLoading, setDsiLoading] = useState(false);
+  const [dsiErr, setDsiErr] = useState<string | null>(null);
   const [sus, setSus] = useState(87.5);
   const [tlx, setTlx] = useState(22);
   const [notes, setNotes] = useState("Zero-chrome cards cut chart lookup time dramatically.");
@@ -94,14 +99,33 @@ export function PilotPage() {
 
   async function load(jwt: string, signal?: AbortSignal) {
     // pilotDashboard is the single auth probe: a stale token yields one 401 (then logout)
-    // instead of three parallel 401s.
+    // instead of parallel 401s.
     const d = await api.pilotDashboard(jwt, signal);
     if (signal?.aborted) return;
-    const [a, p] = await Promise.all([api.auditAnchor(jwt, signal), api.securityPosture(jwt, signal)]);
+    setDsiLoading(true);
+    setDsiErr(null);
+    const [a, p, dsiOutcome] = await Promise.all([
+      api.auditAnchor(jwt, signal),
+      api.securityPosture(jwt, signal),
+      api
+        .getDsiAttributes(jwt, signal)
+        .then((res) => ({ ok: true as const, res }))
+        .catch((err: unknown) => ({ ok: false as const, err })),
+    ]);
     if (signal?.aborted) return;
     setDash(d);
     setAnchor(a);
     setPosture(p);
+    setDsiLoading(false);
+    if (dsiOutcome.ok) {
+      setDsiAttributes(dsiOutcome.res);
+      setDsiErr(null);
+    } else {
+      const err = dsiOutcome.err;
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (err instanceof ApiError && err.status === 401) throw err;
+      setDsiErr(err instanceof Error ? err.message : String(err));
+    }
   }
 
   function handleLogout() {
@@ -112,6 +136,9 @@ export function PilotPage() {
     setDash(null);
     setAnchor(null);
     setPosture(null);
+    setDsiAttributes(null);
+    setDsiLoading(false);
+    setDsiErr(null);
     setValResult(null);
     setNdjsonPreview(null);
     setNdjsonImportText("");
@@ -329,7 +356,8 @@ export function PilotPage() {
           <h1 className="page-title">Shadow-pilot telemetry</h1>
           <p className="page-lede">
             Clinical performance telemetry (SUS, NASA-TLX, safety gate distributions), external audit
-            head verification, and US Core 6.1 profile validation.
+            head verification, ONC HTI-1 §170.315(b)(11) DSI source attributes, and US Core 6.1
+            profile validation.
           </p>
         </div>
         <button type="button" className="btn btn-sm" onClick={handleLogout}>
@@ -414,6 +442,12 @@ export function PilotPage() {
           </dl>
         </div>
       )}
+
+      <Hti1DsiPanel
+        attributes={dsiAttributes}
+        loading={dsiLoading && !dsiAttributes}
+        error={dsiErr}
+      />
 
       <div className="grid-2">
         <div className="card">
@@ -505,7 +539,7 @@ export function PilotPage() {
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">Bulk FHIR R4 NDJSON interop &amp; runtime KEK rotation</h3>
-          <span className="tag">v0.8.0 interop</span>
+          <span className="tag">v0.9.0 interop</span>
         </div>
 
         <div className="grid-2">

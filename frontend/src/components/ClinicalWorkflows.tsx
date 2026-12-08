@@ -10,6 +10,7 @@ import React, {
 import { ApiError, api } from "../api";
 import {
   AllergyStatus,
+  CareGapAction,
   CareGapItem,
   ClinicalProposal,
   ClinicalWriteResponse,
@@ -1630,6 +1631,25 @@ export function EncountersNotesPanel({
 // 4.3.4 CareGapsPanel
 // ---------------------------------------------------------------------------
 
+export function careGapActionDefaultLabel(action: CareGapAction): string {
+  switch (action) {
+    case "simulate":
+      return "Simulate alternative";
+    case "order_labs":
+      return "Order labs";
+    case "record_vitals":
+      return "Record vitals";
+    case "document_allergy":
+      return "Document allergy";
+    case "review_meds":
+      return "Review medications";
+    case "draft_note":
+      return "Draft note";
+    case "immunize":
+      return "Record vaccine";
+  }
+}
+
 export interface CareGapsPanelProps {
   gaps: CareGapItem[];
   loading?: boolean;
@@ -1729,8 +1749,13 @@ export function CareGapsPanel({
                   </div>
                   {!readOnly && onAction && (
                     <div className="cg-actions">
-                      <button type="button" className="btn btn-sm" onClick={() => onAction(gap)}>
-                        {gap.action_label}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        data-action-kind={gap.action_kind}
+                        onClick={() => onAction(gap)}
+                      >
+                        {gap.action_label || careGapActionDefaultLabel(gap.action_kind)}
                       </button>
                     </div>
                   )}
@@ -2464,7 +2489,7 @@ export function QuickRecordModal({
 
 export interface CommandItem {
   id: string;
-  group: "Patients" | "Views" | "Actions" | "Assistant";
+  group: "Patients" | "Views" | "Actions" | "Assistant" | "Clinic" | "Governance" | (string & {});
   label: string;
   hint?: string;
   keywords?: string;

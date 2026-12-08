@@ -582,6 +582,8 @@ pub fn exchange_pkce_token(
             ResourceCategory::Observation,
             ResourceCategory::Encounter,
             ResourceCategory::Document,
+            ResourceCategory::Immunization,
+            ResourceCategory::Order,
         ],
         allowed_sensitivities: rec.allowed_sensitivities,
         allow_unstructured_notes: rec.allow_unstructured_notes,

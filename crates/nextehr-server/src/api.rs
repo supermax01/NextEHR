@@ -22,7 +22,9 @@ use crate::rails::{
 use crate::smart_backend::{self, SmartBackendSigner};
 use crate::ssrf::{self, SsrfPolicy};
 use crate::store::{
-    AuditEventRecord, PatientListEntry, ShareLinkRecord, SmartLaunchStateRecord, SqliteFhirStore,
+    AuditEventRecord, InBasketCategory, InBasketItem, InBasketPriority, InBasketRefillCandidate,
+    InBasketReply, InBasketStatus, MedicationLifecycleError, PatientListEntry, ShareLinkRecord,
+    SmartLaunchStateRecord, SqliteFhirStore,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -32,6 +34,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use nextehr_core::clinical_intel::{
+    ClinicalScoresResponse, CodingPreviewResponse, DiscontinuationHazard, HandoffAudience,
+    Hti1DsiAttributesResponse, OrderSetDefinition, build_handoff_summary, compute_clinical_scores,
+    compute_coding_preview, evaluate_discontinuation_hazards, hti1_dsi_attributes,
+    order_sets_catalog,
+};
 use nextehr_core::compiler::{AllergyStatus, CompiledChart, CompiledEncounter, compile_chart};
 use nextehr_core::consent::{
     ActorRole, ChartCompleteness, ConsentGrant, DisclosureNotice, PolicyMode, authorize_snapshot,
@@ -40,21 +48,23 @@ use nextehr_core::fhir::{
     ClinicalReadStore, ResourceCategory, SensitivityTag, StoreError, StoredResourceEnvelope,
     sha256_hex,
 };
-use nextehr_core::grounding::{WorkspaceResponse, verify_grounding};
+use nextehr_core::grounding::{
+    RedFlagAssessment, WorkspaceResponse, detect_patient_red_flags, verify_grounding,
+};
 use nextehr_core::ips::{CountryPack, extract_ips_entries, generate_ips_bundle};
 use nextehr_core::lexicon::{AnalyteKind, BiologicalSex, ClinicalLexicon};
 use nextehr_core::redacted::DataClass;
 use nextehr_core::trust::TrustTier;
 use nextehr_core::validator::validate_us_core_resource;
 use nextehr_safety::gate::{
-    ClinicalProposal, CommitOutcome, GateError, ProposalKind, ProposalStatus, SignOffRequest,
-    auth_mint_human_clinician_capability, create_proposal, normalize_rejection_reason,
-    sign_and_commit_proposal,
+    ClinicalProposal, CommitOutcome, GateError, PendedDraftOrderPayload, ProposalKind,
+    ProposalStatus, SignOffRequest, auth_mint_human_clinician_capability, create_proposal,
+    normalize_rejection_reason, sign_and_commit_proposal,
 };
 use nextehr_safety::rules::{
-    CareGapContext, CareGapCounts, CareGapItem, DraftOrderCandidate, SafetyReport, SafetySeverity,
-    care_gap_counts, compute_care_gaps_with_context, evaluate_chart_read_side,
-    evaluate_order_proposal,
+    CareGapContext, CareGapCounts, CareGapItem, DraftOrderCandidate, POLICY_ENGINE_VERSION,
+    SafetyReport, SafetySeverity, care_gap_counts, compute_care_gaps_with_context,
+    evaluate_chart_read_side, evaluate_order_proposal,
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -208,6 +218,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/system/security-posture",
             get(security_posture_handler),
         )
+        .route("/api/v1/system/dsi-attributes", get(dsi_attributes_handler))
         .route("/api/v1/system/rotate-kek", post(rotate_kek_handler))
         .route("/.well-known/jwks.json", get(well_known_jwks_handler))
         // Auth & OAuth 2.1 PKCE / SMART on FHIR / Step-Up Override
@@ -285,6 +296,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/patients/{id}/raw/{rtype}/{rid}",
             get(get_raw_resource_handler),
         )
+        .route(
+            "/api/v1/patients/{id}/handoff-summary",
+            get(handoff_summary_handler),
+        )
         // Clinician Copilot, Ambient Read-Back & Two-Phase Write Gate
         .route("/api/v1/clinician/query", post(clinician_query_handler))
         .route(
@@ -328,6 +343,36 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/clinician/patients/{id}/conditions",
             post(record_condition_handler),
         )
+        // NextEHR v0.9.0 Modern EHR Clinical & Regulatory Endpoints
+        .route(
+            "/api/v1/clinician/inbasket",
+            get(list_inbasket_handler).post(create_inbasket_handler),
+        )
+        .route(
+            "/api/v1/clinician/inbasket/{item_id}/action",
+            post(act_inbasket_handler),
+        )
+        .route(
+            "/api/v1/clinician/patients/{id}/medications/{med_id}/status",
+            post(update_medication_status_handler),
+        )
+        .route("/api/v1/clinician/order-sets", get(get_order_sets_handler))
+        .route(
+            "/api/v1/clinician/patients/{id}/service-requests",
+            post(create_service_requests_handler),
+        )
+        .route(
+            "/api/v1/clinician/patients/{id}/immunizations",
+            post(record_immunization_handler),
+        )
+        .route(
+            "/api/v1/clinician/patients/{id}/clinical-scores",
+            get(clinical_scores_handler),
+        )
+        .route(
+            "/api/v1/clinician/patients/{id}/coding-preview",
+            get(coding_preview_handler),
+        )
         // US Clinical Rails (eRx, Lab Ordering, HIE Record Pull)
         .route("/api/v1/rails/erx/transmit", post(transmit_erx_handler))
         .route("/api/v1/rails/labs/order", post(submit_lab_order_handler))
@@ -337,6 +382,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Patient Companion, Consent Control Plane, Crypto-Shred & Audit Anchor
         .route("/api/v1/patient/{id}/chat", post(patient_chat_handler))
+        .route(
+            "/api/v1/patient/{id}/messages",
+            get(list_patient_messages_handler).post(send_patient_message_handler),
+        )
         .route(
             "/api/v1/patient/{id}/vault",
             delete(shred_patient_vault_handler),
@@ -3159,6 +3208,8 @@ async fn create_grant_handler(
             ResourceCategory::Observation,
             ResourceCategory::Encounter,
             ResourceCategory::Document,
+            ResourceCategory::Immunization,
+            ResourceCategory::Order,
         ],
         allowed_sensitivities: req.allowed_sensitivities.unwrap_or_default(),
         allow_unstructured_notes: req.allow_unstructured_notes.unwrap_or(false),
@@ -4610,4 +4661,1525 @@ async fn pilot_feedback_handler(
     pilot::save_feedback(&state.store, req)
         .map(|r| Json(json!(r)))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+// ============================================================================
+// NextEHR v0.9.0 — Modern EHR Clinical & Regulatory HTTP Handlers
+// ============================================================================
+
+const PATIENT_MSG_EMERGENCY_DISCLAIMER: &str = "In Basket messages are for non-urgent outpatient care only and are not monitored 24/7. If you are experiencing a medical emergency (such as chest pain, severe shortness of breath, stroke symptoms, or crisis), call 911 or 988 immediately.";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ListInBasketQuery {
+    patient_id: Option<String>,
+    status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InBasketCounts {
+    pub unread: usize,
+    pub stat_unread: usize,
+    pub total_open: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InBasketListResponse {
+    pub generated_at: DateTime<Utc>,
+    pub counts: InBasketCounts,
+    pub items: Vec<InBasketItem>,
+}
+
+async fn list_inbasket_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ListInBasketQuery>,
+    headers: HeaderMap,
+) -> Result<Json<InBasketListResponse>, (StatusCode, String)> {
+    let _claims = require_clinician_jwt(&state, &headers)?;
+    let patient_filter = q
+        .patient_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let status_filter = match q.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "unread" => Some(InBasketStatus::Unread),
+            "acknowledged" => Some(InBasketStatus::Acknowledged),
+            "resolved" => Some(InBasketStatus::Resolved),
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "status must be 'unread', 'acknowledged', or 'resolved'".to_string(),
+                ));
+            }
+        },
+    };
+
+    let all_items = state
+        .store
+        .list_inbasket_items(patient_filter, None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let counts = InBasketCounts {
+        unread: all_items
+            .iter()
+            .filter(|i| i.status == InBasketStatus::Unread)
+            .count(),
+        stat_unread: all_items
+            .iter()
+            .filter(|i| i.status == InBasketStatus::Unread && i.priority == InBasketPriority::Stat)
+            .count(),
+        total_open: all_items
+            .iter()
+            .filter(|i| i.status != InBasketStatus::Resolved)
+            .count(),
+    };
+    let items = if let Some(st) = status_filter {
+        all_items.into_iter().filter(|i| i.status == st).collect()
+    } else {
+        all_items
+    };
+
+    Ok(Json(InBasketListResponse {
+        generated_at: Utc::now(),
+        counts,
+        items,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CreateInBasketReq {
+    patient_id: Option<String>,
+    category: Option<InBasketCategory>,
+    priority: Option<InBasketPriority>,
+    subject: Option<String>,
+    body: Option<String>,
+    lab_citation: Option<String>,
+    refill_candidate: Option<InBasketRefillCandidate>,
+}
+
+async fn create_inbasket_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<CreateInBasketReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<InBasketItem>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+
+    let patient_id = req
+        .patient_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "patient_id is required".to_string(),
+            )
+        })?;
+    let category = req
+        .category
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "category is required".to_string()))?;
+    let subject = req
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "subject must be 2-140 characters".to_string(),
+            )
+        })?;
+    if !(2..=140).contains(&subject.chars().count()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "subject must be 2-140 characters".to_string(),
+        ));
+    }
+    let body = req
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "body must be 2-2000 characters".to_string(),
+            )
+        })?;
+    if !(2..=2000).contains(&body.chars().count()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "body must be 2-2000 characters".to_string(),
+        ));
+    }
+
+    let now = Utc::now();
+    let raw = state
+        .store
+        .fetch_patient_envelopes(patient_id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(
+        patient_id,
+        ActorRole::Clinician {
+            clinician_id: claims.sub.clone(),
+            display_name: claims.display_name.clone(),
+        },
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let patient_name = if chart.safety_banner.patient_name.trim().is_empty() {
+        patient_id.to_string()
+    } else {
+        chart.safety_banner.patient_name
+    };
+
+    let red_flag = if category == InBasketCategory::PatientMessage {
+        Some(detect_patient_red_flags(&format!("{} {}", subject, body)))
+    } else {
+        None
+    };
+    let base_priority = req.priority.unwrap_or(InBasketPriority::Routine);
+    let priority = if red_flag.as_ref().is_some_and(|rf| rf.triggered) {
+        InBasketPriority::Stat
+    } else {
+        base_priority
+    };
+
+    let item = InBasketItem {
+        item_id: format!("ib-{}", short_id()),
+        patient_id: patient_id.to_string(),
+        patient_name,
+        category,
+        priority,
+        status: InBasketStatus::Unread,
+        subject: subject.to_string(),
+        body: body.to_string(),
+        created_at: now,
+        updated_at: now,
+        lab_citation: req
+            .lab_citation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        refill_candidate: req.refill_candidate,
+        red_flag,
+        replies: Vec::new(),
+        acknowledged_by: None,
+        resolved_by: None,
+        staged_proposal_id: None,
+        lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+    };
+
+    state
+        .store
+        .save_inbasket_item(
+            &item,
+            Some(("clinician", &claims.sub, "CLINICIAN_INBASKET_CREATED")),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(item))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct InBasketActionReq {
+    action: Option<String>,
+    reply_body: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InBasketActionResponse {
+    pub item: InBasketItem,
+    pub staged_proposal: Option<ClinicalProposal>,
+    pub audit_id: Option<String>,
+}
+
+async fn act_inbasket_handler(
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<InBasketActionReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<InBasketActionResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+
+    let action = req
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "action must be 'acknowledge', 'reply', 'resolve', or 'stage_refill'".to_string(),
+            )
+        })?
+        .to_ascii_lowercase();
+    if !matches!(
+        action.as_str(),
+        "acknowledge" | "reply" | "resolve" | "stage_refill"
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "action must be 'acknowledge', 'reply', 'resolve', or 'stage_refill'".to_string(),
+        ));
+    }
+
+    let note_trimmed = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(n) = note_trimmed
+        && n.chars().count() > 500
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "note must be at most 500 characters".to_string(),
+        ));
+    }
+
+    let mut item = state
+        .store
+        .get_inbasket_item(&item_id)
+        .map_err(|e| match e {
+            StoreError::PatientNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("In Basket item '{}' not found", item_id),
+            )
+        })?;
+
+    let now = Utc::now();
+    let mut staged_proposal: Option<ClinicalProposal> = None;
+
+    let audit_action = match action.as_str() {
+        "acknowledge" => {
+            if item.status == InBasketStatus::Unread {
+                item.status = InBasketStatus::Acknowledged;
+            }
+            if item.acknowledged_by.is_none() {
+                item.acknowledged_by = Some(claims.display_name.clone());
+            }
+            item.updated_at = now;
+            "CLINICIAN_INBASKET_ACKNOWLEDGED"
+        }
+        "reply" => {
+            let reply_body = req
+                .reply_body
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "reply_body must be 2-2000 characters when action is 'reply'".to_string(),
+                    )
+                })?;
+            if !(2..=2000).contains(&reply_body.chars().count()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "reply_body must be 2-2000 characters".to_string(),
+                ));
+            }
+            item.replies.push(InBasketReply {
+                reply_id: format!("rep-{}", short_id()),
+                author_kind: "clinician".to_string(),
+                author_display: claims.display_name.clone(),
+                body: reply_body.to_string(),
+                created_at: now,
+            });
+            if item.status == InBasketStatus::Unread {
+                item.status = InBasketStatus::Acknowledged;
+            }
+            if item.acknowledged_by.is_none() {
+                item.acknowledged_by = Some(claims.display_name.clone());
+            }
+            item.updated_at = now;
+            "CLINICIAN_INBASKET_REPLIED"
+        }
+        "resolve" => {
+            if item.category == InBasketCategory::LabResult
+                && item.priority == InBasketPriority::Stat
+                && item.status == InBasketStatus::Unread
+                && note_trimmed.is_none_or(|n| n.chars().count() < 4)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Critical stat lab result requires acknowledgment or clinical sign-off note before resolving".to_string(),
+                ));
+            }
+            if let Some(n) = note_trimmed {
+                item.replies.push(InBasketReply {
+                    reply_id: format!("rep-{}", short_id()),
+                    author_kind: "clinician".to_string(),
+                    author_display: claims.display_name.clone(),
+                    body: format!("Clinical sign-off note: {}", n),
+                    created_at: now,
+                });
+            }
+            if item.acknowledged_by.is_none() {
+                item.acknowledged_by = Some(claims.display_name.clone());
+            }
+            item.resolved_by = Some(claims.display_name.clone());
+            item.status = InBasketStatus::Resolved;
+            item.updated_at = now;
+            "CLINICIAN_INBASKET_RESOLVED"
+        }
+        "stage_refill" => {
+            if item.category != InBasketCategory::RxRefill {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "stage_refill is only valid on rx_refill In Basket items".to_string(),
+                ));
+            }
+            let cand = item.refill_candidate.clone().ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "rx_refill item is missing refill_candidate payload".to_string(),
+                )
+            })?;
+            let live_raw = state
+                .store
+                .fetch_patient_envelopes(&item.patient_id)
+                .await
+                .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+            let live_snap = authorize_snapshot(
+                &item.patient_id,
+                ActorRole::Clinician {
+                    clinician_id: claims.sub.clone(),
+                    display_name: claims.display_name.clone(),
+                },
+                &PolicyMode::FullClinician,
+                live_raw,
+                &state.lexicon,
+                now,
+            )
+            .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+            let live_chart = compile_chart(&live_snap, &state.lexicon, now);
+            let kind = ProposalKind::PendedDraftOrder(PendedDraftOrderPayload {
+                medication_name: cand.medication_name,
+                rxnorm_code: cand.rxnorm_code,
+                dose_mg: cand.dose_mg,
+                daily_frequency: cand.daily_frequency,
+                sig: cand.sig,
+                fhir_status: "draft".to_string(),
+                transmitted_to_pharmacy: false,
+            });
+            let prop = create_proposal(
+                &item.patient_id,
+                "enc-inbasket-refill",
+                kind,
+                &live_chart,
+                &state.lexicon,
+                now,
+            );
+            state
+                .store
+                .save_proposal(&prop)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            item.staged_proposal_id = Some(prop.proposal_id.clone());
+            if item.status == InBasketStatus::Unread {
+                item.status = InBasketStatus::Acknowledged;
+            }
+            if item.acknowledged_by.is_none() {
+                item.acknowledged_by = Some(claims.display_name.clone());
+            }
+            item.updated_at = now;
+            staged_proposal = Some(prop);
+            "CLINICIAN_INBASKET_REFILL_STAGED"
+        }
+        _ => unreachable!(),
+    };
+
+    let audit_id = state
+        .store
+        .save_inbasket_item(&item, Some(("clinician", &claims.sub, audit_action)), now)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(InBasketActionResponse {
+        item,
+        staged_proposal,
+        audit_id,
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PatientMessagesResponse {
+    pub patient_id: String,
+    pub emergency_disclaimer: String,
+    pub messages: Vec<InBasketItem>,
+}
+
+async fn list_patient_messages_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<PatientMessagesResponse>, (StatusCode, String)> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    let messages = state
+        .store
+        .list_patient_messages(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    Ok(Json(PatientMessagesResponse {
+        patient_id: id,
+        emergency_disclaimer: PATIENT_MSG_EMERGENCY_DISCLAIMER.to_string(),
+        messages,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct SendPatientMessageReq {
+    subject: Option<String>,
+    body: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SendPatientMessageResponse {
+    pub item: InBasketItem,
+    pub red_flag: RedFlagAssessment,
+    pub emergency_disclaimer: String,
+}
+
+async fn send_patient_message_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<SendPatientMessageReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<SendPatientMessageResponse>, (StatusCode, String)> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+
+    let subject = req
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "subject must be 2-140 characters".to_string(),
+            )
+        })?;
+    if !(2..=140).contains(&subject.chars().count()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "subject must be 2-140 characters".to_string(),
+        ));
+    }
+    let body = req
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "body must be 2-2000 characters".to_string(),
+            )
+        })?;
+    if !(2..=2000).contains(&body.chars().count()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "body must be 2-2000 characters".to_string(),
+        ));
+    }
+
+    let now = Utc::now();
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(
+        &id,
+        ActorRole::PatientOwner {
+            patient_id: id.clone(),
+        },
+        &PolicyMode::FullPatientOwner,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let patient_name = if chart.safety_banner.patient_name.trim().is_empty() {
+        id.clone()
+    } else {
+        chart.safety_banner.patient_name
+    };
+
+    let red_flag = detect_patient_red_flags(&format!("{} {}", subject, body));
+    let priority = if red_flag.triggered {
+        InBasketPriority::Stat
+    } else {
+        InBasketPriority::Routine
+    };
+
+    let item = InBasketItem {
+        item_id: format!("ib-msg-{}", short_id()),
+        patient_id: id.clone(),
+        patient_name,
+        category: InBasketCategory::PatientMessage,
+        priority,
+        status: InBasketStatus::Unread,
+        subject: subject.to_string(),
+        body: body.to_string(),
+        created_at: now,
+        updated_at: now,
+        lab_citation: None,
+        refill_candidate: None,
+        red_flag: Some(red_flag.clone()),
+        replies: Vec::new(),
+        acknowledged_by: None,
+        resolved_by: None,
+        staged_proposal_id: None,
+        lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+    };
+
+    state
+        .store
+        .save_inbasket_item(
+            &item,
+            Some(("patient_owner", &id, "PATIENT_INBASKET_MESSAGE_SENT")),
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(SendPatientMessageResponse {
+        item,
+        red_flag,
+        emergency_disclaimer: PATIENT_MSG_EMERGENCY_DISCLAIMER.to_string(),
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct UpdateMedicationStatusReq {
+    status: Option<String>,
+    reason: Option<String>,
+    status_reason_code: Option<String>,
+    hold_resume_date: Option<String>,
+    expected_readset_sha256: Option<String>,
+    acknowledge_withdrawal_risk: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MedicationStatusWriteResponse {
+    pub patient_id: String,
+    pub written_refs: Vec<String>,
+    pub audit_id: String,
+    pub pharmacy_notice: String,
+    pub discontinuation_hazards: Vec<DiscontinuationHazard>,
+    pub chart: CompiledChart,
+    pub safety_report: SafetyReport,
+    pub care_gaps: Vec<CareGapItem>,
+    pub proposals: Vec<ClinicalProposal>,
+}
+
+async fn update_medication_status_handler(
+    State(state): State<AppState>,
+    Path((id, med_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateMedicationStatusReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<MedicationStatusWriteResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+
+    let target_status = req
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "status ('stopped' or 'on-hold') is required".to_string(),
+            )
+        })?
+        .to_ascii_lowercase();
+    if target_status == "active" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Resuming a stopped or held medication must be staged as a new order proposal through the safety write gate".to_string(),
+        ));
+    }
+    if !matches!(target_status.as_str(), "stopped" | "on-hold") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "status must be 'stopped' or 'on-hold'".to_string(),
+        ));
+    }
+
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "reason must be 4-300 characters".to_string(),
+            )
+        })?;
+    if !(4..=300).contains(&reason.chars().count()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "reason must be 4-300 characters".to_string(),
+        ));
+    }
+
+    let status_reason_code = req
+        .status_reason_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref code) = status_reason_code
+        && (!(6..=18).contains(&code.len()) || !code.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "status_reason_code must be 6-18 ASCII digits".to_string(),
+        ));
+    }
+
+    let now = Utc::now();
+    let hold_resume_date = if let Some(hrd) = req
+        .hold_resume_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if hrd.len() != 10 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "hold_resume_date must be YYYY-MM-DD".to_string(),
+            ));
+        }
+        let parsed = NaiveDate::parse_from_str(hrd, "%Y-%m-%d").map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "hold_resume_date must be YYYY-MM-DD".to_string(),
+            )
+        })?;
+        if parsed < now.date_naive() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "hold_resume_date cannot be in the past".to_string(),
+            ));
+        }
+        if target_status == "on-hold" {
+            Some(parsed.format("%Y-%m-%d").to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let pre_snap = authorize_snapshot(
+        &id,
+        ActorRole::Clinician {
+            clinician_id: claims.sub.clone(),
+            display_name: claims.display_name.clone(),
+        },
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let pre_chart = compile_chart(&pre_snap, &state.lexicon, now);
+
+    let hazards = evaluate_discontinuation_hazards(&pre_chart, &med_id, &state.lexicon);
+    if !hazards.is_empty() && !req.acknowledge_withdrawal_risk {
+        let err_body = serde_json::to_string(&json!({
+            "error": "High-risk medication discontinuation hazard requires explicit acknowledgment",
+            "discontinuation_hazards": hazards,
+        }))
+        .unwrap_or_else(|_| {
+            "High-risk medication discontinuation hazard requires explicit acknowledgment"
+                .to_string()
+        });
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, err_body));
+    }
+
+    let outcome = state
+        .store
+        .update_medication_status(
+            &id,
+            &med_id,
+            &target_status,
+            status_reason_code.as_deref(),
+            reason,
+            hold_resume_date.as_deref(),
+            req.expected_readset_sha256.as_deref(),
+            &claims.sub,
+            &claims.display_name,
+            now,
+        )
+        .map_err(|e| match e {
+            MedicationLifecycleError::PatientNotFound(_)
+            | MedicationLifecycleError::MedicationNotFound(_) => {
+                (StatusCode::NOT_FOUND, e.to_string())
+            }
+            MedicationLifecycleError::StaleReadSet(_) => (StatusCode::CONFLICT, e.to_string()),
+            MedicationLifecycleError::InvalidTransition(_) => {
+                (StatusCode::BAD_REQUEST, e.to_string())
+            }
+            MedicationLifecycleError::Backend(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            }
+        })?;
+
+    let (chart, safety_report, care_gaps, proposals) =
+        clinician_post_write_view(&state, &id, &claims).await?;
+
+    Ok(Json(MedicationStatusWriteResponse {
+        patient_id: id,
+        written_refs: vec![outcome.written_ref],
+        audit_id: outcome.audit_id,
+        pharmacy_notice: outcome.pharmacy_notice,
+        discontinuation_hazards: hazards,
+        chart,
+        safety_report,
+        care_gaps,
+        proposals,
+    }))
+}
+
+async fn get_order_sets_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<OrderSetDefinition>>, (StatusCode, String)> {
+    let _claims = require_clinician_jwt(&state, &headers)?;
+    Ok(Json(order_sets_catalog()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ServiceRequestOrderItemReq {
+    category: Option<String>,
+    code: Option<String>,
+    code_system: Option<String>,
+    display: Option<String>,
+    priority: Option<String>,
+    reason_text: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CreateServiceRequestsReq {
+    orders: Vec<ServiceRequestOrderItemReq>,
+    order_set_id: Option<String>,
+    allow_duplicate: bool,
+}
+
+async fn create_service_requests_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<CreateServiceRequestsReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<ClinicalWriteResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+
+    if req.orders.is_empty() || req.orders.len() > 20 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "orders must contain 1 to 20 ServiceRequest items".to_string(),
+        ));
+    }
+
+    let order_set_id = req
+        .order_set_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref os_id) = order_set_id
+        && os_id.chars().count() > 64
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "order_set_id must be at most 64 characters".to_string(),
+        ));
+    }
+
+    let now = Utc::now();
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let pre_snap = authorize_snapshot(
+        &id,
+        ActorRole::Clinician {
+            clinician_id: claims.sub.clone(),
+            display_name: claims.display_name.clone(),
+        },
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let pre_chart = compile_chart(&pre_snap, &state.lexicon, now);
+
+    let mut envelopes = Vec::with_capacity(req.orders.len());
+    let mut written_refs = Vec::with_capacity(req.orders.len());
+    let mut batch_seen: Vec<(Option<String>, String)> = Vec::with_capacity(req.orders.len());
+
+    for item in &req.orders {
+        let category = item
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "category ('laboratory', 'imaging', 'referral', or 'procedure') is required"
+                        .to_string(),
+                )
+            })?
+            .to_ascii_lowercase();
+        if !matches!(
+            category.as_str(),
+            "laboratory" | "imaging" | "referral" | "procedure"
+        ) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "category must be 'laboratory', 'imaging', 'referral', or 'procedure'".to_string(),
+            ));
+        }
+
+        let display = item
+            .display
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "display must be 2-160 characters".to_string(),
+                )
+            })?;
+        if !(2..=160).contains(&display.chars().count()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "display must be 2-160 characters".to_string(),
+            ));
+        }
+
+        let priority = match item
+            .priority
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => "routine".to_string(),
+            Some(p) => {
+                let low = p.to_ascii_lowercase();
+                if matches!(low.as_str(), "routine" | "urgent" | "stat") {
+                    low
+                } else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "priority must be 'routine', 'urgent', or 'stat'".to_string(),
+                    ));
+                }
+            }
+        };
+
+        let code = item
+            .code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref c) = code
+            && c.chars().count() > 40
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "code must be at most 40 characters".to_string(),
+            ));
+        }
+        let code_system = item
+            .code_system
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let reason_text = item
+            .reason_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref rt) = reason_text
+            && rt.chars().count() > 300
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "reason_text must be at most 300 characters".to_string(),
+            ));
+        }
+
+        if !req.allow_duplicate {
+            let dup_existing = pre_chart.service_requests.iter().any(|sr| {
+                sr.status == "active"
+                    && sr.authored_on.is_some_and(|dt| (now - dt).num_days() <= 7)
+                    && ((code.is_some() && sr.code.as_deref() == code.as_deref())
+                        || sr.display.trim().eq_ignore_ascii_case(display))
+            });
+            let dup_batch = batch_seen.iter().any(|(b_code, b_disp)| {
+                (code.is_some() && b_code == &code) || b_disp.eq_ignore_ascii_case(display)
+            });
+            if dup_existing || dup_batch {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Duplicate active order '{}' placed within the last 7 days; pass allow_duplicate=true to override",
+                        display
+                    ),
+                ));
+            }
+        }
+        batch_seen.push((code.clone(), display.to_string()));
+
+        let rid = format!("sr-{}", short_id());
+        let category_display = match category.as_str() {
+            "laboratory" => "Laboratory procedure",
+            "imaging" => "Imaging",
+            "referral" => "Patient referral",
+            _ => "Clinical procedure",
+        };
+        let code_val = if let Some(ref c) = code {
+            let sys = code_system
+                .as_deref()
+                .unwrap_or(if category == "laboratory" {
+                    "http://loinc.org"
+                } else {
+                    "http://snomed.info/sct"
+                });
+            json!({
+                "coding": [{
+                    "system": sys,
+                    "code": c,
+                    "display": display
+                }],
+                "text": display
+            })
+        } else {
+            json!({ "text": display })
+        };
+
+        let mut raw_sr = json!({
+            "resourceType": "ServiceRequest",
+            "id": rid,
+            "status": "active",
+            "intent": "order",
+            "priority": priority,
+            "category": [{
+                "coding": [{
+                    "system": "http://snomed.info/sct",
+                    "code": category,
+                    "display": category_display
+                }],
+                "text": category
+            }],
+            "code": code_val,
+            "subject": { "reference": format!("Patient/{}", id) },
+            "authoredOn": now.to_rfc3339(),
+            "requester": { "display": claims.display_name }
+        });
+        if let Some(ref rt) = reason_text {
+            raw_sr["reasonCode"] = json!([{ "text": rt }]);
+        }
+        if let Some(ref os_id) = order_set_id {
+            raw_sr["extension"] = json!([{
+                "url": "https://nextehr.org/fhir/StructureDefinition/order-set-id",
+                "valueString": os_id
+            }]);
+        }
+
+        let vr = validate_us_core_resource(&raw_sr);
+        if !vr.valid {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("US Core ServiceRequest validation failed: {:?}", vr.issues),
+            ));
+        }
+
+        let env = StoredResourceEnvelope::new(
+            &id,
+            "nextehr-clinician-entry",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            raw_sr,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        written_refs.push(format!("{}/{}#v1", env.resource_type, env.resource_id));
+        envelopes.push(env);
+    }
+
+    let audit_id = state
+        .store
+        .record_clinician_entries(
+            &id,
+            &envelopes,
+            &claims.sub,
+            "CLINICIAN_SERVICE_REQUEST_ORDERED",
+            now,
+        )
+        .map_err(|e| match e {
+            StoreError::PatientNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        })?;
+
+    let (chart, safety_report, care_gaps, proposals) =
+        clinician_post_write_view(&state, &id, &claims).await?;
+
+    Ok(Json(ClinicalWriteResponse {
+        patient_id: id,
+        written_refs,
+        audit_id,
+        chart,
+        safety_report,
+        care_gaps,
+        proposals,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RecordImmunizationReq {
+    vaccine_display: Option<String>,
+    cvx_code: Option<String>,
+    occurrence_date: Option<String>,
+    lot_number: Option<String>,
+}
+
+async fn record_immunization_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<RecordImmunizationReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<ClinicalWriteResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+
+    let vaccine_display = req
+        .vaccine_display
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "vaccine_display must be 2-160 characters".to_string(),
+            )
+        })?;
+    if !(2..=160).contains(&vaccine_display.chars().count()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "vaccine_display must be 2-160 characters".to_string(),
+        ));
+    }
+
+    let cvx_code = req
+        .cvx_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref cvx) = cvx_code
+        && (!(1..=5).contains(&cvx.len()) || !cvx.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "cvx_code must be 1-5 ASCII digits".to_string(),
+        ));
+    }
+
+    let now = Utc::now();
+    let occ_dt = if let Some(od) = req
+        .occurrence_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if od.len() != 10 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "occurrence_date must be YYYY-MM-DD".to_string(),
+            ));
+        }
+        let parsed = NaiveDate::parse_from_str(od, "%Y-%m-%d").map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "occurrence_date must be YYYY-MM-DD".to_string(),
+            )
+        })?;
+        if parsed > now.date_naive() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "occurrence_date cannot be in the future".to_string(),
+            ));
+        }
+        if parsed == now.date_naive() {
+            now
+        } else {
+            parsed
+                .and_hms_opt(12, 0, 0)
+                .expect("valid noon UTC")
+                .and_utc()
+        }
+    } else {
+        now
+    };
+
+    let lot_number = req
+        .lot_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref lot) = lot_number
+        && lot.chars().count() > 40
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "lot_number must be at most 40 characters".to_string(),
+        ));
+    }
+
+    state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+
+    let rid = format!("imm-{}", short_id());
+    let vaccine_code = if let Some(ref cvx) = cvx_code {
+        json!({
+            "coding": [{
+                "system": "http://hl7.org/fhir/sid/cvx",
+                "code": cvx,
+                "display": vaccine_display
+            }],
+            "text": vaccine_display
+        })
+    } else {
+        json!({ "text": vaccine_display })
+    };
+
+    let mut raw_imm = json!({
+        "resourceType": "Immunization",
+        "id": rid,
+        "status": "completed",
+        "primarySource": true,
+        "vaccineCode": vaccine_code,
+        "patient": { "reference": format!("Patient/{}", id) },
+        "occurrenceDateTime": occ_dt.to_rfc3339(),
+        "performer": [{
+            "actor": { "display": claims.display_name }
+        }]
+    });
+    if let Some(ref lot) = lot_number {
+        raw_imm["lotNumber"] = json!(lot);
+    }
+
+    let vr = validate_us_core_resource(&raw_imm);
+    if !vr.valid {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("US Core Immunization validation failed: {:?}", vr.issues),
+        ));
+    }
+
+    let env = StoredResourceEnvelope::new(
+        &id,
+        "nextehr-clinician-entry",
+        TrustTier::ClinicianVerifiedEhr,
+        "v1",
+        now,
+        Some(occ_dt),
+        raw_imm,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let cite = format!("{}/{}#v1", env.resource_type, env.resource_id);
+
+    let audit_id = state
+        .store
+        .record_clinician_entries(
+            &id,
+            &[env],
+            &claims.sub,
+            "CLINICIAN_IMMUNIZATION_RECORDED",
+            now,
+        )
+        .map_err(|e| match e {
+            StoreError::PatientNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        })?;
+
+    let (chart, safety_report, care_gaps, proposals) =
+        clinician_post_write_view(&state, &id, &claims).await?;
+
+    Ok(Json(ClinicalWriteResponse {
+        patient_id: id,
+        written_refs: vec![cite],
+        audit_id,
+        chart,
+        safety_report,
+        care_gaps,
+        proposals,
+    }))
+}
+
+async fn clinical_scores_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ChartQueryParams>,
+    headers: HeaderMap,
+) -> Result<Json<ClinicalScoresResponse>, (StatusCode, String)> {
+    let now = Utc::now();
+    let (actor, policy, _) = resolve_clinician_or_share_policy(&state, &id, &headers).await?;
+    let (raw, compile_time) = if let Some(as_of_s) = q.as_of {
+        let dt = DateTime::parse_from_rfc3339(&as_of_s)
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid as_of timestamp: {}", e),
+                )
+            })?
+            .with_timezone(&Utc);
+        let envs = state
+            .store
+            .fetch_envelopes_as_of(&id, dt)
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        (envs, dt)
+    } else {
+        let envs = state
+            .store
+            .fetch_patient_envelopes(&id)
+            .await
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        (envs, now)
+    };
+
+    let snap = authorize_snapshot(
+        &id,
+        actor.clone(),
+        &policy,
+        raw,
+        &state.lexicon,
+        compile_time,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, compile_time);
+    let scores = compute_clinical_scores(&chart, &state.lexicon);
+
+    let (audit_actor_kind, audit_actor_id) = audit_actor_from_role(&actor);
+    state
+        .store
+        .append_audit_event(
+            &id,
+            audit_actor_kind,
+            &audit_actor_id,
+            "CLINICAL_SCORES_READ",
+            vec![format!("Patient/{}", id)],
+            &chart.safety_readset_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(scores))
+}
+
+async fn coding_preview_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<CodingPreviewResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let now = Utc::now();
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(
+        &id,
+        ActorRole::Clinician {
+            clinician_id: claims.sub.clone(),
+            display_name: claims.display_name.clone(),
+        },
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let safety = evaluate_chart_read_side(&chart, &state.lexicon, now);
+    let proposals = state
+        .store
+        .list_proposals_for_patient(&id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let active_proposals_count = proposals
+        .iter()
+        .filter(|p| is_live_pending(p, now) || p.status == ProposalStatus::Committed)
+        .count();
+    let high_risk_safety_findings = safety
+        .findings
+        .iter()
+        .filter(|f| f.severity == SafetySeverity::Block)
+        .count();
+
+    let preview = compute_coding_preview(&chart, active_proposals_count, high_risk_safety_findings);
+
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "clinician",
+            &claims.sub,
+            "CLINICIAN_CODING_PREVIEW_READ",
+            vec![format!("Patient/{}", id)],
+            &chart.safety_readset_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(preview))
+}
+
+async fn handoff_summary_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    let now = Utc::now();
+    let (actor, policy, restricted) =
+        resolve_clinician_or_share_policy(&state, &id, &headers).await?;
+    let audience = match &actor {
+        ActorRole::Clinician { .. } => HandoffAudience::Clinician,
+        ActorRole::DoctorShareClinician { .. } => HandoffAudience::ClinicianShare,
+        ActorRole::PatientOwner { .. } => HandoffAudience::Patient,
+        ActorRole::ExternalMcpAgent { .. } => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "External MCP token not permitted on handoff-summary endpoint".to_string(),
+            ));
+        }
+    };
+
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let snap = authorize_snapshot(&id, actor.clone(), &policy, raw, &state.lexicon, now)
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let safety = evaluate_chart_read_side(&chart, &state.lexicon, now);
+    let ctx = if !restricted {
+        let props = state
+            .store
+            .list_proposals_for_patient(&id)
+            .unwrap_or_default();
+        care_gap_context(&props, now)
+    } else {
+        CareGapContext::default()
+    };
+    let care_gaps = compute_care_gaps_with_context(&chart, &safety, &state.lexicon, &ctx);
+
+    let block_titles: Vec<String> = safety
+        .findings
+        .iter()
+        .filter(|f| f.severity == SafetySeverity::Block)
+        .map(|f| f.title.clone())
+        .collect();
+    let warn_titles: Vec<String> = safety
+        .findings
+        .iter()
+        .filter(|f| f.severity == SafetySeverity::Warn)
+        .map(|f| f.title.clone())
+        .collect();
+    let gap_titles: Vec<String> = care_gaps.iter().map(|g| g.title.clone()).collect();
+
+    let summary = build_handoff_summary(&chart, audience, &block_titles, &warn_titles, &gap_titles);
+
+    let (audit_actor_kind, audit_actor_id) = audit_actor_from_role(&actor);
+    state
+        .store
+        .append_audit_event(
+            &id,
+            audit_actor_kind,
+            &audit_actor_id,
+            "HANDOFF_AVS_SUMMARY_READ",
+            vec![format!("Patient/{}", id)],
+            &chart.safety_readset_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut resp = Json(summary).into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, private"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::VARY,
+        HeaderValue::from_static("Authorization, x-share-session"),
+    );
+    Ok(resp)
+}
+
+async fn dsi_attributes_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Hti1DsiAttributesResponse>, (StatusCode, String)> {
+    let _user = require_authenticated_user(&state, &headers)?;
+    let attrs = hti1_dsi_attributes(
+        &state.lexicon.manifest(),
+        POLICY_ENGINE_VERSION,
+        state.llm.name(),
+        state.llm.is_baa_eligible(),
+        state.data_class,
+    );
+    Ok(Json(attrs))
 }

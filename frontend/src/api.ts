@@ -4,16 +4,32 @@ import {
   AuditHeadAnchor,
   CareGapsResponse,
   ClinicalProposal,
+  ClinicalScoresResponse,
   ClinicalWriteResponse,
+  CodingPreviewResponse,
   CommitOutcome,
   CompiledChart,
   ConsentGrant,
+  CreateServiceRequestsRequest,
   DemoAccountsInfo,
+  HandoffSummaryResponse,
+  Hti1DsiAttributesResponse,
+  InBasketActionRequest,
+  InBasketActionResponse,
+  InBasketCategory,
+  InBasketItem,
+  InBasketListResponse,
+  InBasketPriority,
+  InBasketStatus,
+  MedicationStatusWriteResponse,
+  OrderSetDefinition,
   PatientListEntry,
+  PatientMessagesResponse,
   PilotDashboardSummary,
   ProposalKind,
   RecordAllergyRequest,
   RecordConditionRequest,
+  RecordImmunizationRequest,
   RecordVitalsRequest,
   RejectProposalResponse,
   RemoteFhirStatus,
@@ -21,6 +37,9 @@ import {
   SafetySimulationRequest,
   SafetySimulationResponse,
   SecurityPosture,
+  SendPatientMessageRequest,
+  SendPatientMessageResponse,
+  UpdateMedicationStatusRequest,
   ValidationResult,
   VerifiedOAuthClient,
   WorklistResponse,
@@ -683,5 +702,189 @@ export const api = {
         ...authHeaders(clinicianJwt),
       },
       body: JSON.stringify({ new_kek_id, new_kek_secret }),
+    }),
+
+  // NextEHR v0.9.0 Modern EHR Suite Endpoints
+  listInBasket: (
+    clinicianJwt: string,
+    params?: { patientId?: string; status?: InBasketStatus },
+    signal?: AbortSignal
+  ) => {
+    const search = new URLSearchParams();
+    if (params?.patientId) search.set("patient_id", params.patientId);
+    if (params?.status) search.set("status", params.status);
+    const qs = search.toString();
+    return jsonReq<InBasketListResponse>(
+      `/api/v1/clinician/inbasket${qs ? `?${qs}` : ""}`,
+      {
+        headers: authHeaders(clinicianJwt),
+        signal,
+      }
+    );
+  },
+
+  createInBasketItem: (
+    body: {
+      patient_id: string;
+      category: InBasketCategory;
+      priority?: InBasketPriority;
+      subject: string;
+      body: string;
+    },
+    clinicianJwt: string
+  ) =>
+    jsonReq<InBasketItem>("/api/v1/clinician/inbasket", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(clinicianJwt),
+      },
+      body: JSON.stringify(body),
+    }),
+
+  actOnInBasketItem: (itemId: string, body: InBasketActionRequest, clinicianJwt: string) =>
+    jsonReq<InBasketActionResponse>(
+      `/api/v1/clinician/inbasket/${encodeURIComponent(itemId)}/action`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  listPatientMessages: (patientId: string, patientJwt: string, signal?: AbortSignal) =>
+    jsonReq<PatientMessagesResponse>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/messages`,
+      {
+        headers: authHeaders(patientJwt),
+        signal,
+      }
+    ),
+
+  sendPatientMessage: (
+    patientId: string,
+    body: SendPatientMessageRequest,
+    patientJwt: string
+  ) =>
+    jsonReq<SendPatientMessageResponse>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(patientJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  updateMedicationStatus: (
+    patientId: string,
+    medId: string,
+    body: UpdateMedicationStatusRequest,
+    clinicianJwt: string
+  ) =>
+    jsonReq<MedicationStatusWriteResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/medications/${encodeURIComponent(medId)}/status`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  getOrderSets: (clinicianJwt: string, signal?: AbortSignal) =>
+    jsonReq<OrderSetDefinition[]>("/api/v1/clinician/order-sets", {
+      headers: authHeaders(clinicianJwt),
+      signal,
+    }),
+
+  createServiceRequests: (
+    patientId: string,
+    body: CreateServiceRequestsRequest,
+    clinicianJwt: string
+  ) =>
+    jsonReq<ClinicalWriteResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/service-requests`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  recordImmunization: (
+    patientId: string,
+    body: RecordImmunizationRequest,
+    clinicianJwt: string
+  ) =>
+    jsonReq<ClinicalWriteResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/immunizations`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  getClinicalScores: (
+    patientId: string,
+    shareSession?: string,
+    asOf?: string,
+    jwt?: string,
+    signal?: AbortSignal
+  ) => {
+    const qs = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
+    const headers = authHeaders(jwt, shareSession);
+    return jsonReq<ClinicalScoresResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/clinical-scores${qs}`,
+      {
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        signal,
+      }
+    );
+  },
+
+  getCodingPreview: (patientId: string, clinicianJwt: string, signal?: AbortSignal) =>
+    jsonReq<CodingPreviewResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/coding-preview`,
+      {
+        headers: authHeaders(clinicianJwt),
+        signal,
+      }
+    ),
+
+  getHandoffSummary: (
+    patientId: string,
+    shareSession?: string,
+    jwt?: string,
+    signal?: AbortSignal
+  ) => {
+    const headers = authHeaders(jwt, shareSession);
+    return jsonReq<HandoffSummaryResponse>(
+      `/api/v1/patients/${encodeURIComponent(patientId)}/handoff-summary`,
+      {
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        signal,
+      }
+    );
+  },
+
+  getDsiAttributes: (jwt: string, signal?: AbortSignal) =>
+    jsonReq<Hti1DsiAttributesResponse>("/api/v1/system/dsi-attributes", {
+      headers: authHeaders(jwt),
+      signal,
     }),
 };

@@ -28,6 +28,15 @@ import {
   WorklistView,
   deriveFollowUps,
 } from "../components/ClinicalWorkflows";
+import {
+  ClinicalScoresAndImmunizationsPanel,
+  CodingAndPriorAuthPanel,
+  HandoffAndAvsDrawer,
+  Hti1DsiDrawer,
+  InBasketView,
+  MedicationReconciliationPanel,
+  OrderSetsAndOrdersView,
+} from "../components/ClinicalSuiteV09";
 import { SafetySimulator } from "../components/SafetySimulator";
 import {
   AmbientExtraction,
@@ -35,15 +44,27 @@ import {
   CardRef,
   CareGapItem,
   ClinicalProposal,
+  ClinicalScoresResponse,
   ClinicalWriteResponse,
+  CodingPreviewResponse,
   CompiledChart,
+  CompiledMedication,
+  CreateServiceRequestsRequest,
   DemoAccountsInfo,
+  HandoffSummaryResponse,
+  Hti1DsiAttributesResponse,
+  InBasketActionRequest,
+  InBasketListResponse,
+  OrderSetDefinition,
+  OrderSetMedCandidate,
   OrganLens,
   PatientListEntry,
   PendedDraftOrderKind,
+  RecordImmunizationRequest,
   RejectProposalResponse,
   RemoteFhirStatus,
   SafetyReport,
+  UpdateMedicationStatusRequest,
   WorklistResponse,
 } from "../types";
 import {
@@ -52,9 +73,11 @@ import {
   AudioLines,
   ChartLine,
   Check,
+  ClipboardCheck,
+  ClipboardList,
   Copy,
   FileText,
-  FlaskConical,
+  Inbox,
   KeyRound,
   LayoutDashboard,
   ListChecks,
@@ -64,6 +87,7 @@ import {
   Pill,
   Plus,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Users,
@@ -73,16 +97,21 @@ import "../styles/workspace.css";
 
 type CanvasView =
   | "worklist"
+  | "inbasket"
   | "overview"
   | "trends"
-  | "notes"
-  | "care_gaps"
   | "medications"
+  | "notes"
+  | "orders_cpoe"
+  | "care_gaps"
   | "simulator"
   | "assistant";
 type PaneTab = "assistant" | "evidence" | "orders";
 type OrdersFilter = "pending" | "history";
 type TrendsMode = "charts" | "flowsheet";
+type NotesSubTab = "visits" | "coding";
+type OrdersSubTab = "smartsets" | "simulator";
+type CareGapsSubTab = "gaps" | "scores";
 
 const VIEW_META: Record<
   CanvasView,
@@ -93,6 +122,12 @@ const VIEW_META: Record<
     eyebrow: "Clinic worklist",
     title: "Today's patients",
     Icon: Users,
+  },
+  inbasket: {
+    label: "In Basket",
+    eyebrow: "Clinic In Basket",
+    title: "Results, renewals & patient messages",
+    Icon: Inbox,
   },
   overview: {
     label: "Overview",
@@ -106,23 +141,29 @@ const VIEW_META: Record<
     title: "Longitudinal labs & vitals",
     Icon: ChartLine,
   },
-  notes: {
-    label: "Notes & visits",
-    eyebrow: "Encounters & notes",
-    title: "Visits and signed notes",
-    Icon: FileText,
-  },
-  care_gaps: {
-    label: "Care gaps",
-    eyebrow: "Deterministic care gaps",
-    title: "What needs attention",
-    Icon: ListChecks,
-  },
   medications: {
     label: "Medications & problems",
-    eyebrow: "Medications & problems",
-    title: "Medication history & problem list",
+    eyebrow: "Medication lifecycle & reconciliation",
+    title: "Medications, reconciliation & problems",
     Icon: Pill,
+  },
+  notes: {
+    label: "Notes & visits",
+    eyebrow: "Encounters, E/M MDM & Prior Auth",
+    title: "Visits, notes & documentation readiness",
+    Icon: FileText,
+  },
+  orders_cpoe: {
+    label: "Orders & SmartSets",
+    eyebrow: "Governed SmartSets & two-phase CPOE",
+    title: "SmartSets, orders & safety simulator",
+    Icon: ClipboardList,
+  },
+  care_gaps: {
+    label: "Care gaps & prevention",
+    eyebrow: "Care gaps, clinical calculators & vaccines",
+    title: "Care gaps, risk calculators & vaccines",
+    Icon: ListChecks,
   },
   simulator: {
     label: "Safety simulator",
@@ -140,20 +181,24 @@ const VIEW_META: Record<
 
 const VIEW_CHORD_HINTS: Partial<Record<CanvasView, string>> = {
   worklist: "G then W",
+  inbasket: "G then I",
   overview: "G then O",
   trends: "G then T",
-  notes: "G then N",
-  care_gaps: "G then C",
   medications: "G then M",
+  notes: "G then N",
+  orders_cpoe: "G then S",
+  care_gaps: "G then C",
 };
 
 const CHORD_KEY_TO_VIEW: Record<string, CanvasView | undefined> = {
   w: "worklist",
+  i: "inbasket",
   o: "overview",
   t: "trends",
-  n: "notes",
-  c: "care_gaps",
   m: "medications",
+  n: "notes",
+  s: "orders_cpoe",
+  c: "care_gaps",
 };
 
 const QUICK_COMMANDS = [
@@ -292,10 +337,40 @@ export function ClinicianPage() {
   const [view, setView] = useState<CanvasView>("overview");
   const [paneTab, setPaneTab] = useState<PaneTab>("assistant");
   const [organLens, setOrganLens] = useState<OrganLens>("all");
+  const [notesSubTab, setNotesSubTab] = useState<NotesSubTab>("visits");
+  const [ordersSubTab, setOrdersSubTab] = useState<OrdersSubTab>("smartsets");
+  const [careGapsSubTab, setCareGapsSubTab] = useState<CareGapsSubTab>("gaps");
+
+  // v0.9.0 In Basket, SmartSets, Medication Lifecycle, Clinical Scores, Coding, Handoff/AVS & HTI-1 DSI
+  const [inBasket, setInBasket] = useState<InBasketListResponse | null>(null);
+  const [inBasketLoading, setInBasketLoading] = useState(false);
+  const [inBasketErr, setInBasketErr] = useState<string | null>(null);
+  const [orderSets, setOrderSets] = useState<OrderSetDefinition[]>([]);
+  const [orderSetsLoading, setOrderSetsLoading] = useState(false);
+  const [medLifecycleTarget, setMedLifecycleTarget] = useState<{
+    medResourceId: string;
+    medicationName: string;
+    action: "stopped" | "on-hold";
+  } | null>(null);
+  const [clinicalScores, setClinicalScores] = useState<ClinicalScoresResponse | null>(null);
+  const [scoresLoading, setScoresLoading] = useState(false);
+  const [scoresErr, setScoresErr] = useState<string | null>(null);
+  const [codingPreview, setCodingPreview] = useState<CodingPreviewResponse | null>(null);
+  const [codingLoading, setCodingLoading] = useState(false);
+  const [codingErr, setCodingErr] = useState<string | null>(null);
+  const [showHandoffDrawer, setShowHandoffDrawer] = useState(false);
+  const [handoffSummary, setHandoffSummary] = useState<HandoffSummaryResponse | null>(null);
+  const [handoffLoading, setHandoffLoading] = useState(false);
+  const [handoffErr, setHandoffErr] = useState<string | null>(null);
+  const [showDsiDrawer, setShowDsiDrawer] = useState(false);
+  const [dsiAttributes, setDsiAttributes] = useState<Hti1DsiAttributesResponse | null>(null);
+  const [dsiLoading, setDsiLoading] = useState(false);
+  const [dsiErr, setDsiErr] = useState<string | null>(null);
 
   const queryAbortRef = useRef<AbortController | null>(null);
   const ambientAbortRef = useRef<AbortController | null>(null);
   const worklistAbortRef = useRef<AbortController | null>(null);
+  const inBasketAbortRef = useRef<AbortController | null>(null);
   const writeBannerTimerRef = useRef<number | null>(null);
   const requestGenRef = useRef(0);
   const provenanceGenRef = useRef(0);
@@ -309,6 +384,7 @@ export function ClinicianPage() {
   const activeShareSession = shareId ? shareSession : undefined;
   const isShare = Boolean(shareId);
   const replayMode = Boolean(activeAsOf);
+  const readOnlyMode = isShare || replayMode;
   const isAuthedWorkspace = isShare ? Boolean(activeShareSession) : Boolean(clinicianJwt);
 
   // Latest assistant turn drives materialized cards & Evidence citations per §5.2
@@ -317,21 +393,32 @@ export function ClinicianPage() {
   const lastQuery = latestTurn?.query ?? "";
   const visibleCards: CardRef[] = workspace?.cards ?? [];
 
-  const viewIds: CanvasView[] = useMemo(
-    () =>
-      isShare
-        ? ["overview", "trends", "notes", "care_gaps", "medications"]
-        : [
-            "worklist",
-            "overview",
-            "trends",
-            "notes",
-            "care_gaps",
-            "medications",
-            "simulator",
-            ...(visibleCards.length > 0 ? (["assistant"] as CanvasView[]) : []),
-          ],
+  const clinicViewIds: CanvasView[] = useMemo(
+    () => (isShare ? [] : ["worklist", "inbasket"]),
+    [isShare]
+  );
+
+  const chartViewIds: CanvasView[] = useMemo(
+    () => [
+      "overview",
+      "trends",
+      "medications",
+      "notes",
+      "orders_cpoe",
+      "care_gaps",
+      ...(!isShare && visibleCards.length > 0 ? (["assistant"] as CanvasView[]) : []),
+    ],
     [isShare, visibleCards.length]
+  );
+
+  const railViewIds: CanvasView[] = useMemo(
+    () => [...clinicViewIds, ...chartViewIds],
+    [clinicViewIds, chartViewIds]
+  );
+
+  const viewIds: CanvasView[] = useMemo(
+    () => (isShare ? railViewIds : [...railViewIds, "simulator"]),
+    [isShare, railViewIds]
   );
 
   function clearWriteBannerTimer() {
@@ -356,6 +443,7 @@ export function ClinicianPage() {
       queryAbortRef.current?.abort();
       ambientAbortRef.current?.abort();
       worklistAbortRef.current?.abort();
+      inBasketAbortRef.current?.abort();
     };
   }, []);
 
@@ -408,6 +496,7 @@ export function ClinicianPage() {
     queryAbortRef.current?.abort();
     ambientAbortRef.current?.abort();
     worklistAbortRef.current?.abort();
+    inBasketAbortRef.current?.abort();
     clearWriteBannerTimer();
     setWriteBanner(null);
     setShareSession(undefined);
@@ -416,6 +505,26 @@ export function ClinicianPage() {
     setWorklist(null);
     setWorklistErr(null);
     setWorklistLoading(false);
+    setInBasket(null);
+    setInBasketErr(null);
+    setInBasketLoading(false);
+    setOrderSets([]);
+    setOrderSetsLoading(false);
+    setMedLifecycleTarget(null);
+    setClinicalScores(null);
+    setScoresErr(null);
+    setScoresLoading(false);
+    setCodingPreview(null);
+    setCodingErr(null);
+    setCodingLoading(false);
+    setShowHandoffDrawer(false);
+    setHandoffSummary(null);
+    setHandoffErr(null);
+    setHandoffLoading(false);
+    setShowDsiDrawer(false);
+    setDsiAttributes(null);
+    setDsiErr(null);
+    setDsiLoading(false);
     setCareGaps(null);
     setCareGapsErr(null);
     setCareGapsLoading(false);
@@ -439,6 +548,9 @@ export function ClinicianPage() {
     setAsOfInput("");
     setAsOfOpen(false);
     setView("overview");
+    setNotesSubTab("visits");
+    setOrdersSubTab("smartsets");
+    setCareGapsSubTab("gaps");
     setPaneTab(shareId ? "evidence" : "assistant");
     setOrganLens("all");
   }, [shareId]);
@@ -503,6 +615,242 @@ export function ClinicianPage() {
       worklistAbortRef.current?.abort();
     };
   }, [shareId, clinicianJwt, sessionVerified, view]);
+
+  function refreshInBasket(jwtOverride?: string) {
+    const tok = jwtOverride ?? clinicianJwt;
+    if (shareId || !tok || !sessionVerified) return;
+    inBasketAbortRef.current?.abort();
+    const controller = new AbortController();
+    inBasketAbortRef.current = controller;
+    setInBasketLoading(true);
+    setInBasketErr(null);
+    api
+      .listInBasket(tok, undefined, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setInBasket(res);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof ApiError && err.status === 401) {
+          handleLogout();
+          return;
+        }
+        setInBasketErr(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setInBasketLoading(false);
+        }
+      });
+  }
+
+  // Populate In Basket unread badge on session verification & refresh when opening In Basket view
+  useEffect(() => {
+    if (shareId || !clinicianJwt || !sessionVerified) return;
+    refreshInBasket(clinicianJwt);
+    return () => {
+      inBasketAbortRef.current?.abort();
+    };
+  }, [shareId, clinicianJwt, sessionVerified]);
+
+  useEffect(() => {
+    if (shareId || !clinicianJwt || !sessionVerified || view !== "inbasket") return;
+    refreshInBasket(clinicianJwt);
+  }, [view]);
+
+  // Load governed SmartSets catalog once clinician session is verified
+  useEffect(() => {
+    if (shareId || !clinicianJwt || !sessionVerified) {
+      setOrderSets([]);
+      setOrderSetsLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setOrderSetsLoading(true);
+    api
+      .getOrderSets(clinicianJwt, controller.signal)
+      .then((sets) => {
+        if (controller.signal.aborted) return;
+        setOrderSets(sets);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof ApiError && err.status === 401) {
+          handleLogout();
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setOrderSetsLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [shareId, clinicianJwt, sessionVerified]);
+
+  // Load clinical scores & immunization advisories when Calculators & vaccines sub-tab is active (works in Clinician, Replay & Share)
+  useEffect(() => {
+    if (view !== "care_gaps" || careGapsSubTab !== "scores") return;
+    if (shareId) {
+      if (!activeShareSession) return;
+    } else if (!clinicianJwt || !sessionVerified) {
+      return;
+    }
+    const controller = new AbortController();
+    setScoresLoading(true);
+    setScoresErr(null);
+    api
+      .getClinicalScores(
+        patientId,
+        activeShareSession,
+        activeAsOf,
+        shareId ? undefined : clinicianJwt,
+        controller.signal
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setClinicalScores(res);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof ApiError && err.status === 401) {
+          if (shareId) setShareSession(undefined);
+          else handleLogout();
+          return;
+        }
+        setScoresErr(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setScoresLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [
+    view,
+    careGapsSubTab,
+    patientId,
+    shareId,
+    activeShareSession,
+    activeAsOf,
+    clinicianJwt,
+    sessionVerified,
+    chart?.safety_readset_sha256,
+    chart?.immunizations?.length,
+  ]);
+
+  // Load E/M MDM coding & Prior Auth preview when E/M MDM & Prior Auth sub-tab is active (Clinician JWT only — never Share)
+  useEffect(() => {
+    if (shareId || !clinicianJwt || !sessionVerified) return;
+    if (view !== "notes" || notesSubTab !== "coding") return;
+    const controller = new AbortController();
+    setCodingLoading(true);
+    setCodingErr(null);
+    api
+      .getCodingPreview(patientId, clinicianJwt, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setCodingPreview(res);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof ApiError && err.status === 401) {
+          handleLogout();
+          return;
+        }
+        setCodingErr(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setCodingLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [
+    view,
+    notesSubTab,
+    patientId,
+    shareId,
+    clinicianJwt,
+    sessionVerified,
+    chart?.safety_readset_sha256,
+    proposals.length,
+  ]);
+
+  // Load Audience-bound I-PASS Handoff & Patient AVS when HandoffAndAvsDrawer opens (Clinician + Share)
+  useEffect(() => {
+    if (!showHandoffDrawer) return;
+    if (shareId) {
+      if (!activeShareSession) return;
+    } else if (!clinicianJwt || !sessionVerified) {
+      return;
+    }
+    const controller = new AbortController();
+    setHandoffLoading(true);
+    setHandoffErr(null);
+    api
+      .getHandoffSummary(
+        patientId,
+        activeShareSession,
+        shareId ? undefined : clinicianJwt,
+        controller.signal
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setHandoffSummary(res);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof ApiError && err.status === 401) {
+          if (shareId) setShareSession(undefined);
+          else handleLogout();
+          return;
+        }
+        setHandoffErr(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setHandoffLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [
+    showHandoffDrawer,
+    patientId,
+    shareId,
+    activeShareSession,
+    clinicianJwt,
+    sessionVerified,
+    chart?.safety_readset_sha256,
+  ]);
+
+  // Load ONC HTI-1 §170.315(b)(11) DSI Source Attributes when Hti1DsiDrawer opens (Clinician JWT only)
+  useEffect(() => {
+    if (shareId || !showDsiDrawer || !clinicianJwt || !sessionVerified) return;
+    const controller = new AbortController();
+    setDsiLoading(true);
+    setDsiErr(null);
+    api
+      .getDsiAttributes(clinicianJwt, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setDsiAttributes(res);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof ApiError && err.status === 401) {
+          handleLogout();
+          return;
+        }
+        setDsiErr(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setDsiLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [showDsiDrawer, shareId, clinicianJwt, sessionVerified]);
 
   async function loadChart(
     pid: string,
@@ -591,14 +939,14 @@ export function ClinicianPage() {
     viewIds,
     paletteOpen,
     quickRecordOpen: quickRecord !== null,
-    drawerOpen: showAmbient || showDevDrawer,
+    drawerOpen: showAmbient || showDevDrawer || showHandoffDrawer || showDsiDrawer,
   });
   shortcutStateRef.current = {
     isAuthedWorkspace,
     viewIds,
     paletteOpen,
     quickRecordOpen: quickRecord !== null,
-    drawerOpen: showAmbient || showDevDrawer,
+    drawerOpen: showAmbient || showDevDrawer || showHandoffDrawer || showDsiDrawer,
   };
 
   useEffect(() => {
@@ -640,16 +988,24 @@ export function ClinicianPage() {
 
   // Escape closes any open drawer (only when neither CommandPalette nor QuickRecordModal is open)
   useEffect(() => {
-    if ((!showAmbient && !showDevDrawer) || paletteOpen || quickRecord !== null) return;
+    if (
+      (!showAmbient && !showDevDrawer && !showHandoffDrawer && !showDsiDrawer) ||
+      paletteOpen ||
+      quickRecord !== null
+    ) {
+      return;
+    }
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") {
         setShowAmbient(false);
         setShowDevDrawer(false);
+        setShowHandoffDrawer(false);
+        setShowDsiDrawer(false);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showAmbient, showDevDrawer, paletteOpen, quickRecord]);
+  }, [showAmbient, showDevDrawer, showHandoffDrawer, showDsiDrawer, paletteOpen, quickRecord]);
 
   async function handleClinicianSignIn(e: React.FormEvent) {
     e.preventDefault();
@@ -675,6 +1031,7 @@ export function ClinicianPage() {
     queryAbortRef.current?.abort();
     ambientAbortRef.current?.abort();
     worklistAbortRef.current?.abort();
+    inBasketAbortRef.current?.abort();
     clearWriteBannerTimer();
     setWriteBanner(null);
     sessionStorage.removeItem("nextehr_clinician_jwt");
@@ -687,6 +1044,26 @@ export function ClinicianPage() {
     setWorklist(null);
     setWorklistErr(null);
     setWorklistLoading(false);
+    setInBasket(null);
+    setInBasketErr(null);
+    setInBasketLoading(false);
+    setOrderSets([]);
+    setOrderSetsLoading(false);
+    setMedLifecycleTarget(null);
+    setClinicalScores(null);
+    setScoresErr(null);
+    setScoresLoading(false);
+    setCodingPreview(null);
+    setCodingErr(null);
+    setCodingLoading(false);
+    setShowHandoffDrawer(false);
+    setHandoffSummary(null);
+    setHandoffErr(null);
+    setHandoffLoading(false);
+    setShowDsiDrawer(false);
+    setDsiAttributes(null);
+    setDsiErr(null);
+    setDsiLoading(false);
     setCareGaps(null);
     setCareGapsErr(null);
     setCareGapsLoading(false);
@@ -713,6 +1090,9 @@ export function ClinicianPage() {
     setAsOfInput("");
     setAsOfOpen(false);
     setView("overview");
+    setNotesSubTab("visits");
+    setOrdersSubTab("smartsets");
+    setCareGapsSubTab("gaps");
     setPaneTab("assistant");
     setOrganLens("all");
   }
@@ -741,6 +1121,14 @@ export function ClinicianPage() {
     setSafetyReport(null);
     setCareGaps(null);
     setCareGapsErr(null);
+    setClinicalScores(null);
+    setScoresErr(null);
+    setScoresLoading(false);
+    setShowHandoffDrawer(false);
+    setHandoffSummary(null);
+    setHandoffErr(null);
+    setHandoffLoading(false);
+    setMedLifecycleTarget(null);
     setProposals([]);
     setPaletteOpen(false);
     setQuickRecord(null);
@@ -748,6 +1136,9 @@ export function ClinicianPage() {
     setProvenanceTitle("");
     setActiveCiteRef(null);
     setView("overview");
+    setNotesSubTab("visits");
+    setOrdersSubTab("smartsets");
+    setCareGapsSubTab("gaps");
     setPaneTab("evidence");
   }
 
@@ -919,7 +1310,7 @@ export function ClinicianPage() {
   }
 
   function handleCareGapAction(gap: CareGapItem) {
-    if (isShare || replayMode) return;
+    if (readOnlyMode) return;
     switch (gap.action_kind) {
       case "record_vitals":
         setQuickRecord("vitals");
@@ -934,11 +1325,254 @@ export function ClinicianPage() {
         setView("medications");
         break;
       case "simulate":
-        setView("simulator");
+        setOrdersSubTab("simulator");
+        setView("orders_cpoe");
         break;
       case "draft_note":
+        setNotesSubTab("visits");
         setView("notes");
         break;
+      case "immunize":
+        setCareGapsSubTab("scores");
+        setView("care_gaps");
+        break;
+    }
+  }
+
+  async function handleInBasketAction(itemId: string, req: InBasketActionRequest): Promise<void> {
+    if (readOnlyMode || !clinicianJwt) {
+      throw new Error("In Basket actions require a live clinician session.");
+    }
+    setChartErr(null);
+    try {
+      const res = await api.actOnInBasketItem(itemId, req, clinicianJwt);
+      setInBasket((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((it) => (it.item_id === res.item.item_id ? res.item : it)),
+            }
+          : prev
+      );
+      refreshInBasket(clinicianJwt);
+
+      if (res.staged_proposal) {
+        const prop = res.staged_proposal;
+        const medLabel =
+          prop.kind.kind === "pended_draft_order" ? prop.kind.medication_name : "Renewal order";
+        if (res.item.patient_id === patientIdRef.current) {
+          setProposals((prev) => mergeProposals([prop], prev));
+          setPaneTab("orders");
+          setOrdersFilter("pending");
+          showWriteBanner(`Renewal staged to Orders safety gate · ${medLabel}`);
+        } else {
+          handlePatientSelect(res.item.patient_id, {
+            initialView: "overview",
+            initialPane: "orders",
+            banner: `Switched to ${res.item.patient_name} · ${medLabel} staged in Orders for safety review`,
+          });
+        }
+        if (worklist !== null || view === "worklist") {
+          refreshWorklist();
+        }
+      } else if (req.action === "reply") {
+        showWriteBanner(`Reply sent to ${res.item.patient_name}`);
+      } else if (req.action === "resolve") {
+        showWriteBanner(`In Basket item resolved · ${res.item.subject}`);
+      } else if (req.action === "acknowledge") {
+        showWriteBanner(`Acknowledged · ${res.item.subject}`);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+      }
+      throw err;
+    }
+  }
+
+  async function handleUpdateMedicationStatus(
+    medResourceId: string,
+    req: UpdateMedicationStatusRequest
+  ): Promise<void> {
+    if (readOnlyMode || !clinicianJwt) {
+      throw new Error("Medication lifecycle updates require a live clinician session.");
+    }
+    try {
+      const res = await api.updateMedicationStatus(
+        patientId,
+        medResourceId,
+        {
+          ...req,
+          expected_readset_sha256:
+            req.expected_readset_sha256 ?? chart?.safety_readset_sha256 ?? null,
+        },
+        clinicianJwt
+      );
+      setChart(res.chart);
+      setSafetyReport(res.safety_report);
+      setCareGaps(res.care_gaps);
+      setProposals(res.proposals);
+      setCareGapsErr(null);
+      setChartErr(null);
+      setMedLifecycleTarget(null);
+      showWriteBanner(
+        `Medication ${req.status === "on-hold" ? "placed on hold" : "discontinued"} · ${res.pharmacy_notice}`
+      );
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
+      }
+      api
+        .listPatients(clinicianJwt)
+        .then(setPatients)
+        .catch(() => null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+      }
+      throw err;
+    }
+  }
+
+  async function handleStageResumeMedication(med: CompiledMedication): Promise<void> {
+    if (readOnlyMode || !clinicianJwt) {
+      throw new Error("Staging orders requires a live clinician session.");
+    }
+    setChartErr(null);
+    try {
+      const activeEncId = chart?.encounters[0]?.id;
+      const prop = await api.createProposal(
+        patientId,
+        {
+          kind: "pended_draft_order",
+          medication_name: med.medication_name,
+          rxnorm_code: med.rxnorm_code ?? null,
+          dose_mg: med.dose_mg ?? null,
+          daily_frequency: med.daily_frequency ?? null,
+          sig: med.sig_text,
+          fhir_status: "draft",
+          transmitted_to_pharmacy: false,
+        },
+        clinicianJwt,
+        activeEncId
+      );
+      setProposals((prev) => mergeProposals([prop], prev));
+      setPaneTab("orders");
+      setOrdersFilter("pending");
+      showWriteBanner(`Re-order staged to Orders safety gate · ${med.medication_name}`);
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+      }
+      throw err;
+    }
+  }
+
+  async function handleSubmitServiceRequests(req: CreateServiceRequestsRequest): Promise<void> {
+    if (readOnlyMode || !clinicianJwt) {
+      throw new Error("Ordering ServiceRequests requires a live clinician session.");
+    }
+    try {
+      const res = await api.createServiceRequests(patientId, req, clinicianJwt);
+      setChart(res.chart);
+      setSafetyReport(res.safety_report);
+      setCareGaps(res.care_gaps);
+      setProposals(res.proposals);
+      setCareGapsErr(null);
+      setChartErr(null);
+      const n = res.written_refs.length;
+      showWriteBanner(`Ordered ${n} non-medication service request${n === 1 ? "" : "s"}`);
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
+      }
+      api
+        .listPatients(clinicianJwt)
+        .then(setPatients)
+        .catch(() => null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+      }
+      throw err;
+    }
+  }
+
+  async function handleStageSmartSetMed(
+    cand: OrderSetMedCandidate,
+    orderSetTitle: string
+  ): Promise<void> {
+    if (readOnlyMode || !clinicianJwt) {
+      throw new Error("Staging medication candidates requires a live clinician session.");
+    }
+    setChartErr(null);
+    try {
+      const activeEncId = chart?.encounters[0]?.id;
+      const prop = await api.createProposal(
+        patientId,
+        {
+          kind: "pended_draft_order",
+          medication_name: cand.medication_name,
+          rxnorm_code: cand.rxnorm_code,
+          dose_mg: cand.dose_mg,
+          daily_frequency: cand.daily_frequency,
+          sig: cand.sig,
+          fhir_status: "draft",
+          transmitted_to_pharmacy: false,
+        },
+        clinicianJwt,
+        activeEncId
+      );
+      setProposals((prev) => mergeProposals([prop], prev));
+      setPaneTab("orders");
+      setOrdersFilter("pending");
+      showWriteBanner(`Staged from ${orderSetTitle} to Orders safety gate · ${cand.medication_name}`);
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+      }
+      throw err;
+    }
+  }
+
+  function handleSimulateSmartSetMed(cand: OrderSetMedCandidate) {
+    if (isShare) return;
+    setOrdersSubTab("simulator");
+    setView("orders_cpoe");
+    showWriteBanner(
+      `Safety Simulator ready — evaluate ${cand.medication_name} (${cand.dose_mg} mg, RxNorm ${cand.rxnorm_code})`
+    );
+  }
+
+  async function handleRecordImmunization(req: RecordImmunizationRequest): Promise<void> {
+    if (readOnlyMode || !clinicianJwt) {
+      throw new Error("Recording immunizations requires a live clinician session.");
+    }
+    try {
+      const res = await api.recordImmunization(patientId, req, clinicianJwt);
+      setChart(res.chart);
+      setSafetyReport(res.safety_report);
+      setCareGaps(res.care_gaps);
+      setProposals(res.proposals);
+      setCareGapsErr(null);
+      setChartErr(null);
+      showWriteBanner(`Immunization recorded · ${req.vaccine_display}`);
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
+      }
+      api
+        .listPatients(clinicianJwt)
+        .then(setPatients)
+        .catch(() => null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+      }
+      throw err;
     }
   }
 
@@ -1093,9 +1727,14 @@ export function ClinicianPage() {
     setProvenanceTitle("");
   }
 
-  function handlePatientSelect(newPid: string) {
+  function handlePatientSelect(
+    newPid: string,
+    opts?: { initialView?: CanvasView; initialPane?: PaneTab; banner?: string }
+  ) {
     if (newPid === patientId) {
-      setView("overview");
+      setView(opts?.initialView ?? "overview");
+      if (opts?.initialPane) setPaneTab(opts.initialPane);
+      if (opts?.banner) showWriteBanner(opts.banner);
       return;
     }
     requestGenRef.current += 1;
@@ -1109,6 +1748,17 @@ export function ClinicianPage() {
     setPatientId(newPid);
     setCareGaps(null);
     setCareGapsErr(null);
+    setMedLifecycleTarget(null);
+    setClinicalScores(null);
+    setScoresErr(null);
+    setScoresLoading(false);
+    setCodingPreview(null);
+    setCodingErr(null);
+    setCodingLoading(false);
+    setShowHandoffDrawer(false);
+    setHandoffSummary(null);
+    setHandoffErr(null);
+    setHandoffLoading(false);
     setThread([]);
     setPendingQuery("");
     setQueryErr(null);
@@ -1125,9 +1775,12 @@ export function ClinicianPage() {
     setActiveAsOf(undefined);
     setAsOfInput("");
     setAsOfOpen(false);
-    setView("overview");
-    setPaneTab("assistant");
+    setView(opts?.initialView ?? "overview");
+    setPaneTab(opts?.initialPane ?? "assistant");
     setOrganLens("all");
+    if (opts?.banner) {
+      showWriteBanner(opts.banner);
+    }
   }
 
   async function stageSimulatedOrder(kind: PendedDraftOrderKind): Promise<ClinicalProposal> {
@@ -1226,19 +1879,97 @@ export function ClinicianPage() {
       }
     }
 
-    for (const id of viewIds) {
+    for (const id of railViewIds) {
       const meta = VIEW_META[id];
       items.push({
         id: `view-${id}`,
         group: "Views",
-        label: meta.label,
+        label: id === "inbasket" ? "Go to In Basket" : meta.label,
         hint: VIEW_CHORD_HINTS[id],
-        keywords: `${meta.eyebrow} ${meta.title}`,
+        keywords: `${meta.label} ${meta.eyebrow} ${meta.title}`,
         run: () => setView(id),
       });
     }
 
+    items.push(
+      {
+        id: "act-open-calculators",
+        group: "Views",
+        label: "Open Clinical Risk Calculators & Vaccines",
+        hint: "G then C",
+        keywords: "cha2ds2 vasc has-bled kdigo ckd egfr crcl hfref gdmt immunizations vaccines",
+        run: () => {
+          setCareGapsSubTab("scores");
+          setView("care_gaps");
+        },
+      },
+      {
+        id: "act-open-handoff-avs",
+        group: "Actions",
+        label: "Open I-PASS Handoff & Patient AVS",
+        keywords: "handoff ipass after visit summary avs discharge instructions",
+        run: () => setShowHandoffDrawer(true),
+      }
+    );
+
     if (!isShare) {
+      items.push(
+        {
+          id: "act-open-smartsets",
+          group: "Views",
+          label: "Open SmartSets & Non-Med Orders",
+          hint: "G then S",
+          keywords: "smartsets order sets service request cpoe labs imaging referral",
+          run: () => {
+            setOrdersSubTab("smartsets");
+            setView("orders_cpoe");
+          },
+        },
+        {
+          id: "act-open-simulator",
+          group: "Views",
+          label: "Open Safety Simulator",
+          keywords: "simulate medication safety check pre-draft",
+          run: () => {
+            setOrdersSubTab("simulator");
+            setView("orders_cpoe");
+          },
+        },
+        {
+          id: "act-open-med-reconcile",
+          group: "Views",
+          label: "Open Medication Reconciliation",
+          hint: "G then M",
+          keywords: "reconcile discontinue hold stopped medication lifecycle",
+          run: () => {
+            setView("medications");
+            window.requestAnimationFrame(() =>
+              document
+                .getElementById("cockpit-med-reconcile")
+                ?.scrollIntoView({ behavior: "smooth", block: "start" })
+            );
+          },
+        },
+        {
+          id: "act-open-coding-preview",
+          group: "Views",
+          label: "Open E/M Coding & Prior Auth Preview",
+          hint: "G then N",
+          keywords: "mdm 99213 99214 99215 g2211 icd-10 icd10 prior authorization coding",
+          run: () => {
+            setNotesSubTab("coding");
+            setView("notes");
+          },
+        },
+        {
+          id: "act-open-hti1-dsi",
+          group: "Actions",
+          label: "Inspect ONC HTI-1 DSI Source Attributes",
+          keywords: "hti-1 hti1 170.315(b)(11) dsi faves transparency governance",
+          run: () => setShowDsiDrawer(true),
+        }
+      );
+
       if (!replayMode) {
         items.push(
           {
@@ -1267,7 +1998,10 @@ export function ClinicianPage() {
             group: "Actions",
             label: "Write visit note",
             keywords: "soap note encounter progress document",
-            run: () => setView("notes"),
+            run: () => {
+              setNotesSubTab("visits");
+              setView("notes");
+            },
           },
           {
             id: "act-order-labs",
@@ -1324,7 +2058,17 @@ export function ClinicianPage() {
     }
 
     return items;
-  }, [isShare, replayMode, patients, worklist, viewIds, trendsMode, patientId, clinicianJwt, activeAsOf]);
+  }, [
+    isShare,
+    replayMode,
+    patients,
+    worklist,
+    railViewIds,
+    trendsMode,
+    patientId,
+    clinicianJwt,
+    activeAsOf,
+  ]);
 
   /* ───────────── pre-auth screens ───────────── */
 
@@ -1448,6 +2192,16 @@ export function ClinicianPage() {
   const watchGapCount = careGaps ? careGaps.filter((g) => g.priority === "watch").length : 0;
   const attentionGapCount = criticalGapCount + watchGapCount;
   const documentCount = chart ? chart.documents.length : 0;
+  const inBasketUnreadCount = inBasket?.counts.unread ?? 0;
+  const inBasketStatUnread = (inBasket?.counts.stat_unread ?? 0) > 0;
+  const activeOrdersCount =
+    chart?.service_requests?.filter((sr) => sr.status === "active").length ?? 0;
+  const effectiveNotesSubTab: NotesSubTab = isShare ? "visits" : notesSubTab;
+  const effectiveOrdersSubTab: OrdersSubTab = isShare
+    ? "smartsets"
+    : activeView === "simulator"
+      ? "simulator"
+      : ordersSubTab;
 
   const clinicianMcpConfigJson = clinicianJwt
     ? JSON.stringify(
@@ -1812,42 +2566,88 @@ export function ClinicianPage() {
             </>
           )}
 
-          <nav className="ws-nav" aria-label="Canvas views">
-            {viewIds.map((id) => {
-              const meta = VIEW_META[id];
-              const Icon = meta.Icon;
-              const isActive = activeView === id;
-              let count: number | undefined;
-              let isCritCount = false;
-              if (id === "assistant") {
-                count = visibleCards.length;
-              } else if (id === "care_gaps" && attentionGapCount > 0) {
-                count = attentionGapCount;
-                isCritCount = criticalGapCount > 0;
-              } else if (id === "notes" && documentCount > 0) {
-                count = documentCount;
-              }
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  className={`ws-nav-item${isActive ? " is-active" : ""}`}
-                  aria-current={isActive ? "page" : undefined}
-                  title={meta.label}
-                  aria-label={meta.label}
-                  onClick={() => setView(id)}
-                >
-                  <Icon size={16} aria-hidden="true" />
-                  <span className="ws-nav-label">{meta.label}</span>
-                  {count != null && (
-                    <span className={`ws-nav-count${isCritCount ? " is-critical" : ""}`}>
-                      {count}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+          {clinicViewIds.length > 0 && (
+            <div className="ws-rail-nav-group">
+              <span className="eyebrow">Clinic</span>
+              <nav className="ws-nav" aria-label="Clinic views">
+                {clinicViewIds.map((id) => {
+                  const meta = VIEW_META[id];
+                  const Icon = meta.Icon;
+                  const isActive = activeView === id;
+                  const showBadge = id === "inbasket" && inBasketUnreadCount > 0;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`ws-nav-item${isActive ? " is-active" : ""}`}
+                      aria-current={isActive ? "page" : undefined}
+                      title={meta.label}
+                      aria-label={meta.label}
+                      onClick={() => setView(id)}
+                    >
+                      <Icon size={16} aria-hidden="true" />
+                      <span className="ws-nav-label">{meta.label}</span>
+                      {showBadge && (
+                        <span
+                          className={`ws-nav-count is-badge${inBasketStatUnread ? " is-critical" : ""}`}
+                          title={
+                            inBasketStatUnread
+                              ? `${inBasketUnreadCount} unread (stat attention)`
+                              : `${inBasketUnreadCount} unread`
+                          }
+                        >
+                          {inBasketUnreadCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
+          )}
+
+          <div className="ws-rail-nav-group">
+            <span className="eyebrow">Chart</span>
+            <nav className="ws-nav" aria-label="Chart views">
+              {chartViewIds.map((id) => {
+                const meta = VIEW_META[id];
+                const Icon = meta.Icon;
+                const isActive =
+                  activeView === id || (id === "orders_cpoe" && activeView === "simulator");
+                let count: number | undefined;
+                let isCritCount = false;
+                if (id === "assistant") {
+                  count = visibleCards.length;
+                } else if (id === "care_gaps" && attentionGapCount > 0) {
+                  count = attentionGapCount;
+                  isCritCount = criticalGapCount > 0;
+                } else if (id === "notes" && documentCount > 0) {
+                  count = documentCount;
+                } else if (id === "orders_cpoe" && activeOrdersCount > 0) {
+                  count = activeOrdersCount;
+                }
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`ws-nav-item${isActive ? " is-active" : ""}`}
+                    aria-current={isActive ? "page" : undefined}
+                    title={meta.label}
+                    aria-label={meta.label}
+                    onClick={() => setView(id)}
+                  >
+                    <Icon size={16} aria-hidden="true" />
+                    <span className="ws-nav-label">{meta.label}</span>
+                    {count != null && (
+                      <span className={`ws-nav-count${isCritCount ? " is-critical" : ""}`}>
+                        {count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
 
           {!isShare && (
             <div className="ws-rail-section ws-rail-actions">
@@ -1877,13 +2677,12 @@ export function ClinicianPage() {
               <button
                 type="button"
                 className="ws-action"
-                disabled={replayMode}
-                title="Order BMP + A1c (Health Gorilla)"
-                aria-label="Order BMP + A1c"
-                onClick={handleOrderRenalLabs}
+                title="Patient AVS & I-PASS clinician handoff"
+                aria-label="AVS & I-PASS handoff"
+                onClick={() => setShowHandoffDrawer(true)}
               >
-                <FlaskConical size={15} aria-hidden="true" />
-                <span className="ws-nav-label">Order BMP + A1c</span>
+                <ClipboardCheck size={15} aria-hidden="true" />
+                <span className="ws-nav-label">AVS &amp; I-PASS handoff</span>
               </button>
             </div>
           )}
@@ -1906,6 +2705,18 @@ export function ClinicianPage() {
               <>
                 <span className="status status-info ws-share-label">Read-only share session</span>
                 <span className="ws-user">{clinicianName}</span>
+                <div className="ws-rail-footer-links">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    title="Patient AVS & I-PASS handoff"
+                    aria-label="AVS & I-PASS handoff"
+                    onClick={() => setShowHandoffDrawer(true)}
+                  >
+                    <ClipboardCheck size={14} aria-hidden="true" />
+                    <span className="ws-nav-label">AVS &amp; I-PASS handoff</span>
+                  </button>
+                </div>
                 <div className="ws-rail-footer-actions">
                   <button
                     type="button"
@@ -1923,7 +2734,17 @@ export function ClinicianPage() {
               <>
                 <span className="ws-user">{clinicianName}</span>
                 <span className="ws-user-id mono">{loginId}</span>
-                <div className="ws-rail-footer-actions">
+                <div className="ws-rail-footer-links">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    title="ONC HTI-1 §170.315(b)(11) DSI Source Attributes"
+                    aria-label="HTI-1 Transparency"
+                    onClick={() => setShowDsiDrawer(true)}
+                  >
+                    <ShieldCheck size={14} aria-hidden="true" />
+                    <span className="ws-nav-label">HTI-1 Transparency</span>
+                  </button>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
@@ -1934,6 +2755,8 @@ export function ClinicianPage() {
                     <KeyRound size={14} aria-hidden="true" />
                     <span className="ws-nav-label">Developer &amp; integrations</span>
                   </button>
+                </div>
+                <div className="ws-rail-footer-actions">
                   <button
                     type="button"
                     className="link"
@@ -1967,7 +2790,14 @@ export function ClinicianPage() {
         <main className="ws-canvas" id="ws-canvas">
           <div
             className={`ws-canvas-inner${
-              activeView === "worklist" || activeView === "notes" ? " is-wide" : ""
+              activeView === "worklist" ||
+              activeView === "inbasket" ||
+              activeView === "notes" ||
+              activeView === "orders_cpoe" ||
+              activeView === "care_gaps" ||
+              activeView === "medications"
+                ? " is-wide"
+                : ""
             }`}
           >
             {writeBanner && (
@@ -1986,22 +2816,25 @@ export function ClinicianPage() {
                 </button>
               </div>
             )}
-            {chart && chart.notices.length > 0 && activeView !== "worklist" && (
-              <details className="ws-notices">
-                <summary className="notice notice-info">
-                  {chart.notices[0].text.length > 96
-                    ? `${chart.notices[0].text.slice(0, 96)}…`
-                    : chart.notices[0].text}
-                  {" · "}
-                  {chart.notices.length} notice{chart.notices.length === 1 ? "" : "s"}
-                </summary>
-                {chart.notices.map((n, i) => (
-                  <div key={`${n.code}-${i}`} className="notice notice-info">
-                    {n.text}
-                  </div>
-                ))}
-              </details>
-            )}
+            {chart &&
+              chart.notices.length > 0 &&
+              activeView !== "worklist" &&
+              activeView !== "inbasket" && (
+                <details className="ws-notices">
+                  <summary className="notice notice-info">
+                    {chart.notices[0].text.length > 96
+                      ? `${chart.notices[0].text.slice(0, 96)}…`
+                      : chart.notices[0].text}
+                    {" · "}
+                    {chart.notices.length} notice{chart.notices.length === 1 ? "" : "s"}
+                  </summary>
+                  {chart.notices.map((n, i) => (
+                    <div key={`${n.code}-${i}`} className="notice notice-info">
+                      {n.text}
+                    </div>
+                  ))}
+                </details>
+              )}
             {replayMode && (
               <div className="notice notice-watch">
                 <span>
@@ -2018,10 +2851,34 @@ export function ClinicianPage() {
             {chartErr && <div className="notice notice-critical">{chartErr}</div>}
 
             <header className="ws-view-head">
-              <span className="eyebrow">{viewMeta.eyebrow}</span>
-              <h2 className="ws-view-title">
-                {activeView === "assistant" && lastQuery ? lastQuery : viewMeta.title}
-              </h2>
+              <div className="ws-view-head-row">
+                <div>
+                  <span className="eyebrow">{viewMeta.eyebrow}</span>
+                  <h2 className="ws-view-title">
+                    {activeView === "assistant" && lastQuery ? lastQuery : viewMeta.title}
+                  </h2>
+                </div>
+                <div className="ws-view-actions">
+                  {activeView !== "worklist" && activeView !== "inbasket" && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setShowHandoffDrawer(true)}
+                    >
+                      <ClipboardCheck size={14} aria-hidden="true" /> Handoff / AVS
+                    </button>
+                  )}
+                  {!isShare && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setShowDsiDrawer(true)}
+                    >
+                      <ShieldCheck size={14} aria-hidden="true" /> HTI-1 DSI
+                    </button>
+                  )}
+                </div>
+              </div>
             </header>
 
             {activeView === "worklist" && !isShare ? (
@@ -2036,6 +2893,22 @@ export function ClinicianPage() {
                   setView("overview");
                 }}
                 onRefresh={() => refreshWorklist()}
+              />
+            ) : activeView === "inbasket" && !isShare ? (
+              <InBasketView
+                data={inBasket}
+                loading={inBasketLoading && !inBasket}
+                error={inBasketErr}
+                activePatientId={patientId}
+                onRefresh={() => refreshInBasket()}
+                onOpenPatient={(pid: string) => {
+                  handlePatientSelect(pid);
+                  setView("overview");
+                }}
+                onAction={handleInBasketAction}
+                onCiteClick={(ref: string) => {
+                  void inspectProvenance(ref);
+                }}
               />
             ) : !chart ? (
               !chartErr && <div className="ws-loading">Loading compiled chart…</div>
@@ -2058,9 +2931,12 @@ export function ClinicianPage() {
                       gaps={careGaps ?? []}
                       loading={careGapsLoading && careGaps === null}
                       error={careGapsErr}
-                      readOnly={isShare || replayMode}
-                      onAction={isShare || replayMode ? undefined : handleCareGapAction}
-                      onViewAll={() => setView("care_gaps")}
+                      readOnly={readOnlyMode}
+                      onAction={readOnlyMode ? undefined : handleCareGapAction}
+                      onViewAll={() => {
+                        setCareGapsSubTab("gaps");
+                        setView("care_gaps");
+                      }}
                       onCiteClick={inspectProvenance}
                     />
                     <LongitudinalClinicalChart
@@ -2102,7 +2978,7 @@ export function ClinicianPage() {
                           Flowsheet
                         </button>
                       </div>
-                      {!isShare && !replayMode && (
+                      {!readOnlyMode && (
                         <button
                           type="button"
                           className="btn btn-sm"
@@ -2140,36 +3016,173 @@ export function ClinicianPage() {
                 )}
 
                 {activeView === "notes" && (
-                  <EncountersNotesPanel
-                    key={patientId}
-                    chart={chart}
-                    patientId={patientId}
-                    clinicianJwt={isShare ? undefined : clinicianJwt}
-                    readOnly={isShare || replayMode}
-                    onCiteClick={inspectProvenance}
-                    activeCiteRef={activeCiteRef}
-                    onStaged={(p) => {
-                      setProposals((prev) => mergeProposals([p], prev));
-                      setPaneTab("orders");
-                      setOrdersFilter("pending");
-                      refreshCareGapsQuietly(patientId);
-                      if (worklist !== null || view === "worklist") {
-                        refreshWorklist();
-                      }
-                    }}
-                    onUnauthorized={handleLogout}
-                  />
+                  <>
+                    {!isShare && (
+                      <div className="ws-subtab-bar">
+                        <div className="seg seg-sm" role="tablist" aria-label="Notes and coding views">
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={effectiveNotesSubTab === "visits"}
+                            className={`seg-btn${effectiveNotesSubTab === "visits" ? " is-active" : ""}`}
+                            onClick={() => setNotesSubTab("visits")}
+                          >
+                            Visits &amp; notes
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={effectiveNotesSubTab === "coding"}
+                            className={`seg-btn${effectiveNotesSubTab === "coding" ? " is-active" : ""}`}
+                            onClick={() => setNotesSubTab("coding")}
+                          >
+                            E/M MDM &amp; Prior Auth
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {effectiveNotesSubTab === "visits" ? (
+                      <EncountersNotesPanel
+                        key={patientId}
+                        chart={chart}
+                        patientId={patientId}
+                        clinicianJwt={isShare ? undefined : clinicianJwt}
+                        readOnly={readOnlyMode}
+                        onCiteClick={inspectProvenance}
+                        activeCiteRef={activeCiteRef}
+                        onStaged={(p) => {
+                          setProposals((prev) => mergeProposals([p], prev));
+                          setPaneTab("orders");
+                          setOrdersFilter("pending");
+                          refreshCareGapsQuietly(patientId);
+                          if (worklist !== null || view === "worklist") {
+                            refreshWorklist();
+                          }
+                        }}
+                        onUnauthorized={handleLogout}
+                      />
+                    ) : (
+                      <CodingAndPriorAuthPanel
+                        preview={codingPreview}
+                        loading={codingLoading && !codingPreview}
+                        error={codingErr}
+                        onCiteClick={inspectProvenance}
+                      />
+                    )}
+                  </>
+                )}
+
+                {(activeView === "orders_cpoe" || activeView === "simulator") && (
+                  <>
+                    {!isShare && (
+                      <div className="ws-subtab-bar">
+                        <div className="seg seg-sm" role="tablist" aria-label="Orders and SmartSets views">
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={effectiveOrdersSubTab === "smartsets"}
+                            className={`seg-btn${effectiveOrdersSubTab === "smartsets" ? " is-active" : ""}`}
+                            onClick={() => {
+                              setOrdersSubTab("smartsets");
+                              setView("orders_cpoe");
+                            }}
+                          >
+                            SmartSets &amp; CPOE
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={effectiveOrdersSubTab === "simulator"}
+                            className={`seg-btn${effectiveOrdersSubTab === "simulator" ? " is-active" : ""}`}
+                            onClick={() => {
+                              setOrdersSubTab("simulator");
+                              setView("orders_cpoe");
+                            }}
+                          >
+                            Safety simulator
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {effectiveOrdersSubTab === "smartsets" ? (
+                      <OrderSetsAndOrdersView
+                        chart={chart}
+                        orderSets={isShare ? [] : orderSets}
+                        loadingSets={!isShare && orderSetsLoading && orderSets.length === 0}
+                        readOnly={readOnlyMode}
+                        onSubmitServiceRequests={handleSubmitServiceRequests}
+                        onStageMedicationCandidate={handleStageSmartSetMed}
+                        onSimulateMedicationCandidate={!isShare ? handleSimulateSmartSetMed : undefined}
+                        onCiteClick={inspectProvenance}
+                      />
+                    ) : (
+                      !isShare &&
+                      clinicianJwt && (
+                        <SafetySimulator
+                          key={patientId}
+                          patientId={patientId}
+                          clinicianJwt={clinicianJwt}
+                          disabled={replayMode}
+                          disabledReason="Historical replay is read-only — return to Live to simulate."
+                          onStageProposal={stageSimulatedOrder}
+                          onCiteClick={inspectProvenance}
+                          onUnauthorized={handleLogout}
+                          onOpenOrders={() => {
+                            setPaneTab("orders");
+                            setOrdersFilter("pending");
+                          }}
+                        />
+                      )
+                    )}
+                  </>
                 )}
 
                 {activeView === "care_gaps" && (
-                  <CareGapsPanel
-                    gaps={careGaps ?? []}
-                    loading={careGapsLoading && careGaps === null}
-                    error={careGapsErr}
-                    readOnly={isShare || replayMode}
-                    onAction={isShare || replayMode ? undefined : handleCareGapAction}
-                    onCiteClick={inspectProvenance}
-                  />
+                  <>
+                    <div className="ws-subtab-bar">
+                      <div className="seg seg-sm" role="tablist" aria-label="Care gaps and calculators">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={careGapsSubTab === "gaps"}
+                          className={`seg-btn${careGapsSubTab === "gaps" ? " is-active" : ""}`}
+                          onClick={() => setCareGapsSubTab("gaps")}
+                        >
+                          Care gaps
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={careGapsSubTab === "scores"}
+                          className={`seg-btn${careGapsSubTab === "scores" ? " is-active" : ""}`}
+                          onClick={() => setCareGapsSubTab("scores")}
+                        >
+                          Calculators &amp; vaccines
+                        </button>
+                      </div>
+                    </div>
+                    {careGapsSubTab === "gaps" ? (
+                      <CareGapsPanel
+                        gaps={careGaps ?? []}
+                        loading={careGapsLoading && careGaps === null}
+                        error={careGapsErr}
+                        readOnly={readOnlyMode}
+                        onAction={readOnlyMode ? undefined : handleCareGapAction}
+                        onCiteClick={inspectProvenance}
+                      />
+                    ) : (
+                      <ClinicalScoresAndImmunizationsPanel
+                        chart={chart}
+                        scores={clinicalScores}
+                        loadingScores={scoresLoading && !clinicalScores}
+                        scoresError={scoresErr}
+                        readOnly={readOnlyMode}
+                        onRecordImmunization={handleRecordImmunization}
+                        onOpenDsiInfo={!isShare ? () => setShowDsiDrawer(true) : undefined}
+                        onCiteClick={inspectProvenance}
+                      />
+                    )}
+                  </>
                 )}
 
                 {activeView === "medications" && (
@@ -2188,32 +3201,41 @@ export function ClinicianPage() {
                       chart={chart}
                       onCiteClick={inspectProvenance}
                       activeCiteRef={activeCiteRef}
+                      readOnly={readOnlyMode}
+                      onRequestMedicationLifecycle={
+                        !readOnlyMode
+                          ? (medResourceId, medicationName, action) => {
+                              setMedLifecycleTarget({ medResourceId, medicationName, action });
+                              window.requestAnimationFrame(() =>
+                                document
+                                  .getElementById("cockpit-med-reconcile")
+                                  ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                              );
+                            }
+                          : undefined
+                      }
                     />
+                    <div id="cockpit-med-reconcile">
+                      <MedicationReconciliationPanel
+                        chart={chart}
+                        readOnly={readOnlyMode}
+                        initialTarget={medLifecycleTarget}
+                        onClearInitialTarget={() => setMedLifecycleTarget(null)}
+                        onUpdateStatus={handleUpdateMedicationStatus}
+                        onStageResumeProposal={
+                          !readOnlyMode ? handleStageResumeMedication : undefined
+                        }
+                        onCiteClick={inspectProvenance}
+                      />
+                    </div>
                     <ProblemSummaryCard
                       chart={chart}
                       onCiteClick={inspectProvenance}
                       onAddCondition={
-                        !isShare && !replayMode ? () => setQuickRecord("condition") : undefined
+                        !readOnlyMode ? () => setQuickRecord("condition") : undefined
                       }
                     />
                   </>
-                )}
-
-                {activeView === "simulator" && !isShare && clinicianJwt && (
-                  <SafetySimulator
-                    key={patientId}
-                    patientId={patientId}
-                    clinicianJwt={clinicianJwt}
-                    disabled={replayMode}
-                    disabledReason="Historical replay is read-only — return to Live to simulate."
-                    onStageProposal={stageSimulatedOrder}
-                    onCiteClick={inspectProvenance}
-                    onUnauthorized={handleLogout}
-                    onOpenOrders={() => {
-                      setPaneTab("orders");
-                      setOrdersFilter("pending");
-                    }}
-                  />
                 )}
 
                 {activeView === "assistant" &&
@@ -2237,6 +3259,10 @@ export function ClinicianPage() {
                           chart={chart}
                           onCiteClick={inspectProvenance}
                           activeCiteRef={activeCiteRef}
+                          readOnly={readOnlyMode}
+                          onUpdateMedStatus={
+                            !readOnlyMode ? handleUpdateMedicationStatus : undefined
+                          }
                         />
                       );
                     }
@@ -2247,7 +3273,7 @@ export function ClinicianPage() {
                           chart={chart}
                           onCiteClick={inspectProvenance}
                           onAddCondition={
-                            !isShare && !replayMode ? () => setQuickRecord("condition") : undefined
+                            !readOnlyMode ? () => setQuickRecord("condition") : undefined
                           }
                         />
                       );
@@ -2548,10 +3574,22 @@ export function ClinicianPage() {
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={replayMode}
-                  onClick={handleOrderRenalLabs}
+                  onClick={() => {
+                    setShowDevDrawer(false);
+                    setShowHandoffDrawer(true);
+                  }}
                 >
-                  <FlaskConical size={14} /> Order BMP + A1c
+                  <ClipboardCheck size={14} /> AVS &amp; I-PASS handoff
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setShowDevDrawer(false);
+                    setShowDsiDrawer(true);
+                  }}
+                >
+                  <ShieldCheck size={14} /> HTI-1 Transparency
                 </button>
               </div>
             </section>
@@ -2646,6 +3684,28 @@ export function ClinicianPage() {
             </section>
           </div>
         </div>
+      )}
+
+      <HandoffAndAvsDrawer
+        open={showHandoffDrawer}
+        summary={handoffSummary}
+        loading={handoffLoading && !handoffSummary}
+        error={handoffErr}
+        onClose={() => setShowHandoffDrawer(false)}
+        onCiteClick={(ref: string) => {
+          setShowHandoffDrawer(false);
+          void inspectProvenance(ref);
+        }}
+      />
+
+      {!isShare && (
+        <Hti1DsiDrawer
+          open={showDsiDrawer}
+          attributes={dsiAttributes}
+          loading={dsiLoading && !dsiAttributes}
+          error={dsiErr}
+          onClose={() => setShowDsiDrawer(false)}
+        />
       )}
     </div>
   );
