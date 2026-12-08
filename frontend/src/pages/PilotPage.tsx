@@ -7,7 +7,23 @@ import {
   SecurityPosture,
   ValidationResult,
 } from "../types";
-import { Activity, CheckCircle2, Download, KeyRound, Lock, LogOut, ShieldCheck, Upload } from "lucide-react";
+import { Download, KeyRound, LogOut, Upload } from "lucide-react";
+
+/** Returns a stored JWT only if it is well-formed and not (nearly) expired; otherwise clears it. */
+function readStoredJwt(key: string, relatedKeys: string[] = []): string | undefined {
+  const tok = sessionStorage.getItem(key);
+  if (!tok) return undefined;
+  try {
+    const part = tok.split(".")[1];
+    if (!part) throw new Error("malformed");
+    const payload = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/"))) as { exp?: number };
+    if (typeof payload.exp === "number" && payload.exp * 1000 <= Date.now() + 30_000) throw new Error("expired");
+    return tok;
+  } catch {
+    for (const k of [key, ...relatedKeys]) sessionStorage.removeItem(k);
+    return undefined;
+  }
+}
 
 const SAMPLE_FHIR = JSON.stringify(
   {
@@ -25,8 +41,8 @@ const SAMPLE_FHIR = JSON.stringify(
 );
 
 export function PilotPage() {
-  const [clinicianJwt, setClinicianJwt] = useState<string | undefined>(
-    () => sessionStorage.getItem("nextehr_clinician_jwt") ?? undefined
+  const [clinicianJwt, setClinicianJwt] = useState<string | undefined>(() =>
+    readStoredJwt("nextehr_clinician_jwt", ["nextehr_clinician_id", "nextehr_clinician_name"])
   );
   const [clinicianId, setClinicianId] = useState(
     () => sessionStorage.getItem("nextehr_clinician_id") ?? "clinician-demo-1"
@@ -69,17 +85,19 @@ export function PilotPage() {
   } | null>(null);
 
   useEffect(() => {
+    // Demo credentials are only needed for the sign-in hint.
+    if (clinicianJwt) return;
     const controller = new AbortController();
     api.demoAccounts(controller.signal).then(setDemoInfo).catch(() => null);
     return () => controller.abort();
-  }, []);
+  }, [clinicianJwt]);
 
   async function load(jwt: string, signal?: AbortSignal) {
-    const [d, a, p] = await Promise.all([
-      api.pilotDashboard(jwt, signal),
-      api.auditAnchor(jwt, signal),
-      api.securityPosture(jwt, signal),
-    ]);
+    // pilotDashboard is the single auth probe: a stale token yields one 401 (then logout)
+    // instead of three parallel 401s.
+    const d = await api.pilotDashboard(jwt, signal);
+    if (signal?.aborted) return;
+    const [a, p] = await Promise.all([api.auditAnchor(jwt, signal), api.securityPosture(jwt, signal)]);
     if (signal?.aborted) return;
     setDash(d);
     setAnchor(a);
@@ -251,38 +269,51 @@ export function PilotPage() {
 
   if (!clinicianJwt) {
     return (
-      <div className="container" style={{ maxWidth: 480, paddingTop: 48 }}>
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <Lock size={16} style={{ verticalAlign: "text-bottom", marginRight: 8 }} />
-              Clinician Sign-In — Pilot Telemetry
-            </h2>
-          </div>
+      <div className="container container-narrow">
+        <div className="card auth-card">
+          <span className="eyebrow">Pilot &amp; validator</span>
+          <h1 className="auth-title">Clinician sign-in</h1>
+          <p className="auth-lede">
+            Pilot telemetry, the audit anchor, and the US Core validator sit behind deny-by-default
+            JWT authentication.
+          </p>
           {demoInfo?.enabled && (
-            <div className="badge badge-info" style={{ marginBottom: 10 }}>
-              Synthetic Sandbox • Demo clinician ID: clinician-demo-1 • Demo passcode: 4829
+            <div className="auth-hint">
+              Synthetic sandbox · ID <span className="mono">clinician-demo-1</span> · passcode{" "}
+              <span className="mono">4829</span>
             </div>
           )}
-          <form onSubmit={handleLogin} style={{ display: "grid", gap: 10 }}>
-            <input
-              className="input"
-              placeholder="Clinician ID"
-              value={clinicianId}
-              onChange={(e) => setClinicianId(e.target.value)}
-              required
-            />
-            <input
-              className="input"
-              type="password"
-              placeholder="Clinician Passcode"
-              value={clinicianPasscode}
-              onChange={(e) => setClinicianPasscode(e.target.value)}
-              required
-            />
-            {loginErr && <div className="badge badge-block">{loginErr}</div>}
+          <form className="auth-form" onSubmit={handleLogin}>
+            <label>
+              Clinician ID
+              <input
+                className="input"
+                placeholder="Clinician ID"
+                value={clinicianId}
+                onChange={(e) => setClinicianId(e.target.value)}
+                autoComplete="username"
+                required
+              />
+            </label>
+            <label>
+              Passcode
+              <input
+                className="input"
+                type="password"
+                placeholder="Clinician passcode"
+                value={clinicianPasscode}
+                onChange={(e) => setClinicianPasscode(e.target.value)}
+                autoComplete="current-password"
+                required
+              />
+            </label>
+            {loginErr && (
+              <div className="notice notice-critical" role="alert" style={{ marginBottom: 0 }}>
+                {loginErr}
+              </div>
+            )}
             <button type="submit" className="btn btn-primary">
-              Sign In to Pilot Telemetry
+              Sign in to pilot telemetry
             </button>
           </form>
         </div>
@@ -292,32 +323,22 @@ export function PilotPage() {
 
   return (
     <div className="container">
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 10,
-          marginBottom: 12,
-        }}
-      >
+      <div className="page-head">
         <div>
-          <h1 style={{ margin: "0 0 6px", fontSize: 24 }}>
-            Shadow-Pilot Telemetry, Audit Anchor & US Core Validator
-          </h1>
-          <p className="muted" style={{ margin: 0 }}>
-            Zero-PHI clinical performance telemetry (SUS, NASA-TLX, safety gate distributions) &
-            external audit head verification.
+          <span className="eyebrow">Pilot &amp; validator · zero-PHI</span>
+          <h1 className="page-title">Shadow-pilot telemetry</h1>
+          <p className="page-lede">
+            Clinical performance telemetry (SUS, NASA-TLX, safety gate distributions), external audit
+            head verification, and US Core 6.1 profile validation.
           </p>
         </div>
-        <button type="button" className="btn" onClick={handleLogout}>
-          <LogOut size={14} /> Sign Out ({clinicianId})
+        <button type="button" className="btn btn-sm" onClick={handleLogout}>
+          <LogOut size={14} /> Sign out <span className="mono">{clinicianId}</span>
         </button>
       </div>
 
       {actionErr && (
-        <div className="badge badge-block" style={{ display: "flex", marginBottom: 12 }}>
+        <div className="notice notice-critical" role="alert">
           {actionErr}
         </div>
       )}
@@ -326,35 +347,40 @@ export function PilotPage() {
         <div className="grid-2">
           <div className="card">
             <div className="card-header">
-              <h3 className="card-title">
-                <Activity size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                Clinical Workflow Metrics
-              </h3>
+              <h3 className="card-title">Clinical workflow metrics</h3>
             </div>
-            <div style={{ display: "grid", gap: 6, fontSize: 14 }}>
-              <div>Total Copilot Queries: <strong>{dash.total_queries}</strong></div>
-              <div>Avg Query Latency: <strong>{dash.avg_latency_ms} ms</strong></div>
-              <div>Proposals Created / Signed: <strong>{dash.total_proposals} / {dash.committed_proposals}</strong></div>
-              <div>Mean SUS Score: <strong>{dash.avg_sus_score ?? "—"}</strong></div>
-              <div>Mean NASA-TLX Load: <strong>{dash.avg_nasa_tlx ?? "—"}</strong></div>
-            </div>
+            <dl className="sh-metrics">
+              <dt>Total copilot queries</dt>
+              <dd>{dash.total_queries}</dd>
+              <dt>Avg query latency</dt>
+              <dd>{dash.avg_latency_ms} ms</dd>
+              <dt>Proposals created / signed</dt>
+              <dd>
+                {dash.total_proposals} / {dash.committed_proposals}
+              </dd>
+              <dt>Mean SUS score</dt>
+              <dd>{dash.avg_sus_score ?? "—"}</dd>
+              <dt>Mean NASA-TLX load</dt>
+              <dd>{dash.avg_nasa_tlx ?? "—"}</dd>
+            </dl>
           </div>
 
           <div className="card">
             <div className="card-header">
-              <h3 className="card-title">
-                <ShieldCheck size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                External Audit Chain Anchor
-              </h3>
-              <span className="badge badge-pass">HMAC-SHA256 Signed</span>
+              <h3 className="card-title">External audit chain anchor</h3>
+              <span className="tag tag-mono">HMAC-SHA256 signed</span>
             </div>
             {anchor && (
-              <div className="mono" style={{ display: "grid", gap: 6 }}>
-                <div>Chain Length: {anchor.chain_length}</div>
-                <div>Latest Audit ID: {anchor.latest_audit_id}</div>
-                <div>Head HMAC: {anchor.chain_head_hmac.slice(0, 24)}…</div>
-                <div>Anchor Sig: {anchor.anchor_signature.slice(0, 24)}…</div>
-              </div>
+              <dl className="sh-kv">
+                <dt>Chain length</dt>
+                <dd className="mono">{anchor.chain_length}</dd>
+                <dt>Latest audit ID</dt>
+                <dd className="mono">{anchor.latest_audit_id}</dd>
+                <dt>Head HMAC</dt>
+                <dd className="mono">{anchor.chain_head_hmac.slice(0, 24)}…</dd>
+                <dt>Anchor signature</dt>
+                <dd className="mono">{anchor.anchor_signature.slice(0, 24)}…</dd>
+              </dl>
             )}
           </div>
         </div>
@@ -363,41 +389,41 @@ export function PilotPage() {
       {posture && (
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">
-              <ShieldCheck size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-              System Security &amp; Terminology Posture
-            </h3>
-            <span className={posture.audit_chain_valid ? "badge badge-pass" : "badge badge-block"}>
-              {posture.audit_chain_valid ? "Audit Chain Verified" : "Audit Chain Error"}
+            <h3 className="card-title">System security &amp; terminology posture</h3>
+            <span className={posture.audit_chain_valid ? "status status-ok" : "status status-critical"}>
+              {posture.audit_chain_valid ? "Audit chain verified" : "Audit chain error"}
             </span>
           </div>
-          <div className="mono" style={{ display: "grid", gap: 6, fontSize: 13 }}>
-            <div>
-              Kernel Version: {posture.version} • Data Class: {posture.data_class}
-            </div>
-            <div>Active KEK ID: {posture.active_kek_id}</div>
-            <div>
-              Terminology Pack: {posture.terminology_manifest.pack_id} (
-              {posture.terminology_manifest.version}) • SHA-256:{" "}
+          <dl className="sh-kv">
+            <dt>Kernel version</dt>
+            <dd className="mono">
+              {posture.version} · data class {posture.data_class}
+            </dd>
+            <dt>Active KEK ID</dt>
+            <dd className="mono">{posture.active_kek_id}</dd>
+            <dt>Terminology pack</dt>
+            <dd className="mono">
+              {posture.terminology_manifest.pack_id} ({posture.terminology_manifest.version}) · SHA-256{" "}
               {posture.terminology_manifest.dataset_sha256.slice(0, 16)}…
-            </div>
-            <div>
-              Lexicon Coverage: {posture.terminology_manifest.drug_count} drugs /{" "}
-              {posture.terminology_manifest.combo_count} combos /{" "}
-              {posture.terminology_manifest.analyte_count} LOINC analytes
-            </div>
-          </div>
+            </dd>
+            <dt>Lexicon coverage</dt>
+            <dd>
+              {posture.terminology_manifest.drug_count} drugs · {posture.terminology_manifest.combo_count}{" "}
+              combos · {posture.terminology_manifest.analyte_count} LOINC analytes
+            </dd>
+          </dl>
         </div>
       )}
 
       <div className="grid-2">
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Submit Clinician Pilot Feedback (SUS + NASA-TLX)</h3>
+            <h3 className="card-title">Clinician pilot feedback</h3>
+            <span className="tag">SUS + NASA-TLX</span>
           </div>
-          <form onSubmit={handleSubmitFeedback} style={{ display: "grid", gap: 10 }}>
-            <label className="muted">
-              System Usability Scale (0–100):
+          <form onSubmit={handleSubmitFeedback} className="sh-stack">
+            <label className="sh-field">
+              System Usability Scale (0–100)
               <input
                 className="input"
                 type="number"
@@ -408,8 +434,8 @@ export function PilotPage() {
                 onChange={(e) => setSus(Number(e.target.value))}
               />
             </label>
-            <label className="muted">
-              NASA-TLX Cognitive Load (0–100, lower is better):
+            <label className="sh-field">
+              NASA-TLX cognitive load (0–100, lower is better)
               <input
                 className="input"
                 type="number"
@@ -420,68 +446,73 @@ export function PilotPage() {
                 onChange={(e) => setTlx(Number(e.target.value))}
               />
             </label>
-            <textarea
-              className="input"
-              rows={2}
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-            />
-            <button type="submit" className="btn btn-primary" disabled={submittingFb}>
-              {submittingFb ? "Recording..." : "Record Feedback"}
-            </button>
-            {fbSaved && (
-              <span className="badge badge-pass">
-                <CheckCircle2 size={14} /> Recorded
-              </span>
-            )}
+            <label className="sh-field">
+              Notes
+              <textarea
+                className="input"
+                rows={2}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+              />
+            </label>
+            <div className="sh-actions">
+              <button type="submit" className="btn btn-primary" disabled={submittingFb}>
+                {submittingFb ? "Recording…" : "Record feedback"}
+              </button>
+              {fbSaved && <span className="status status-ok">Recorded</span>}
+            </div>
           </form>
         </div>
 
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">US Core 6.1 Profile Validator</h3>
+            <h3 className="card-title">US Core 6.1 profile validator</h3>
           </div>
-          <textarea
-            className="input mono"
-            rows={8}
-            value={fhirInput}
-            onChange={(e) => setFhirInput(e.target.value)}
-          />
-          <button type="button" className="btn btn-primary" style={{ marginTop: 10 }} onClick={handleValidate}>
-            Validate Resource
-          </button>
-          {valResult && (
-            <div style={{ marginTop: 10 }}>
-              <span className={valResult.valid ? "badge badge-pass" : "badge badge-block"}>
-                {valResult.valid ? "US CORE VALID" : "VALIDATION ERRORS"}
-              </span>
-              <div className="mono muted" style={{ marginTop: 4 }}>{valResult.profile}</div>
-              {valResult.issues.map((iss, i) => (
-                <div key={i} className="muted" style={{ marginTop: 4 }}>
-                  • [{iss.severity}] {iss.path}: {iss.message}
-                </div>
-              ))}
+          <div className="sh-stack">
+            <textarea
+              className="input mono"
+              rows={8}
+              aria-label="FHIR resource JSON"
+              value={fhirInput}
+              onChange={(e) => setFhirInput(e.target.value)}
+            />
+            <div className="sh-actions">
+              <button type="button" className="btn btn-primary" onClick={handleValidate}>
+                Validate resource
+              </button>
             </div>
-          )}
+            {valResult && (
+              <div className={valResult.valid ? "notice notice-ok" : "notice notice-critical"} style={{ marginBottom: 0 }}>
+                <div style={{ minWidth: 0 }}>
+                  <strong>{valResult.valid ? "US Core valid" : "Validation errors"}</strong>
+                  <div className="mono">{valResult.profile}</div>
+                  {valResult.issues.length > 0 && (
+                    <ul className="sh-issues">
+                      {valResult.issues.map((iss, i) => (
+                        <li key={i}>
+                          [{iss.severity}] <span className="mono">{iss.path}</span>: {iss.message}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
-      <div className="card" style={{ marginTop: 12 }}>
+      <div className="card">
         <div className="card-header">
-          <h3 className="card-title">
-            <KeyRound size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-            Bulk FHIR R4 NDJSON Interop &amp; Runtime KEK Rotation
-          </h3>
-          <span className="badge badge-info">v0.7.0 Visual Cockpit &amp; Interop</span>
+          <h3 className="card-title">Bulk FHIR R4 NDJSON interop &amp; runtime KEK rotation</h3>
+          <span className="tag">v0.7.0 interop</span>
         </div>
 
         <div className="grid-2">
-          <div style={{ display: "grid", gap: 12, alignContent: "start" }}>
+          <div className="sh-stack">
             <div>
-              <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 6 }}>
-                Bulk FHIR R4 NDJSON Export
-              </div>
-              <p className="muted" style={{ marginTop: 0, marginBottom: 8 }}>
+              <h4 className="sh-subhead">Bulk FHIR R4 NDJSON export</h4>
+              <p className="muted" style={{ marginTop: 0, marginBottom: 10 }}>
                 Export all vault records as Bulk FHIR R4 NDJSON lines.
               </p>
               <button
@@ -490,58 +521,59 @@ export function PilotPage() {
                 disabled={exportingNdjson}
                 onClick={handleBulkExportNdjson}
               >
-                <Download size={14} /> {exportingNdjson ? "Exporting..." : "Export All NDJSON"}
+                <Download size={14} /> {exportingNdjson ? "Exporting…" : "Export all NDJSON"}
               </button>
               {ndjsonPreview !== null && (
-                <pre className="code-box" style={{ maxHeight: 220, marginTop: 10 }}>
+                <pre className="code-box" style={{ maxHeight: 220, marginTop: 12 }}>
                   {ndjsonPreview || "(empty NDJSON export)"}
                 </pre>
               )}
             </div>
 
-            <div style={{ paddingTop: 10, borderTop: "1px solid var(--border)" }}>
-              <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 6 }}>
-                Import Bulk NDJSON
-              </div>
+            <div className="sh-rule-top">
+              <h4 className="sh-subhead">Import bulk NDJSON</h4>
               <textarea
                 className="input mono"
                 rows={5}
-                placeholder='Paste Bulk FHIR R4 NDJSON lines (one JSON resource per line)...'
+                aria-label="Bulk NDJSON input"
+                placeholder="Paste Bulk FHIR R4 NDJSON lines (one JSON resource per line)…"
                 value={ndjsonImportText}
                 onChange={(e) => setNdjsonImportText(e.target.value)}
               />
-              <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+              <div className="sh-actions" style={{ marginTop: 10 }}>
                 <button
                   type="button"
                   className="btn btn-primary"
                   disabled={importingNdjson || !ndjsonImportText.trim()}
                   onClick={handleBulkImportNdjson}
                 >
-                  <Upload size={14} /> {importingNdjson ? "Importing..." : "Import Bulk NDJSON"}
+                  <Upload size={14} /> {importingNdjson ? "Importing…" : "Import bulk NDJSON"}
                 </button>
-                {ndjsonImportResult && (
-                  <span className="badge badge-pass">
-                    <CheckCircle2 size={14} /> Imported {ndjsonImportResult.imported_count} resource(s) across{" "}
+              </div>
+              {ndjsonImportResult && (
+                <div className="notice notice-ok" style={{ marginTop: 10, marginBottom: 0 }}>
+                  <div>
+                    Imported {ndjsonImportResult.imported_count} resource(s) across{" "}
                     {ndjsonImportResult.patient_count} patient(s)
                     {ndjsonImportResult.patient_ids.length > 0
                       ? ` (${ndjsonImportResult.patient_ids.join(", ")})`
                       : ""}
-                  </span>
-                )}
-              </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
-          <div style={{ display: "grid", gap: 10, alignContent: "start" }}>
-            <div style={{ fontWeight: 600, fontSize: 14 }}>
-              Rotate Master KEK (Envelope Re-Wrap)
+          <div className="sh-stack">
+            <div>
+              <h4 className="sh-subhead">Rotate master KEK (envelope re-wrap)</h4>
+              <p className="muted" style={{ margin: 0 }}>
+                Re-wrap all per-patient Data Encryption Keys (DEKs) under a new Master Key Encryption
+                Key without downtime. Requires a 32+ character secret.
+              </p>
             </div>
-            <p className="muted" style={{ margin: 0 }}>
-              Re-wrap all per-patient Data Encryption Keys (DEKs) under a new Master Key Encryption Key
-              without downtime. Requires a 32+ character secret.
-            </p>
-            <form onSubmit={handleRotateKek} style={{ display: "grid", gap: 10 }}>
-              <label className="muted">
+            <form onSubmit={handleRotateKek} className="sh-stack">
+              <label className="sh-field">
                 New KEK ID
                 <input
                   className="input mono"
@@ -551,32 +583,37 @@ export function PilotPage() {
                   required
                 />
               </label>
-              <label className="muted">
-                New KEK Secret (32+ characters)
+              <label className="sh-field">
+                New KEK secret (32+ characters)
                 <input
                   className="input mono"
                   type="password"
                   minLength={32}
                   autoComplete="new-password"
-                  placeholder="Enter 32+ character master KEK secret..."
+                  placeholder="Enter 32+ character master KEK secret…"
                   value={newKekSecret}
                   onChange={(e) => setNewKekSecret(e.target.value)}
                   required
                 />
               </label>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={rotatingKek || !newKekId.trim() || newKekSecret.length < 32}
-              >
-                <KeyRound size={14} /> {rotatingKek ? "Rotating Master KEK..." : "Rotate Master KEK"}
-              </button>
+              <div className="sh-actions">
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={rotatingKek || !newKekId.trim() || newKekSecret.length < 32}
+                >
+                  <KeyRound size={14} /> {rotatingKek ? "Rotating master KEK…" : "Rotate master KEK"}
+                </button>
+              </div>
             </form>
             {kekRotateResult && (
-              <div className="badge badge-pass" style={{ display: "flex", flexWrap: "wrap" }}>
-                <CheckCircle2 size={14} /> Rotated {kekRotateResult.previous_kek_id} →{" "}
-                {kekRotateResult.active_kek_id} ({kekRotateResult.rotated_patients} patient DEK(s),
-                audit chain valid: {String(kekRotateResult.audit_chain_valid)})
+              <div className="notice notice-ok" style={{ marginBottom: 0 }}>
+                <div>
+                  Rotated <span className="mono">{kekRotateResult.previous_kek_id}</span> →{" "}
+                  <span className="mono">{kekRotateResult.active_kek_id}</span> (
+                  {kekRotateResult.rotated_patients} patient DEK(s), audit chain valid:{" "}
+                  {String(kekRotateResult.audit_chain_valid)})
+                </div>
               </div>
             )}
           </div>

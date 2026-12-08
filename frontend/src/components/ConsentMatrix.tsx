@@ -1,3 +1,4 @@
+import "../styles/clinical.css";
 import { CompiledChart, ConsentGrant } from "../types";
 import { MedicationTimelineStrip } from "./ClinicalCharts";
 import { Lock, LockOpen } from "lucide-react";
@@ -45,18 +46,20 @@ export interface ConsentMatrixProps {
   busy?: boolean;
 }
 
-function LockedCell({ segment, who }: { segment: string; who: string }) {
+function LockedCell({ segment, who, isDefault = false }: { segment: string; who: string; isDefault?: boolean }) {
   return (
-    <td className="cm-cell cm-locked" aria-label={`${segment}: locked for ${who}`}>
-      <Lock size={13} /> LOCKED
+    <td className={`cm-cell is-locked${isDefault ? " is-default" : ""}`} aria-label={`${segment}: locked for ${who}`}>
+      <Lock size={12} aria-hidden="true" />
+      Locked
     </td>
   );
 }
 
 function SharedCell({ segment, who }: { segment: string; who: string }) {
   return (
-    <td className="cm-cell cm-shared" aria-label={`${segment}: shared with ${who}`}>
-      <LockOpen size={13} /> SHARED
+    <td className="cm-cell is-shared" aria-label={`${segment}: shared with ${who}`}>
+      <LockOpen size={12} aria-hidden="true" />
+      Shared
     </td>
   );
 }
@@ -67,17 +70,16 @@ export function ConsentMatrix({ grants, chart, onCiteClick, onRevoke, busy = fal
   const hidden = grants.length - active.length;
 
   return (
-    <div className="card">
-      <div className="card-header">
-        <h3 className="card-title">
-          <Lock size={15} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-          Privacy Segment Consent Matrix
-        </h3>
-        <span className="badge badge-pass">Default-deny</span>
-      </div>
+    <section className="card cm">
+      <header className="card-header">
+        <div>
+          <span className="eyebrow">Default-deny</span>
+          <h3 className="section-title">Privacy segment consent</h3>
+        </div>
+      </header>
 
-      <div style={{ overflowX: "auto" }}>
-        <table className="consent-matrix">
+      <div className="cm-scroll">
+        <table className="cm-table">
           <thead>
             <tr>
               <th scope="col" className="cm-segment">
@@ -88,17 +90,15 @@ export function ConsentMatrix({ grants, chart, onCiteClick, onRevoke, busy = fal
               </th>
               {active.map((g) => (
                 <th scope="col" key={g.grant_id}>
-                  <div style={{ fontWeight: 650 }}>{g.client_name}</div>
-                  <div className="muted" style={{ fontSize: 11.5, fontWeight: 400 }}>
-                    expires {new Date(g.expires_at).toLocaleDateString()}
-                  </div>
+                  <div className="cm-client">{g.client_name}</div>
+                  <div className="cm-expiry">expires {new Date(g.expires_at).toLocaleDateString()}</div>
                   {onRevoke && (
                     <button
                       type="button"
-                      className="btn btn-danger"
-                      style={{ marginTop: 6, padding: "3px 10px", fontSize: 12 }}
+                      className="btn btn-danger btn-sm"
                       disabled={busy}
                       onClick={() => onRevoke(g.grant_id)}
+                      aria-label={`Revoke grant for ${g.client_name}`}
                     >
                       Revoke
                     </button>
@@ -111,13 +111,11 @@ export function ConsentMatrix({ grants, chart, onCiteClick, onRevoke, busy = fal
             {PRIVACY_SEGMENTS.map((seg) => (
               <tr key={seg.id}>
                 <th scope="row" className="cm-segment">
-                  <div>{seg.label}</div>
-                  <div className="muted" style={{ fontSize: 11.5, fontWeight: 400 }}>
-                    {seg.description}
-                  </div>
-                  <span className="cm-codes">{seg.hl7Codes.join(" · ")}</span>
+                  <div className="cm-segment-label">{seg.label}</div>
+                  <div className="cm-segment-desc">{seg.description}</div>
+                  <div className="cm-codes">{seg.hl7Codes.join(" · ")}</div>
                 </th>
-                <LockedCell segment={seg.label} who="default (no grant)" />
+                <LockedCell segment={seg.label} who="default (no grant)" isDefault />
                 {active.map((g) =>
                   segmentShared(g, seg.id) ? (
                     <SharedCell key={g.grant_id} segment={seg.label} who={g.client_name} />
@@ -132,18 +130,16 @@ export function ConsentMatrix({ grants, chart, onCiteClick, onRevoke, busy = fal
       </div>
 
       <div className="cm-footer">
-        {hidden} revoked/expired grant(s) hidden • Default-deny: every segment stays LOCKED unless you opt in per
+        {hidden} revoked/expired grant(s) hidden · Default-deny: every segment stays locked unless you opt in per
         grant.
       </div>
 
       {chart && (
-        <div style={{ marginTop: 16 }}>
-          <h4 className="card-title" style={{ fontSize: 14, marginBottom: 8 }}>
-            Medication Timeline
-          </h4>
+        <div className="cm-timeline">
+          <h4 className="card-title">Medication timeline</h4>
           <MedicationTimelineStrip chart={chart} onCiteClick={onCiteClick} />
         </div>
       )}
-    </div>
+    </section>
   );
 }

@@ -4,19 +4,38 @@ import { CitedText, MedicationTimelineCard } from "../components/ClinicalCards";
 import { LongitudinalClinicalChart } from "../components/ClinicalCharts";
 import { ConsentMatrix } from "../components/ConsentMatrix";
 import { AuditEventRecord, CompiledChart, ConsentGrant, DemoAccountsInfo } from "../types";
-import {
-  DownloadCloud,
-  Globe,
-  KeyRound,
-  Lock,
-  LogOut,
-  RefreshCw,
-  Share2,
-  ShieldAlert,
-  ShieldCheck,
-  Trash2,
-  Upload,
-} from "lucide-react";
+import { LogOut, RefreshCw, Trash2, Upload, X } from "lucide-react";
+import "../styles/workspace.css";
+
+type VaultTab = "companion" | "vault" | "mcp";
+
+const VAULT_TABS: { id: VaultTab; label: string }[] = [
+  { id: "companion", label: "Health companion" },
+  { id: "vault", label: "Vault, IPS & share" },
+  { id: "mcp", label: "AI & MCP control" },
+];
+
+const COMPANION_PROMPTS: { label: string; prompt: string }[] = [
+  { label: "Explain my kidney & A1c labs", prompt: "Explain my latest kidney creatinine and A1c labs" },
+  { label: "Review my active medications", prompt: "List the medications I am currently taking" },
+  { label: "Test red-flag escalation", prompt: "It feels like an elephant sitting on my chest" },
+];
+
+/** Read a stored JWT, discarding (and clearing) malformed or expired tokens so no authed call fires with them. */
+function readStoredJwt(key: string, relatedKeys: string[] = []): string | undefined {
+  const tok = sessionStorage.getItem(key);
+  if (!tok) return undefined;
+  try {
+    const part = tok.split(".")[1];
+    if (!part) throw new Error("malformed");
+    const payload = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/"))) as { exp?: number };
+    if (typeof payload.exp === "number" && payload.exp * 1000 <= Date.now() + 30_000) throw new Error("expired");
+    return tok;
+  } catch {
+    for (const k of [key, ...relatedKeys]) sessionStorage.removeItem(k);
+    return undefined;
+  }
+}
 
 const SENSITIVITY_OPTIONS = [
   { id: "substance_use_part2", label: "Substance Use / 42 CFR Part 2 (Buprenorphine, SUD)" },
@@ -36,14 +55,14 @@ export function PatientPage() {
   const [patientId, setPatientId] = useState(
     () => sessionStorage.getItem("nextehr_patient_id") ?? "patient-maria-garcia"
   );
-  const [patientJwt, setPatientJwt] = useState<string | undefined>(
-    () => sessionStorage.getItem("nextehr_patient_jwt") ?? undefined
+  const [patientJwt, setPatientJwt] = useState<string | undefined>(() =>
+    readStoredJwt("nextehr_patient_jwt", ["nextehr_patient_id"])
   );
   const [loginPasscode, setLoginPasscode] = useState("");
   const [loginErr, setLoginErr] = useState<string | null>(null);
   const [demoInfo, setDemoInfo] = useState<DemoAccountsInfo | null>(null);
 
-  const [tab, setTab] = useState<"companion" | "vault" | "mcp">("companion");
+  const [tab, setTab] = useState<VaultTab>("companion");
   const [chart, setChart] = useState<CompiledChart | null>(null);
   const [grants, setGrants] = useState<ConsentGrant[]>([]);
   const [audit, setAudit] = useState<{
@@ -108,18 +127,23 @@ export function PatientPage() {
     setTab("companion");
   }
 
+  // Public endpoint, only needed for the login hint.
   useEffect(() => {
+    if (patientJwt) return;
     const controller = new AbortController();
     api.demoAccounts(controller.signal).then(setDemoInfo).catch(() => null);
     return () => controller.abort();
-  }, []);
+  }, [patientJwt]);
 
   async function refreshAll(pid: string, jwt: string, signal?: AbortSignal) {
-    const [c, g, a] = await Promise.all([
-      api.getChart(pid, undefined, undefined, jwt, signal).catch((err) => {
-        if (err instanceof ApiError && err.status === 401) throw err;
-        return null;
-      }),
+    // getChart is the single auth probe: a stale token yields one 401 (then logout) instead of three.
+    const c = await api.getChart(pid, undefined, undefined, jwt, signal).catch((err) => {
+      if (err instanceof ApiError && err.status === 401) throw err;
+      if (err instanceof DOMException && err.name === "AbortError") throw err;
+      return null;
+    });
+    if (signal?.aborted) return;
+    const [g, a] = await Promise.all([
       api.listGrants(pid, jwt, signal),
       api.listAudit(pid, jwt, signal),
     ]);
@@ -388,58 +412,72 @@ export function PatientPage() {
     }
   }
 
+  // Escape closes the provenance drawer
+  useEffect(() => {
+    if (!provenanceJson) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setProvenanceJson(null);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [provenanceJson]);
+
   if (!patientJwt) {
     return (
-      <div className="container" style={{ maxWidth: 480, paddingTop: 56 }}>
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <Lock size={16} style={{ verticalAlign: "text-bottom", marginRight: 8 }} />
-              Patient Vault Sign-In
-            </h2>
-          </div>
-          <p className="muted">
-            Your Personal Health Vault requires a patient-bound Bearer token so other actors cannot
-            authorize AI grants or crypto-shred your vault.
+      <div className="ws-auth">
+        <div className="card auth-card">
+          <span className="eyebrow">Personal health vault</span>
+          <h1 className="auth-title">Sign in</h1>
+          <p className="auth-lede">
+            Your vault requires a patient-bound bearer token, so no other actor can authorize AI
+            grants or crypto-shred your records.
           </p>
           {demoInfo?.enabled && (
-            <div className="badge badge-info" style={{ marginBottom: 12 }}>
-              Synthetic Sandbox • Demo patient: patient-maria-garcia • Demo passcode: 1234
+            <div className="auth-hint">
+              Synthetic sandbox · patient <span className="mono">patient-maria-garcia</span> · passcode{" "}
+              <span className="mono">1234</span>
             </div>
           )}
-          <form onSubmit={handlePatientLogin} style={{ display: "grid", gap: 10 }}>
-            {demoInfo?.patients && demoInfo.patients.length > 0 ? (
-              <select
-                className="input"
-                value={patientId}
-                onChange={(e) => setPatientId(e.target.value)}
-              >
-                {demoInfo.patients.map((p) => (
-                  <option key={p.patient_id} value={p.patient_id}>
-                    {p.display_name} ({p.patient_id})
-                  </option>
-                ))}
-              </select>
-            ) : (
+          <form className="auth-form" onSubmit={handlePatientLogin}>
+            <label>
+              Patient
+              {demoInfo?.patients && demoInfo.patients.length > 0 ? (
+                <select
+                  className="input"
+                  value={patientId}
+                  onChange={(e) => setPatientId(e.target.value)}
+                >
+                  {demoInfo.patients.map((p) => (
+                    <option key={p.patient_id} value={p.patient_id}>
+                      {p.display_name} ({p.patient_id})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="input"
+                  autoComplete="username"
+                  placeholder="Patient ID"
+                  value={patientId}
+                  onChange={(e) => setPatientId(e.target.value)}
+                  required
+                />
+              )}
+            </label>
+            <label>
+              Passcode
               <input
                 className="input"
-                placeholder="Patient ID"
-                value={patientId}
-                onChange={(e) => setPatientId(e.target.value)}
+                type="password"
+                autoComplete="current-password"
+                value={loginPasscode}
+                onChange={(e) => setLoginPasscode(e.target.value)}
                 required
               />
-            )}
-            <input
-              className="input"
-              type="password"
-              placeholder="Patient Passcode"
-              value={loginPasscode}
-              onChange={(e) => setLoginPasscode(e.target.value)}
-              required
-            />
-            {loginErr && <div className="badge badge-block">{loginErr}</div>}
+            </label>
+            {loginErr && <div className="notice notice-critical">{loginErr}</div>}
             <button type="submit" className="btn btn-primary">
-              Unlock Personal Health Vault
+              Unlock vault
             </button>
           </form>
         </div>
@@ -449,105 +487,68 @@ export function PatientPage() {
 
   return (
     <div>
-      <div className={chatReply?.redFlagUrgent ? "emergency-banner urgent" : "emergency-banner"}>
+      <div className={chatReply?.redFlagUrgent ? "emergency-banner urgent" : "emergency-banner"} role={chatReply?.redFlagUrgent ? "alert" : undefined}>
         {chatReply?.redFlagUrgent
           ? chatReply.banner
           : "Not for medical emergencies — NextEHR explains your existing records only (non-diagnostic). For emergencies call 911 or 988."}
       </div>
 
       <div className="container">
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 12,
-            marginBottom: 18,
-          }}
-        >
+        <header className="page-head">
           <div>
-            <h1 style={{ margin: 0, fontSize: 24 }}>
-              {chart?.safety_banner.patient_name ?? patientId} — Personal Health Vault
-            </h1>
-            <div className="muted">
-              Encrypted per-patient AES-256-GCM vault • Patient JWT Active ({patientId})
-            </div>
+            <span className="eyebrow">Personal health vault</span>
+            <h1 className="page-title">{chart?.safety_banner.patient_name ?? patientId}</h1>
+            <p className="page-lede">
+              Encrypted per-patient AES-256-GCM vault · signed in as{" "}
+              <span className="mono">{patientId}</span>
+            </p>
           </div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <div className="nav-pills">
-              <button
-                type="button"
-                className={`pill ${tab === "companion" ? "active" : ""}`}
-                onClick={() => setTab("companion")}
-              >
-                Health Companion
-              </button>
-              <button
-                type="button"
-                className={`pill ${tab === "vault" ? "active" : ""}`}
-                onClick={() => setTab("vault")}
-              >
-                My Vault, IPS & Share
-              </button>
-              <button
-                type="button"
-                className={`pill ${tab === "mcp" ? "active" : ""}`}
-                onClick={() => setTab("mcp")}
-              >
-                AI / MCP Control Plane
-              </button>
+          <div className="pv-row">
+            <div className="seg" role="tablist" aria-label="Vault sections">
+              {VAULT_TABS.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === t.id}
+                  className={`seg-btn${tab === t.id ? " is-active" : ""}`}
+                  onClick={() => setTab(t.id)}
+                >
+                  {t.label}
+                </button>
+              ))}
             </div>
-            <button type="button" className="btn" onClick={handlePatientLogout}>
-              <LogOut size={14} /> Sign Out
+            <button type="button" className="btn btn-sm" onClick={handlePatientLogout}>
+              <LogOut size={14} /> Sign out
             </button>
           </div>
-        </div>
+        </header>
 
-        {actionErr && (
-          <div className="badge badge-block" style={{ display: "flex", marginBottom: 12 }}>
-            {actionErr}
-          </div>
-        )}
-
-        {shredStatus && (
-          <div className="badge badge-block" style={{ display: "flex", marginBottom: 12 }}>
-            {shredStatus}
-          </div>
-        )}
+        {actionErr && <div className="notice notice-critical">{actionErr}</div>}
+        {shredStatus && <div className="notice notice-critical">{shredStatus}</div>}
 
         {tab === "companion" && (
           <div>
-            <div className="card">
-              <div className="card-header">
-                <h3 className="card-title">Ask About Your Records (Non-SaMD Grounded Companion)</h3>
-                <span className="badge badge-info">Explains Records Only</span>
-              </div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-                <button
-                  type="button"
-                  className="pill"
-                  disabled={asking}
-                  onClick={() => handleAsk("Explain my latest kidney creatinine and A1c labs")}
-                >
-                  Explain my kidney & A1c labs
-                </button>
-                <button
-                  type="button"
-                  className="pill"
-                  disabled={asking}
-                  onClick={() => handleAsk("List the medications I am currently taking")}
-                >
-                  Review my active medications
-                </button>
-                <button
-                  type="button"
-                  className="pill"
-                  disabled={asking}
-                  onClick={() => handleAsk("It feels like an elephant sitting on my chest")}
-                >
-                  Test Red-Flag Escalation
-                </button>
+            <section className="card">
+              <header className="card-header">
+                <div>
+                  <span className="eyebrow">Health companion · non-SaMD</span>
+                  <h3 className="section-title">Ask about your records</h3>
+                </div>
+                <span className="tag">Explains records only</span>
+              </header>
+              <div className="pv-suggest">
+                {COMPANION_PROMPTS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    className="pill"
+                    disabled={asking}
+                    onClick={() => handleAsk(p.prompt)}
+                  >
+                    {p.label}
+                  </button>
+                ))}
               </div>
               <form
                 className="command-row"
@@ -558,40 +559,47 @@ export function PatientPage() {
               >
                 <input
                   className="input"
-                  placeholder="Ask about a lab result, medication instruction, or visit prep..."
+                  aria-label="Ask about your records"
+                  placeholder="Ask about a lab result, medication instruction, or visit prep…"
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
                 />
-                <button type="submit" className="btn btn-primary" disabled={asking}>
-                  {asking ? "Checking..." : "Ask"}
+                <button type="submit" className="btn btn-primary" disabled={asking || !question.trim()}>
+                  {asking ? "Checking…" : "Ask"}
                 </button>
               </form>
-            </div>
+            </section>
 
             {chatReply && (
-              <div className="card">
-                <div className="card-header">
-                  <h3 className="card-title">Record Explanation</h3>
+              <section className="card" aria-live="polite">
+                <header className="card-header">
+                  <div>
+                    <span className="eyebrow">Record explanation</span>
+                    <h3 className="section-title">What your records say</h3>
+                  </div>
                   {chatReply.flaggedUnverifiedCount === 0 ? (
-                    <span className="badge badge-pass">Cited to FHIR Vault</span>
+                    <span className="status status-ok">Cited to your vault</span>
                   ) : (
-                    <span className="badge badge-warn">
-                      {chatReply.flaggedUnverifiedCount} Unverified Segment(s)
+                    <span className="status status-watch">
+                      {chatReply.flaggedUnverifiedCount} unverified segment
+                      {chatReply.flaggedUnverifiedCount === 1 ? "" : "s"}
                     </span>
                   )}
-                </div>
-                <p style={{ lineHeight: 1.6, marginTop: 0 }}>
+                </header>
+                <p className="pv-answer">
                   <CitedText text={chatReply.narrative} onCiteClick={inspectCite} />
                 </p>
-                <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
-                  <strong style={{ fontSize: 13 }}>Questions to bring to your doctor:</strong>
-                  <ul className="muted" style={{ marginBottom: 0 }}>
-                    {chatReply.questions.map((q, i) => (
-                      <li key={i}>{q}</li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
+                {chatReply.questions.length > 0 && (
+                  <div className="pv-questions">
+                    <span className="eyebrow">Questions to bring to your doctor</span>
+                    <ul>
+                      {chatReply.questions.map((q, i) => (
+                        <li key={i}>{q}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </section>
             )}
 
             {chart && (
@@ -599,7 +607,7 @@ export function PatientPage() {
                 chart={chart}
                 compact
                 audience="patient"
-                title="Your Labs & Vitals Over Time"
+                title="Your labs & vitals over time"
                 onCiteClick={inspectCite}
               />
             )}
@@ -609,37 +617,38 @@ export function PatientPage() {
         {tab === "vault" && (
           <div>
             <div className="grid-2">
-              <div className="card">
-                <div className="card-header">
-                  <h3 className="card-title">
-                    <DownloadCloud size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                    External HIE / TEFCA Record Pull
-                  </h3>
-                </div>
-                <p className="muted">
-                  Pull external Cardiology, Quest, and hospital records from configured external
-                  FHIR / TEFCA endpoints into your vault.
-                </p>
-                <button type="button" className="btn btn-primary" disabled={busy} onClick={handlePullHie}>
-                  Pull External EHR Records
-                </button>
-                {hieStatus && (
-                  <div className="badge badge-pass" style={{ marginTop: 10, display: "flex" }}>
-                    {hieStatus}
+              <section className="card">
+                <header className="card-header">
+                  <div>
+                    <span className="eyebrow">HIE · TEFCA</span>
+                    <h3 className="section-title">Pull external records</h3>
                   </div>
-                )}
-              </div>
-
-              <div className="card">
-                <div className="card-header">
-                  <h3 className="card-title">
-                    <Globe size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                    HL7 IPS Export (ISO 27269)
-                  </h3>
+                </header>
+                <div className="pv-stack">
+                  <p className="muted">
+                    Pull external cardiology, Quest, and hospital records from configured external
+                    FHIR / TEFCA endpoints into your vault.
+                  </p>
+                  <div>
+                    <button type="button" className="btn btn-primary" disabled={busy} onClick={handlePullHie}>
+                      Pull external EHR records
+                    </button>
+                  </div>
+                  {hieStatus && <div className="notice notice-ok">{hieStatus}</div>}
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+              </section>
+
+              <section className="card">
+                <header className="card-header">
+                  <div>
+                    <span className="eyebrow">HL7 IPS · ISO 27269</span>
+                    <h3 className="section-title">Export your summary</h3>
+                  </div>
+                </header>
+                <div className="pv-stack">
                   <select
                     className="input"
+                    aria-label="IPS profile pack"
                     value={ipsPack}
                     onChange={(e) =>
                       setIpsPack(e.target.value as "us_core" | "india_abdm" | "eu_ehds")
@@ -649,80 +658,75 @@ export function PatientPage() {
                     <option value="india_abdm">India ABDM IN-PS v7</option>
                     <option value="eu_ehds">EU EHDS Patient Summary</option>
                   </select>
-                  <button type="button" className="btn btn-primary" disabled={busy} onClick={handleExportIps}>
-                    Export $summary
-                  </button>
-                  <button type="button" className="btn" disabled={busy} onClick={handleExportCcda}>
-                    Export C-CDA R2.1 XML
-                  </button>
+                  <div className="pv-row">
+                    <button type="button" className="btn btn-primary" disabled={busy} onClick={handleExportIps}>
+                      Export $summary
+                    </button>
+                    <button type="button" className="btn" disabled={busy} onClick={handleExportCcda}>
+                      Export C-CDA R2.1 XML
+                    </button>
+                  </div>
                 </div>
-                {ipsPreview && (
-                  <pre className="code-box" style={{ maxHeight: 200, marginTop: 10 }}>
-                    {ipsPreview}
-                  </pre>
-                )}
-                {ccdaPreview && (
-                  <pre className="code-box" style={{ maxHeight: 200, marginTop: 10 }}>
-                    {ccdaPreview}
-                  </pre>
-                )}
-              </div>
+                {ipsPreview && <pre className="code-box pv-preview">{ipsPreview}</pre>}
+                {ccdaPreview && <pre className="code-box pv-preview">{ccdaPreview}</pre>}
+              </section>
             </div>
 
-            <div className="card">
-              <div className="card-header">
-                <h3 className="card-title">
-                  <Upload size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                  Upload Apple Health / USCDI FHIR R4 JSON or C-CDA XML
-                </h3>
-                <span className="badge badge-info">Monotonic Trust Protected</span>
-              </div>
-              <p className="muted" style={{ marginTop: 0 }}>
-                Import a FHIR R4 Bundle, Apple Health Clinical Record JSON, or HL7 C-CDA R2.1 XML
-                portal export into your encrypted vault (stored at <code>PatientSelfReported</code>{" "}
-                tier; never overwrites verified EHR records).
-              </p>
-              <div style={{ display: "grid", gap: 8 }}>
+            <section className="card">
+              <header className="card-header">
+                <div>
+                  <span className="eyebrow">Apple Health · USCDI FHIR R4 · C-CDA</span>
+                  <h3 className="section-title">Upload records</h3>
+                </div>
+                <span className="tag">Monotonic trust protected</span>
+              </header>
+              <div className="pv-stack">
+                <p className="muted">
+                  Import a FHIR R4 Bundle, Apple Health Clinical Record JSON, or HL7 C-CDA R2.1 XML
+                  portal export into your encrypted vault (stored at <code>PatientSelfReported</code>{" "}
+                  tier; never overwrites verified EHR records).
+                </p>
                 <input
                   type="file"
+                  aria-label="Choose FHIR JSON or C-CDA XML file"
                   accept=".json,.xml,application/json,application/fhir+json,application/xml,text/xml"
                   onChange={handleFhirUploadFile}
                 />
                 <textarea
                   className="input"
                   rows={4}
+                  aria-label="FHIR JSON or C-CDA XML"
                   value={uploadText}
                   onChange={(e) => setUploadText(e.target.value)}
-                  placeholder='Paste FHIR R4 JSON (Bundle, Resource, or Apple Health array) OR HL7 C-CDA XML (<ClinicalDocument ...>)'
+                  placeholder="Paste FHIR R4 JSON (Bundle, Resource, or Apple Health array) OR HL7 C-CDA XML (<ClinicalDocument …>)"
                 />
-                <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                <div>
                   <button
                     type="button"
                     className="btn btn-primary"
                     disabled={busy || !uploadText.trim()}
                     onClick={handleFhirUploadImport}
                   >
-                    <Upload size={14} /> Import JSON / C-CDA into Vault
+                    <Upload size={14} /> Import into vault
                   </button>
-                  {uploadStatus && <span className="badge badge-pass">{uploadStatus}</span>}
                 </div>
+                {uploadStatus && <div className="notice notice-ok">{uploadStatus}</div>}
               </div>
-            </div>
+            </section>
 
-            <div className="card">
-              <div className="card-header">
-                <h3 className="card-title">
-                  <Share2 size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                  1-Click Passcode-Protected Doctor Share Link
-                </h3>
-                <span className="badge badge-info">Zero-GET Leak</span>
-              </div>
-              <div style={{ display: "grid", gap: 10, maxWidth: 520 }}>
-                <label className="muted">
-                  Share Passcode (randomly generated via CSPRNG, min 4 chars):
-                  <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+            <section className="card">
+              <header className="card-header">
+                <div>
+                  <span className="eyebrow">Doctor share link · zero-GET leak</span>
+                  <h3 className="section-title">Share with a clinician</h3>
+                </div>
+              </header>
+              <div className="pv-stack">
+                <label className="pv-stack">
+                  <span className="muted">Share passcode (CSPRNG-generated, min 4 characters)</span>
+                  <span className="command-row">
                     <input
-                      className="input"
+                      className="input mono"
                       value={sharePasscode}
                       onChange={(e) => setSharePasscode(e.target.value)}
                     />
@@ -733,101 +737,104 @@ export function PatientPage() {
                     >
                       <RefreshCw size={14} /> Regenerate
                     </button>
-                  </div>
+                  </span>
                 </label>
-                <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                <label className="pv-check">
                   <input
                     type="checkbox"
                     checked={shareSens}
                     onChange={(e) => setShareSens(e.target.checked)}
                   />
-                  Include sensitive records (Substance Use / Part 2, Behavioral, HIV, Reproductive)
+                  <span>Include sensitive records (Substance use / Part 2, behavioral, HIV, reproductive)</span>
                 </label>
-                <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                <label className="pv-check">
                   <input
                     type="checkbox"
                     checked={shareNotes}
                     onChange={(e) => setShareNotes(e.target.checked)}
                   />
-                  Include unstructured clinical documents/notes
+                  <span>Include unstructured clinical documents / notes</span>
                 </label>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={busy || sharePasscode.trim().length < 4}
-                  onClick={handleCreateShare}
-                >
-                  Create Share Link
-                </button>
-              </div>
-              {createdShareId && (
-                <div style={{ marginTop: 12 }}>
-                  <div className="badge badge-pass">Share Link Ready</div>
-                  <div className="mono" style={{ marginTop: 6 }}>
-                    <a
-                      href={`/share/${createdShareId}`}
-                      style={{ color: "var(--accent)", textDecoration: "underline" }}
-                    >
-                      {window.location.origin}/share/{createdShareId}
-                    </a>{" "}
-                    (Passcode: {createdSharePasscode})
-                  </div>
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={busy || sharePasscode.trim().length < 4}
+                    onClick={handleCreateShare}
+                  >
+                    Create share link
+                  </button>
                 </div>
-              )}
-            </div>
+                {createdShareId && (
+                  <div className="notice notice-ok">
+                    <span>
+                      Share link ready:{" "}
+                      <a className="pv-link mono" href={`/share/${createdShareId}`}>
+                        {window.location.origin}/share/{createdShareId}
+                      </a>{" "}
+                      · passcode <span className="mono">{createdSharePasscode}</span>
+                    </span>
+                  </div>
+                )}
+              </div>
+            </section>
 
             {chart && (
               <>
                 <LongitudinalClinicalChart
                   chart={chart}
                   audience="patient"
-                  title="My Labs, Vitals & Medication Timeline"
+                  title="My labs, vitals & medication timeline"
                   onCiteClick={inspectCite}
                 />
                 <MedicationTimelineCard chart={chart} onCiteClick={inspectCite} />
               </>
             )}
 
-            <div className="card" style={{ borderColor: "#fecaca" }}>
-              <div className="card-header">
-                <h3 className="card-title">Right to Delete (Crypto-Shred Vault)</h3>
+            <section className="card">
+              <header className="card-header">
+                <div>
+                  <span className="eyebrow">Right to delete</span>
+                  <h3 className="section-title">Crypto-shred vault</h3>
+                </div>
                 <button type="button" className="btn btn-danger" disabled={busy} onClick={handleShredVault}>
-                  <Trash2 size={14} /> Crypto-Shred My DEK
+                  <Trash2 size={14} /> Crypto-shred my DEK
                 </button>
+              </header>
+              <div className="notice notice-critical">
+                Irreversible. Destroys the per-patient AES-256-GCM data encryption key while
+                preserving the zero-PHI HMAC audit chain.
               </div>
-              <div className="muted">
-                Destroys the per-patient AES-256-GCM Data Encryption Key while preserving the
-                zero-PHI HMAC audit chain.
-              </div>
-            </div>
+            </section>
           </div>
         )}
 
         {tab === "mcp" && (
           <div>
-            <div className="card">
-              <div className="card-header">
-                <h3 className="card-title">
-                  <KeyRound size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                  Connect External AI Agent via Patient MCP (<code>/mcp/patient</code>)
-                </h3>
-                <span className="badge badge-warn">OAuth 2.1 + PKCE Ready</span>
-              </div>
-              <div className="mono muted" style={{ marginBottom: 10 }}>
-                Discovery: {window.location.origin}/.well-known/oauth-protected-resource
-              </div>
-              <div style={{ display: "grid", gap: 10 }}>
-                <input
-                  className="input"
-                  value={clientName}
-                  onChange={(e) => setClientName(e.target.value)}
-                  placeholder="External AI Client Name"
-                />
-                <div className="muted" style={{ fontWeight: 600 }}>
-                  Sensitive Category Opt-Ins (default-deny):
+            <section className="card">
+              <header className="card-header">
+                <div>
+                  <span className="eyebrow">Patient MCP · /mcp/patient</span>
+                  <h3 className="section-title">Connect an external AI agent</h3>
                 </div>
+                <span className="tag">OAuth 2.1 + PKCE ready</span>
+              </header>
+              <div className="pv-stack">
+                <div className="mono muted">
+                  Discovery: {window.location.origin}/.well-known/oauth-protected-resource
+                </div>
+                <label className="pv-stack">
+                  <span className="muted">External AI client name</span>
+                  <input
+                    className="input"
+                    value={clientName}
+                    onChange={(e) => setClientName(e.target.value)}
+                    placeholder="External AI client name"
+                  />
+                </label>
+                <span className="eyebrow">Sensitive category opt-ins · default-deny</span>
                 {SENSITIVITY_OPTIONS.map((opt) => (
-                  <label key={opt.id} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                  <label key={opt.id} className="pv-check">
                     <input
                       type="checkbox"
                       checked={selectedSens.includes(opt.id)}
@@ -837,28 +844,18 @@ export function PatientPage() {
                         )
                       }
                     />
-                    {opt.label}
+                    <span>{opt.label}</span>
                   </label>
                 ))}
-                <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                <label className="pv-check">
                   <input
                     type="checkbox"
                     checked={allowNotes}
                     onChange={(e) => setAllowNotes(e.target.checked)}
                   />
-                  Allow unstructured clinical notes (DocumentReference)
+                  <span>Allow unstructured clinical notes (DocumentReference)</span>
                 </label>
-                <label
-                  style={{
-                    display: "flex",
-                    gap: 8,
-                    alignItems: "flex-start",
-                    fontSize: 13,
-                    background: "var(--warn-bg)",
-                    padding: 10,
-                    borderRadius: 10,
-                  }}
-                >
+                <label className="pv-check pv-ack">
                   <input
                     type="checkbox"
                     checked={ackNonHipaa}
@@ -871,39 +868,43 @@ export function PatientPage() {
                     read data.
                   </span>
                 </label>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={!ackNonHipaa || busy}
-                  onClick={handleMintGrant}
-                >
-                  Mint Scoped Patient MCP Token
-                </button>
-              </div>
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!ackNonHipaa || busy}
+                    onClick={handleMintGrant}
+                  >
+                    Mint scoped patient MCP token
+                  </button>
+                </div>
 
-              {newRawToken && (
-                <div style={{ marginTop: 14 }}>
-                  <div className="badge badge-pass">Copy Streamable HTTP MCP Config</div>
-                  <pre className="code-box">
-                    {JSON.stringify(
-                      {
-                        mcpServers: {
-                          "nextehr-patient-vault": {
-                            type: "streamable-http",
-                            url: `${window.location.origin}/mcp/patient`,
-                            headers: {
-                              Authorization: `Bearer ${newRawToken}`,
+                {newRawToken && (
+                  <>
+                    <div className="notice notice-ok">
+                      Token minted — copy this Streamable HTTP MCP config now; it is shown once.
+                    </div>
+                    <pre className="code-box">
+                      {JSON.stringify(
+                        {
+                          mcpServers: {
+                            "nextehr-patient-vault": {
+                              type: "streamable-http",
+                              url: `${window.location.origin}/mcp/patient`,
+                              headers: {
+                                Authorization: `Bearer ${newRawToken}`,
+                              },
                             },
                           },
                         },
-                      },
-                      null,
-                      2
-                    )}
-                  </pre>
-                </div>
-              )}
-            </div>
+                        null,
+                        2
+                      )}
+                    </pre>
+                  </>
+                )}
+              </div>
+            </section>
 
             <ConsentMatrix
               grants={grants}
@@ -913,93 +914,88 @@ export function PatientPage() {
               busy={busy}
             />
 
-            <div className="card">
-              <div className="card-header">
-                <h3 className="card-title">Active & Revoked MCP Grants</h3>
-              </div>
+            <section className="card">
+              <header className="card-header">
+                <div>
+                  <span className="eyebrow">Grants</span>
+                  <h3 className="section-title">Active &amp; revoked MCP grants</h3>
+                </div>
+                <span className="muted">{grants.length} total</span>
+              </header>
+              {grants.length === 0 && <p className="muted">No grants minted yet.</p>}
               {grants.map((g) => (
-                <div
-                  key={g.grant_id}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    padding: "10px 0",
-                    borderBottom: "1px solid var(--border)",
-                  }}
-                >
+                <div key={g.grant_id} className="pv-list-row">
                   <div>
-                    <strong>{g.client_name}</strong>{" "}
-                    <span className="mono muted">({g.grant_id})</span>
+                    <strong>{g.client_name}</strong> <span className="mono muted">({g.grant_id})</span>
                     <div className="muted">
                       Sensitivities:{" "}
                       {g.allowed_sensitivities.length > 0
                         ? g.allowed_sensitivities.join(", ")
-                        : "NONE (All gated OFF)"}{" "}
-                      • Notes: {g.allow_unstructured_notes ? "Allowed" : "Blocked"}
+                        : "none (all gated off)"}{" "}
+                      · Notes: {g.allow_unstructured_notes ? "allowed" : "blocked"}
                     </div>
                   </div>
                   {g.revoked_at ? (
-                    <span className="badge badge-block">REVOKED</span>
+                    <span className="status status-critical">Revoked</span>
                   ) : (
                     <button
                       type="button"
-                      className="btn btn-danger"
+                      className="btn btn-danger btn-sm"
                       disabled={busy}
                       onClick={() => handleRevoke(g.grant_id)}
                     >
-                      <Trash2 size={14} /> 1-Click Revoke
+                      <Trash2 size={14} /> Revoke
                     </button>
                   )}
                 </div>
               ))}
-            </div>
+            </section>
 
             {audit && (
-              <div className="card">
-                <div className="card-header">
-                  <h3 className="card-title">
-                    {audit.chain_valid ? (
-                      <ShieldCheck size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                    ) : (
-                      <ShieldAlert size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                    )}
-                    HMAC-Signed Zero-PHI Audit Ledger ({audit.chain_length} events)
-                  </h3>
-                  <span className={audit.chain_valid ? "badge badge-pass" : "badge badge-block"}>
-                    {audit.chain_valid ? "CHAIN INTEGRITY VERIFIED" : "TAMPER DETECTED"}
+              <section className="card">
+                <header className="card-header">
+                  <div>
+                    <span className="eyebrow">HMAC-signed · zero-PHI</span>
+                    <h3 className="section-title">Audit ledger ({audit.chain_length} events)</h3>
+                  </div>
+                  <span className={audit.chain_valid ? "status status-ok" : "status status-critical"}>
+                    {audit.chain_valid ? "Chain integrity verified" : "Tamper detected"}
                   </span>
-                </div>
+                </header>
                 {audit.events.slice(0, 12).map((ev) => (
-                  <div
-                    key={ev.audit_id}
-                    className="mono"
-                    style={{
-                      padding: "6px 0",
-                      borderBottom: "1px solid var(--border)",
-                      display: "flex",
-                      justifyContent: "space-between",
-                      gap: 10,
-                    }}
-                  >
+                  <div key={ev.audit_id} className="mono pv-audit-row">
                     <span>
                       [{ev.actor_kind}:{ev.actor_id}] <strong>{ev.action}</strong>
                     </span>
                     <span className="muted">hmac:{ev.entry_hmac.slice(0, 12)}…</span>
                   </div>
                 ))}
-              </div>
+              </section>
             )}
           </div>
         )}
 
         {provenanceJson && (
           <div className="drawer-backdrop" onClick={() => setProvenanceJson(null)}>
-            <div className="drawer" onClick={(e) => e.stopPropagation()}>
+            <div
+              className="drawer"
+              role="dialog"
+              aria-modal="true"
+              aria-label="FHIR source"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div className="card-header">
-                <h3 className="card-title">FHIR Source Envelope</h3>
-                <button type="button" className="btn" onClick={() => setProvenanceJson(null)}>
-                  Close
+                <div>
+                  <span className="eyebrow">FHIR source</span>
+                  <h3 className="section-title">Source envelope</h3>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm btn-icon"
+                  aria-label="Close"
+                  onClick={() => setProvenanceJson(null)}
+                >
+                  <X size={14} />
                 </button>
               </div>
               <pre className="code-box">{provenanceJson}</pre>

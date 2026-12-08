@@ -1,34 +1,37 @@
-import { BrowserRouter, Link, Route, Routes, useLocation } from "react-router-dom";
+import { BrowserRouter, Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { HomePage } from "./pages/HomePage";
 import { ClinicianPage } from "./pages/ClinicianPage";
 import { PatientPage } from "./pages/PatientPage";
 import { PilotPage } from "./pages/PilotPage";
 import { OAuthConsentPage } from "./pages/OAuthConsentPage";
 
+function navClass(active: boolean): string {
+  return `topnav-link${active ? " is-active" : ""}`;
+}
+
 function TopBar() {
-  const loc = useLocation();
+  const { pathname } = useLocation();
+  const onShare = pathname.startsWith("/share");
   return (
     <header className="topbar">
-      <Link to="/" className="brand">
-        <span className="brand-dot" />
-        <span>NextEHR</span>
-        <span className="muted" style={{ fontWeight: 400 }}>
-          Headless Clinical OS
-        </span>
+      <Link to="/" className="brand" aria-label="NextEHR home">
+        <span className="brand-mark" aria-hidden="true" />
+        <span className="brand-name">NextEHR</span>
+        <span className="brand-sub">Headless Clinical OS</span>
       </Link>
-      <nav className="nav-pills">
-        <Link to="/patient" className={`pill ${loc.pathname.startsWith("/patient") ? "active" : ""}`}>
+      <nav className="topnav" aria-label="Primary">
+        <NavLink to="/patient" className={({ isActive }) => navClass(isActive)}>
           Patient Vault
-        </Link>
-        <Link
+        </NavLink>
+        <NavLink
           to="/clinician"
-          className={`pill ${loc.pathname.startsWith("/clinician") ? "active" : ""}`}
+          className={({ isActive }) => navClass(isActive || onShare)}
         >
-          Clinician Cockpit
-        </Link>
-        <Link to="/pilot" className={`pill ${loc.pathname.startsWith("/pilot") ? "active" : ""}`}>
-          Pilot & Validator
-        </Link>
+          Clinician
+        </NavLink>
+        <NavLink to="/pilot" className={({ isActive }) => navClass(isActive)}>
+          Pilot &amp; Validator
+        </NavLink>
       </nav>
     </header>
   );
@@ -39,14 +42,16 @@ export function App() {
     <BrowserRouter>
       <div className="app-shell">
         <TopBar />
-        <Routes>
-          <Route path="/" element={<HomePage />} />
-          <Route path="/patient" element={<PatientPage />} />
-          <Route path="/clinician" element={<ClinicianPage />} />
-          <Route path="/share/:shareId" element={<ClinicianPage />} />
-          <Route path="/oauth/consent" element={<OAuthConsentPage />} />
-          <Route path="/pilot" element={<PilotPage />} />
-        </Routes>
+        <div className="app-main">
+          <Routes>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/patient" element={<PatientPage />} />
+            <Route path="/clinician" element={<ClinicianPage />} />
+            <Route path="/share/:shareId" element={<ClinicianPage />} />
+            <Route path="/oauth/consent" element={<OAuthConsentPage />} />
+            <Route path="/pilot" element={<PilotPage />} />
+          </Routes>
+        </div>
       </div>
     </BrowserRouter>
   );

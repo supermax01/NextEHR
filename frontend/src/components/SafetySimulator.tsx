@@ -1,3 +1,4 @@
+import "../styles/clinical.css";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ApiError, api } from "../api";
 import {
@@ -7,8 +8,8 @@ import {
   SafetySimulationResponse,
   SafetySeverity,
 } from "../types";
-import { severityClass } from "./ClinicalCards";
-import { Gauge, Pill, ShieldAlert, Sparkles } from "lucide-react";
+import { FindingRows, severityLabel, severityTone } from "./ClinicalCards";
+import { Gauge } from "lucide-react";
 
 export interface SimulatorPreset {
   label: string;
@@ -38,6 +39,7 @@ export interface SafetySimulatorProps {
   onStageProposal: (kind: PendedDraftOrderKind) => Promise<ClinicalProposal>;
   onCiteClick: (citeRef: string) => void;
   onUnauthorized?: () => void; // invoked on ApiError 401 from simulate
+  onOpenOrders?: () => void; // after successful staging, render "View in Orders →"
 }
 
 interface FormState {
@@ -63,8 +65,6 @@ const VERDICT_TEXT: Record<SafetySeverity, { label: string; detail: string }> = 
     detail: "Hard stop — signing would require an explicit, audited override justification.",
   },
 };
-
-const CITE_REF_RE = /^[A-Za-z]+\/[^#\s]+/;
 
 function parseOptionalNumber(raw: string, field: string, errors: string[]): number | null {
   const s = raw.trim();
@@ -124,6 +124,7 @@ export function SafetySimulator({
   onStageProposal,
   onCiteClick,
   onUnauthorized,
+  onOpenOrders,
 }: SafetySimulatorProps) {
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [result, setResult] = useState<SafetySimulationResponse | null>(null);
@@ -218,7 +219,9 @@ export function SafetySimulator({
     try {
       const prop = await onStageProposal(kind);
       setStageMsg(
-        `Draft ${prop.proposal_id.slice(0, 8)} staged — gate ${prop.safety_report.overall_severity.toUpperCase()}. Review & sign below.`
+        `Draft ${prop.proposal_id.slice(0, 8)} staged — gate ${severityLabel(
+          prop.safety_report.overall_severity
+        )}. Review & sign in Orders.`
       );
     } catch (e) {
       setStageErr(e instanceof Error ? e.message : String(e));
@@ -227,31 +230,26 @@ export function SafetySimulator({
     }
   };
 
-  const sortedFindings = result
-    ? [...result.safety_report.findings].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity])
-    : [];
+  const findings = result ? result.safety_report.findings : [];
   const sev = result?.safety_report.overall_severity;
 
   return (
-    <div className="card">
-      <div className="card-header">
-        <h3 className="card-title">
-          <Sparkles size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-          Pre-Draft Safety Simulator
-        </h3>
-        <span className="badge badge-info">Read-only · Deterministic kernel</span>
-      </div>
+    <section className="card sim">
+      <header className="card-header">
+        <div>
+          <span className="eyebrow">Read-only · deterministic kernel</span>
+          <h3 className="section-title">Pre-draft safety simulator</h3>
+        </div>
+      </header>
 
       {disabled && (
-        <div className="badge badge-warn" style={{ display: "flex", marginBottom: 12 }}>
-          {disabledReason ?? "Safety simulation is currently disabled."}
-        </div>
+        <div className="notice notice-watch">{disabledReason ?? "Safety simulation is currently disabled."}</div>
       )}
 
-      <div className="sim-disclaimer">
+      <p className="sim-note">
         Simulation only — nothing is saved, ordered, or transmitted. Staging creates a pending draft that still
         requires your signature (and Block override justification).
-      </div>
+      </p>
 
       <div className="sim-grid">
         <div>
@@ -271,7 +269,7 @@ export function SafetySimulator({
           </div>
 
           <form className="sim-form" onSubmit={handleSubmit} noValidate>
-            <fieldset disabled={disabled} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+            <fieldset disabled={disabled}>
               <label className="sim-field">
                 <span>Medication name *</span>
                 <input
@@ -293,7 +291,7 @@ export function SafetySimulator({
                   placeholder="optional, e.g. 723"
                 />
               </label>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div className="sim-row-2">
                 <label className="sim-field">
                   <span>Dose (mg)</span>
                   <input
@@ -326,16 +324,18 @@ export function SafetySimulator({
                 />
               </label>
               {showValidation && built.errors.length > 0 && (
-                <div className="badge badge-block" style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
-                  {built.errors.map((er) => (
-                    <span key={er}>{er}</span>
-                  ))}
+                <div className="notice notice-critical" role="alert">
+                  <ul className="sim-errors">
+                    {built.errors.map((er) => (
+                      <li key={er}>{er}</li>
+                    ))}
+                  </ul>
                 </div>
               )}
               <div className="sim-stage-row">
                 <button type="submit" className="btn btn-primary" disabled={disabled || running || !currentRequest}>
                   <Gauge size={14} />
-                  {running ? "Simulating…" : "Simulate Safety"}
+                  {running ? "Simulating…" : "Simulate safety"}
                 </button>
                 <button
                   type="button"
@@ -354,92 +354,47 @@ export function SafetySimulator({
         </div>
 
         <div>
-          {error && (
-            <div className="badge badge-block" style={{ display: "flex", marginBottom: 10 }}>
-              {error}
-            </div>
-          )}
+          {error && <div className="notice notice-critical">{error}</div>}
           {!result && !error && (
-            <div className="muted" style={{ padding: "12px 0" }}>
+            <p className="sim-empty">
               Pick a preset or enter a candidate order, then run the simulation to see the deterministic verdict
               before anything is drafted.
-            </div>
+            </p>
           )}
           {result && sev && (
             <div aria-live="polite">
-              <div className={`sim-verdict sim-verdict-${sev}`}>
-                <ShieldAlert size={18} />
-                <div>
-                  <div style={{ fontWeight: 800, letterSpacing: "0.02em" }}>
-                    {VERDICT_TEXT[sev].label.toUpperCase()}
-                  </div>
-                  <div style={{ fontSize: 12.5 }}>{VERDICT_TEXT[sev].detail}</div>
-                </div>
+              <div className={`sim-verdict tone-${severityTone(sev)}`}>
+                <span className="sim-verdict-word">{VERDICT_TEXT[sev].label}</span>
+                <p className="sim-verdict-detail">{VERDICT_TEXT[sev].detail}</p>
               </div>
 
-              <div className="muted" style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px", margin: "8px 0" }}>
-                <span>
-                  Policy <span className="mono">{result.safety_report.policy_engine_version}</span>
-                </span>
-                <span>
-                  Readset <span className="mono">{result.safety_readset_sha256.slice(0, 12)}</span>
-                </span>
-                <span>
-                  Terminology <span className="mono">{result.terminology_sha256.slice(0, 8)}</span>
-                </span>
-                <span>Evaluated {new Date(result.evaluated_at).toLocaleTimeString()}</span>
+              <div className="sim-meta">
+                <span>policy {result.safety_report.policy_engine_version}</span>
+                <span>readset {result.safety_readset_sha256.slice(0, 12)}</span>
+                <span>terminology {result.terminology_sha256.slice(0, 8)}</span>
+                <span>evaluated {new Date(result.evaluated_at).toLocaleTimeString()}</span>
               </div>
 
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+              <div className="sim-tags">
                 {result.completeness === "complete" ? (
-                  <span className="badge badge-pass">Complete chart</span>
+                  <span className="tag">Complete chart</span>
                 ) : (
-                  <span className="badge badge-warn">Partial record — segments withheld</span>
+                  <span className="tag">Partial record · segments withheld</span>
                 )}
-                {result.simulation_only && <span className="badge badge-info">simulation_only</span>}
+                {result.simulation_only && <span className="tag tag-mono">simulation_only</span>}
               </div>
               {result.notices.map((n) => (
-                <div key={`${n.code}-${n.text}`} className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
-                  <span className="mono">{n.code}</span> {n.text}
-                </div>
+                <p key={`${n.code}-${n.text}`} className="sim-notice">
+                  <span className="mono">{n.code}</span>
+                  {n.text}
+                </p>
               ))}
 
-              {sortedFindings.length === 0 && <div className="muted">No findings.</div>}
-              {sortedFindings.map((f, idx) => (
-                <div key={`${f.rule_id}-${idx}`} className="sim-finding">
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "flex-start" }}>
-                    <strong>{f.title}</strong>
-                    <span className={severityClass(f.severity)}>{f.severity.toUpperCase()}</span>
-                  </div>
-                  <div className="mono muted" style={{ marginTop: 2 }}>
-                    {f.rule_id}
-                  </div>
-                  <div className="muted" style={{ marginTop: 4 }}>
-                    {f.rationale}
-                  </div>
-                  {f.evidence_refs.length > 0 && (
-                    <div className="sim-evidence">
-                      {f.evidence_refs.map((ref, ri) =>
-                        CITE_REF_RE.test(ref) ? (
-                          <button
-                            key={`${ref}-${ri}`}
-                            type="button"
-                            className="cite-chip"
-                            onClick={() => onCiteClick(ref)}
-                            title="Inspect FHIR provenance"
-                          >
-                            {ref}
-                          </button>
-                        ) : (
-                          <span key={`${ref}-${ri}`} className="mono">
-                            {ref}
-                          </span>
-                        )
-                      )}
-                    </div>
-                  )}
-                </div>
-              ))}
+              {findings.length === 0 ? (
+                <p className="sfc-empty">No findings.</p>
+              ) : (
+                <FindingRows findings={findings} onCiteClick={onCiteClick} />
+              )}
 
               <div className="sim-stage-row">
                 <button
@@ -448,31 +403,37 @@ export function SafetySimulator({
                   disabled={!canStage}
                   onClick={() => void handleStage()}
                 >
-                  <Pill size={14} />
                   {staging
                     ? "Staging…"
                     : isBlock
-                    ? "Stage Draft Anyway — Block override required at sign-off"
-                    : "Stage as Reviewable Draft Order"}
+                    ? "Stage draft (override required at sign-off)"
+                    : "Stage as reviewable draft"}
                 </button>
                 {!inSync && !running && (
-                  <span className="muted">Form changed since last simulation — re-run to stage.</span>
+                  <span className="sim-stage-hint">Form changed since last simulation — re-run to stage.</span>
                 )}
               </div>
-              {stageMsg && (
-                <div className="badge badge-pass" style={{ display: "flex", marginTop: 8 }}>
-                  {stageMsg}
-                </div>
-              )}
-              {stageErr && (
-                <div className="badge badge-block" style={{ display: "flex", marginTop: 8 }}>
-                  Staging failed: {stageErr}
+              {(stageMsg || stageErr) && (
+                <div className="sim-msgs">
+                  {stageMsg && (
+                    <div className="notice notice-ok">
+                      <div className="sim-msg-row">
+                        <span>{stageMsg}</span>
+                        {onOpenOrders && (
+                          <button type="button" className="link" onClick={onOpenOrders}>
+                            View in Orders →
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  {stageErr && <div className="notice notice-critical">Staging failed: {stageErr}</div>}
                 </div>
               )}
             </div>
           )}
         </div>
       </div>
-    </div>
+    </section>
   );
 }

@@ -9,6 +9,7 @@ import {
   ProposalSignCard,
   SafetyFindingsCard,
   SafetyStrip,
+  extractCiteRefs,
 } from "../components/ClinicalCards";
 import {
   LongitudinalClinicalChart,
@@ -31,10 +32,10 @@ import {
 } from "../types";
 import {
   Activity,
+  ArrowUp,
   AudioLines,
   ChartLine,
   Check,
-  Clock,
   Copy,
   FlaskConical,
   KeyRound,
@@ -44,36 +45,40 @@ import {
   Mic,
   Pill,
   RefreshCw,
-  Send,
-  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   X,
 } from "lucide-react";
+import "../styles/workspace.css";
 
-type CockpitTab = "overview" | "charts" | "simulator" | "meds" | "copilot";
+type CanvasView = "overview" | "trends" | "medications" | "simulator" | "assistant";
+type PaneTab = "assistant" | "evidence" | "orders";
 
-const COCKPIT_TABS: { id: CockpitTab; label: string }[] = [
-  { id: "overview", label: "Cockpit Overview" },
-  { id: "charts", label: "Lab & Med Charts" },
-  { id: "simulator", label: "Safety Simulator" },
-  { id: "meds", label: "Medications & Problems" },
-  { id: "copilot", label: "AI Copilot" },
-];
-
-function cockpitTabIcon(tab: CockpitTab) {
-  switch (tab) {
-    case "overview":
-      return <LayoutDashboard size={14} />;
-    case "charts":
-      return <ChartLine size={14} />;
-    case "simulator":
-      return <Activity size={14} />;
-    case "meds":
-      return <Pill size={14} />;
-    case "copilot":
-      return <Sparkles size={14} />;
-  }
-}
+const VIEW_META: Record<
+  CanvasView,
+  { label: string; eyebrow: string; title: string; Icon: typeof LayoutDashboard }
+> = {
+  overview: { label: "Overview", eyebrow: "Clinical overview", title: "At a glance", Icon: LayoutDashboard },
+  trends: { label: "Labs & trends", eyebrow: "Labs & trends", title: "Longitudinal labs & vitals", Icon: ChartLine },
+  medications: {
+    label: "Medications & problems",
+    eyebrow: "Medications & problems",
+    title: "Medication history & problem list",
+    Icon: Pill,
+  },
+  simulator: {
+    label: "Safety simulator",
+    eyebrow: "Safety simulator",
+    title: "Simulate an order before drafting",
+    Icon: Activity,
+  },
+  assistant: {
+    label: "Assistant cards",
+    eyebrow: "Assistant cards",
+    title: "Cards materialized by the assistant",
+    Icon: Sparkles,
+  },
+};
 
 const QUICK_COMMANDS = [
   "Show renal function, creatinine, and eGFR",
@@ -84,12 +89,35 @@ const QUICK_COMMANDS = [
   "Draft outpatient follow-up SOAP note",
 ];
 
+const COMPOSER_MAX_PX = 168;
+
 function mergeProposals(
   created: ClinicalProposal[],
   prev: ClinicalProposal[]
 ): ClinicalProposal[] {
   const seen = new Set(created.map((p) => p.proposal_id));
   return [...created, ...prev.filter((p) => !seen.has(p.proposal_id))];
+}
+
+/** Read a stored JWT, discarding (and clearing) malformed or expired tokens so no authed call fires with them. */
+function readStoredJwt(key: string, relatedKeys: string[] = []): string | undefined {
+  const tok = sessionStorage.getItem(key);
+  if (!tok) return undefined;
+  try {
+    const part = tok.split(".")[1];
+    if (!part) throw new Error("malformed");
+    const payload = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/"))) as { exp?: number };
+    if (typeof payload.exp === "number" && payload.exp * 1000 <= Date.now() + 30_000) throw new Error("expired");
+    return tok;
+  } catch {
+    for (const k of [key, ...relatedKeys]) sessionStorage.removeItem(k);
+    return undefined;
+  }
+}
+
+function splitCiteRef(ref: string): { resourceType: string; id: string } {
+  const [resourceType = ref, id = ""] = ref.split("#")[0].split("/");
+  return { resourceType, id };
 }
 
 export function ClinicianPage() {
@@ -101,9 +129,11 @@ export function ClinicianPage() {
   );
   const [redeemErr, setRedeemErr] = useState<string | null>(null);
 
-  const [clinicianJwt, setClinicianJwt] = useState<string | undefined>(
-    () => sessionStorage.getItem("nextehr_clinician_jwt") ?? undefined
+  const [clinicianJwt, setClinicianJwt] = useState<string | undefined>(() =>
+    readStoredJwt("nextehr_clinician_jwt", ["nextehr_clinician_id", "nextehr_clinician_name"])
   );
+  // True once the stored/issued JWT has been accepted by the single auth probe (listPatients) or a fresh login.
+  const [sessionVerified, setSessionVerified] = useState(false);
   const [loginId, setLoginId] = useState(
     () => sessionStorage.getItem("nextehr_clinician_id") ?? "clinician-demo-1"
   );
@@ -122,13 +152,18 @@ export function ClinicianPage() {
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [workspace, setWorkspace] = useState<WorkspaceResponse | null>(null);
+  const [lastQuery, setLastQuery] = useState("");
+  const [pendingQuery, setPendingQuery] = useState("");
+  const [queryErr, setQueryErr] = useState<string | null>(null);
   const [provenanceJson, setProvenanceJson] = useState<string | null>(null);
   const [provenanceTitle, setProvenanceTitle] = useState<string>("");
+  const [activeCiteRef, setActiveCiteRef] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
 
   // Bi-temporal point-in-time state
   const [asOfInput, setAsOfInput] = useState("");
   const [activeAsOf, setActiveAsOf] = useState<string | undefined>(undefined);
+  const [asOfOpen, setAsOfOpen] = useState(false);
 
   // Live Remote FHIR R4 sync state
   const [remoteStatus, setRemoteStatus] = useState<RemoteFhirStatus | null>(null);
@@ -148,27 +183,34 @@ export function ClinicianPage() {
   const [ambientBusy, setAmbientBusy] = useState(false);
   const [confirmedReadBacks, setConfirmedReadBacks] = useState<Record<number, boolean>>({});
   const [labBanner, setLabBanner] = useState<string | null>(null);
-  const [showClinicianMcp, setShowClinicianMcp] = useState(false);
+  const [showDevDrawer, setShowDevDrawer] = useState(false);
   const [mcpCopied, setMcpCopied] = useState(false);
-  const [cockpitTab, setCockpitTab] = useState<CockpitTab>("overview");
+
+  // Workspace layout state
+  const [view, setView] = useState<CanvasView>("overview");
+  const [paneTab, setPaneTab] = useState<PaneTab>("assistant");
   const [organLens, setOrganLens] = useState<OrganLens>("all");
 
   const queryAbortRef = useRef<AbortController | null>(null);
   const ambientAbortRef = useRef<AbortController | null>(null);
   const requestGenRef = useRef(0);
+  const provenanceGenRef = useRef(0);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const patientIdRef = useRef(patientId);
   patientIdRef.current = patientId;
 
   const activeShareSession = shareId ? shareSession : undefined;
 
+  // Public endpoint, only needed for the login hint.
   useEffect(() => {
+    if (clinicianJwt) return;
     const controller = new AbortController();
     api.demoAccounts(controller.signal).then(setDemoInfo).catch(() => null);
     return () => controller.abort();
-  }, []);
+  }, [clinicianJwt]);
 
   useEffect(() => {
-    if (shareId || !clinicianJwt) {
+    if (shareId || !clinicianJwt || !sessionVerified) {
       setRemoteStatus(null);
       return;
     }
@@ -178,32 +220,48 @@ export function ClinicianPage() {
       .then(setRemoteStatus)
       .catch(() => null);
     return () => controller.abort();
-  }, [shareId, clinicianJwt]);
+  }, [shareId, clinicianJwt, sessionVerified]);
+
+  // Composer auto-grow
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX_PX)}px`;
+  }, [query, paneTab]);
 
   // Reset transient share / query / drawer state when switching between /clinician and /share/:shareId
   useEffect(() => {
     requestGenRef.current += 1;
+    provenanceGenRef.current += 1;
     queryAbortRef.current?.abort();
     ambientAbortRef.current?.abort();
     setShareSession(undefined);
     setPasscode("");
     setRedeemErr(null);
     setWorkspace(null);
+    setLastQuery("");
+    setPendingQuery("");
+    setQueryErr(null);
     setAmbientResult(null);
     setShowAmbient(false);
-    setShowClinicianMcp(false);
+    setShowDevDrawer(false);
     setMcpCopied(false);
     setProvenanceJson(null);
     setProvenanceTitle("");
+    setActiveCiteRef(null);
     setChartErr(null);
     setSyncBanner(null);
     setLabBanner(null);
     setActiveAsOf(undefined);
     setAsOfInput("");
-    setCockpitTab("overview");
+    setAsOfOpen(false);
+    setView("overview");
+    setPaneTab(shareId ? "evidence" : "assistant");
     setOrganLens("all");
   }, [shareId]);
 
+  // Single auth probe for a stored JWT: everything else waits for sessionVerified.
   useEffect(() => {
     if (shareId || !clinicianJwt) return;
     const controller = new AbortController();
@@ -212,9 +270,10 @@ export function ClinicianPage() {
       .then((list) => {
         if (controller.signal.aborted) return;
         setPatients(list);
-        if (list.length > 0 && !list.some((p) => p.patient_id === patientId)) {
+        if (list.length > 0 && !list.some((p) => p.patient_id === patientIdRef.current)) {
           setPatientId(list[0].patient_id);
         }
+        setSessionVerified(true);
       })
       .catch((err) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
@@ -243,7 +302,7 @@ export function ClinicianPage() {
   useEffect(() => {
     if (shareId) {
       if (!activeShareSession) return;
-    } else if (!clinicianJwt) {
+    } else if (!clinicianJwt || !sessionVerified) {
       return;
     }
 
@@ -278,7 +337,20 @@ export function ClinicianPage() {
     });
 
     return () => controller.abort();
-  }, [patientId, shareId, activeShareSession, activeAsOf, clinicianJwt]);
+  }, [patientId, shareId, activeShareSession, activeAsOf, clinicianJwt, sessionVerified]);
+
+  // Escape closes any open drawer
+  useEffect(() => {
+    if (!showAmbient && !showDevDrawer) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setShowAmbient(false);
+        setShowDevDrawer(false);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showAmbient, showDevDrawer]);
 
   async function handleClinicianSignIn(e: React.FormEvent) {
     e.preventDefault();
@@ -289,6 +361,7 @@ export function ClinicianPage() {
       sessionStorage.setItem("nextehr_clinician_id", res.clinician_id);
       sessionStorage.setItem("nextehr_clinician_name", res.display_name);
       setClinicianJwt(res.access_token);
+      setSessionVerified(true);
       setLoginId(res.clinician_id);
       setClinicianName(res.display_name);
       setLoginPasscode("");
@@ -299,29 +372,37 @@ export function ClinicianPage() {
 
   function handleLogout() {
     requestGenRef.current += 1;
+    provenanceGenRef.current += 1;
     queryAbortRef.current?.abort();
     ambientAbortRef.current?.abort();
     sessionStorage.removeItem("nextehr_clinician_jwt");
     sessionStorage.removeItem("nextehr_clinician_id");
     sessionStorage.removeItem("nextehr_clinician_name");
     setClinicianJwt(undefined);
+    setSessionVerified(false);
     setChart(null);
     setSafetyReport(null);
     setWorkspace(null);
+    setLastQuery("");
+    setPendingQuery("");
+    setQueryErr(null);
     setProposals([]);
     setPatients([]);
     setAmbientResult(null);
     setShowAmbient(false);
-    setShowClinicianMcp(false);
+    setShowDevDrawer(false);
     setMcpCopied(false);
     setProvenanceJson(null);
     setProvenanceTitle("");
+    setActiveCiteRef(null);
     setSyncBanner(null);
     setLabBanner(null);
     setChartErr(null);
     setActiveAsOf(undefined);
     setAsOfInput("");
-    setCockpitTab("overview");
+    setAsOfOpen(false);
+    setView("overview");
+    setPaneTab("assistant");
     setOrganLens("all");
   }
 
@@ -340,6 +421,18 @@ export function ClinicianPage() {
     }
   }
 
+  function lockShare() {
+    provenanceGenRef.current += 1;
+    setShareSession(undefined);
+    setChart(null);
+    setSafetyReport(null);
+    setProvenanceJson(null);
+    setProvenanceTitle("");
+    setActiveCiteRef(null);
+    setView("overview");
+    setPaneTab("evidence");
+  }
+
   async function runCommand(cmdText?: string) {
     if (shareId || !clinicianJwt || activeAsOf) return;
     const text = (cmdText ?? query).trim();
@@ -351,20 +444,24 @@ export function ClinicianPage() {
     const targetPid = patientId;
     const gen = ++requestGenRef.current;
 
+    setPaneTab("assistant");
+    setPendingQuery(text);
     setLoading(true);
+    setQueryErr(null);
     setChartErr(null);
     try {
       const res = await api.clinicianQuery(targetPid, text, clinicianJwt, controller.signal);
-      if (controller.signal.aborted || gen !== requestGenRef.current || targetPid !== patientId) {
+      if (controller.signal.aborted || gen !== requestGenRef.current || targetPid !== patientIdRef.current) {
         return;
       }
       setWorkspace(res.workspace);
+      setLastQuery(text);
       setChart(res.chart);
       setSafetyReport(res.safety_findings);
       if (res.created_proposals.length > 0) {
         setProposals((prev) => mergeProposals(res.created_proposals, prev));
+        setPaneTab("orders");
       }
-      setCockpitTab("copilot");
       if (!cmdText) setQuery("");
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -372,10 +469,11 @@ export function ClinicianPage() {
         handleLogout();
         return;
       }
-      setChartErr(err instanceof Error ? err.message : String(err));
+      setQueryErr(err instanceof Error ? err.message : String(err));
     } finally {
       if (gen === requestGenRef.current) {
         setLoading(false);
+        setPendingQuery("");
       }
     }
   }
@@ -390,7 +488,7 @@ export function ClinicianPage() {
     setChartErr(null);
     try {
       const res = await api.ambientExtract(targetPid, transcript, clinicianJwt, controller.signal);
-      if (controller.signal.aborted || targetPid !== patientId) return;
+      if (controller.signal.aborted || targetPid !== patientIdRef.current) return;
       setAmbientResult({ sourcePatientId: targetPid, extraction: res });
       setConfirmedReadBacks({});
     } catch (err) {
@@ -432,6 +530,7 @@ export function ClinicianPage() {
       );
       setProposals((prev) => mergeProposals([prop], prev));
       setShowAmbient(false);
+      setPaneTab("orders");
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         handleLogout();
@@ -475,10 +574,15 @@ export function ClinicianPage() {
       );
       const list = await api.listPatients(clinicianJwt);
       setPatients(list);
+      provenanceGenRef.current += 1;
       setWorkspace(null);
+      setLastQuery("");
+      setQueryErr(null);
       setAmbientResult(null);
       setLabBanner(null);
       setProvenanceJson(null);
+      setProvenanceTitle("");
+      setActiveCiteRef(null);
       setOrganLens("all");
       setPatientId(res.patient_id);
     } catch (err) {
@@ -497,7 +601,7 @@ export function ClinicianPage() {
       (window as unknown as Record<string, unknown>).SpeechRecognition ||
       (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
     if (!SpeechRec) {
-      setChartErr("Browser speech recognition unavailable here — use OS dictation or type directly.");
+      setQueryErr("Browser speech recognition unavailable here — use OS dictation or type directly.");
       return;
     }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -519,7 +623,12 @@ export function ClinicianPage() {
     const clean = citeRef.split("#")[0];
     const [rtype, rid] = clean.split("/");
     if (!rtype || !rid) return;
+    const gen = ++provenanceGenRef.current;
     setChartErr(null);
+    setActiveCiteRef(citeRef);
+    setProvenanceTitle(citeRef);
+    setProvenanceJson(null);
+    setPaneTab("evidence");
     try {
       const raw = await api.getRawResource(
         patientId,
@@ -528,35 +637,54 @@ export function ClinicianPage() {
         activeShareSession,
         shareId ? undefined : clinicianJwt
       );
+      if (gen !== provenanceGenRef.current) return;
       setProvenanceTitle(citeRef);
       setProvenanceJson(JSON.stringify(raw, null, 2));
     } catch (err) {
+      if (gen !== provenanceGenRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         if (shareId) setShareSession(undefined);
         else handleLogout();
         return;
       }
+      setActiveCiteRef(null);
+      setProvenanceTitle("");
       setChartErr(err instanceof Error ? err.message : String(err));
     }
   }
 
+  function clearProvenance() {
+    provenanceGenRef.current += 1;
+    setActiveCiteRef(null);
+    setProvenanceJson(null);
+    setProvenanceTitle("");
+  }
+
   function handlePatientSelect(newPid: string) {
     requestGenRef.current += 1;
+    provenanceGenRef.current += 1;
     queryAbortRef.current?.abort();
     ambientAbortRef.current?.abort();
     setLoading(false);
     setAmbientBusy(false);
     setPatientId(newPid);
     setWorkspace(null);
+    setLastQuery("");
+    setPendingQuery("");
+    setQueryErr(null);
     setAmbientResult(null);
     setShowAmbient(false);
     setLabBanner(null);
     setSyncBanner(null);
     setProvenanceJson(null);
     setProvenanceTitle("");
+    setActiveCiteRef(null);
     setChartErr(null);
     setActiveAsOf(undefined);
     setAsOfInput("");
+    setAsOfOpen(false);
+    setView("overview");
+    setPaneTab("assistant");
     setOrganLens("all");
   }
 
@@ -570,6 +698,7 @@ export function ClinicianPage() {
       const prop = await api.createProposal(targetPid, kind, clinicianJwt);
       if (targetPid === patientIdRef.current) {
         setProposals((prev) => mergeProposals([prop], prev));
+        setPaneTab("orders");
       }
       return prop;
     } catch (err) {
@@ -580,39 +709,74 @@ export function ClinicianPage() {
     }
   }
 
+  function goLive() {
+    setAsOfInput("");
+    setActiveAsOf(undefined);
+    setAsOfOpen(false);
+  }
+
+  function submitAsOf(e: React.FormEvent) {
+    e.preventDefault();
+    const v = asOfInput.trim();
+    setActiveAsOf(v || undefined);
+    if (!v) setAsOfOpen(false);
+  }
+
+  function reloadChartAfterSign() {
+    loadChart(patientId, activeShareSession, activeAsOf, clinicianJwt).catch((err) => {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setChartErr(err instanceof Error ? err.message : String(err));
+    });
+  }
+
+  function scrollToHazards() {
+    window.requestAnimationFrame(() =>
+      document
+        .getElementById("cockpit-hazards")
+        ?.scrollIntoView({ behavior: "smooth", block: "start" })
+    );
+  }
+
+  /* ───────────── pre-auth screens ───────────── */
+
   if (shareId && !activeShareSession) {
     return (
-      <div className="container" style={{ maxWidth: 480, paddingTop: 56 }}>
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <Lock size={16} style={{ verticalAlign: "text-bottom", marginRight: 8 }} />
-              Redeem Patient Doctor Share Link
-            </h2>
-          </div>
-          <p className="muted">
-            Zero-leakage capability link: PHI is never exposed on GET. Enter the patient&apos;s
-            passcode to mint a time-boxed read-only clinician session.
+      <div className="ws-auth">
+        <div className="card auth-card">
+          <span className="eyebrow">Doctor share link</span>
+          <h1 className="auth-title">Unlock shared chart</h1>
+          <p className="auth-lede">
+            Zero-leakage capability link: no PHI is exposed until the patient&apos;s passcode
+            mints a time-boxed, read-only clinician session.
           </p>
-          <form onSubmit={handleRedeem} style={{ display: "grid", gap: 10 }}>
-            <input
-              className="input"
-              placeholder="Clinician Name & Credentials"
-              value={clinicianName}
-              onChange={(e) => setClinicianName(e.target.value)}
-              required
-            />
-            <input
-              className="input"
-              type="password"
-              placeholder="Share Passcode"
-              value={passcode}
-              onChange={(e) => setPasscode(e.target.value)}
-              required
-            />
-            {redeemErr && <div className="badge badge-block">{redeemErr}</div>}
+          <form className="auth-form" onSubmit={handleRedeem}>
+            <label>
+              Clinician name &amp; credentials
+              <input
+                className="input"
+                autoComplete="name"
+                value={clinicianName}
+                onChange={(e) => setClinicianName(e.target.value)}
+                required
+              />
+            </label>
+            <label>
+              Share passcode
+              <input
+                className="input"
+                type="password"
+                autoComplete="one-time-code"
+                value={passcode}
+                onChange={(e) => setPasscode(e.target.value)}
+                required
+              />
+            </label>
+            {redeemErr && <div className="notice notice-critical">{redeemErr}</div>}
             <button type="submit" className="btn btn-primary">
-              Unlock Shared Chart
+              Unlock shared chart
             </button>
           </form>
         </div>
@@ -622,48 +786,53 @@ export function ClinicianPage() {
 
   if (!shareId && !clinicianJwt) {
     return (
-      <div className="container" style={{ maxWidth: 480, paddingTop: 56 }}>
-        <div className="card">
-          <div className="card-header">
-            <h2 className="card-title">
-              <Lock size={16} style={{ verticalAlign: "text-bottom", marginRight: 8 }} />
-              Clinician Authentication Required
-            </h2>
-          </div>
-          <p className="muted">
-            NextEHR enforces deny-by-default JWT authentication for all clinical workspace routes.
-          </p>
+      <div className="ws-auth">
+        <div className="card auth-card">
+          <span className="eyebrow">Clinician workspace</span>
+          <h1 className="auth-title">Sign in</h1>
+          <p className="auth-lede">Deny-by-default JWT authentication protects every clinical route.</p>
           {demoInfo?.enabled && (
-            <div className="badge badge-info" style={{ marginBottom: 12 }}>
-              Synthetic Sandbox • Demo clinician ID: clinician-demo-1 • Demo passcode: 4829
+            <div className="auth-hint">
+              Synthetic sandbox · ID <span className="mono">clinician-demo-1</span> · passcode{" "}
+              <span className="mono">4829</span>
             </div>
           )}
-          <form onSubmit={handleClinicianSignIn} style={{ display: "grid", gap: 10 }}>
-            <input
-              className="input"
-              placeholder="Clinician ID (e.g. clinician-demo-1)"
-              value={loginId}
-              onChange={(e) => setLoginId(e.target.value)}
-              required
-            />
-            <input
-              className="input"
-              placeholder="Clinician Display Name"
-              value={loginName}
-              onChange={(e) => setLoginName(e.target.value)}
-              required
-            />
-            <input
-              className="input"
-              type="password"
-              placeholder="Clinician Passcode"
-              value={loginPasscode}
-              onChange={(e) => setLoginPasscode(e.target.value)}
-              required
-            />
-            {loginErr && <div className="badge badge-block">{loginErr}</div>}
+          <form className="auth-form" onSubmit={handleClinicianSignIn}>
+            <label>
+              Clinician ID
+              <input
+                className="input"
+                autoComplete="username"
+                placeholder="clinician-demo-1"
+                value={loginId}
+                onChange={(e) => setLoginId(e.target.value)}
+                required
+              />
+            </label>
+            <label>
+              Display name
+              <input
+                className="input"
+                autoComplete="name"
+                value={loginName}
+                onChange={(e) => setLoginName(e.target.value)}
+                required
+              />
+            </label>
+            <label>
+              Passcode
+              <input
+                className="input"
+                type="password"
+                autoComplete="current-password"
+                value={loginPasscode}
+                onChange={(e) => setLoginPasscode(e.target.value)}
+                required
+              />
+            </label>
+            {loginErr && <div className="notice notice-critical">{loginErr}</div>}
             <button type="submit" className="btn btn-primary">
-              Sign In & Launch Clinician Workspace
+              Sign in
             </button>
           </form>
         </div>
@@ -671,13 +840,30 @@ export function ClinicianPage() {
     );
   }
 
+  /* ───────────── signed-in / share-session workspace ───────────── */
+
   const visibleCards: CardRef[] = workspace?.cards ?? [];
   const replayMode = Boolean(activeAsOf);
-  const visibleTabs = shareId
-    ? COCKPIT_TABS.filter((t) => t.id === "overview" || t.id === "charts" || t.id === "meds")
-    : COCKPIT_TABS;
-  const activeTab: CockpitTab =
-    shareId && (cockpitTab === "simulator" || cockpitTab === "copilot") ? "overview" : cockpitTab;
+  const isShare = Boolean(shareId);
+
+  const viewIds: CanvasView[] = isShare
+    ? ["overview", "trends", "medications"]
+    : [
+        "overview",
+        "trends",
+        "medications",
+        "simulator",
+        ...(visibleCards.length > 0 ? (["assistant"] as CanvasView[]) : []),
+      ];
+  const activeView: CanvasView = viewIds.includes(view) ? view : "overview";
+  const activePane: PaneTab = isShare ? "evidence" : paneTab;
+  const viewMeta = VIEW_META[activeView];
+
+  const citeRefs = workspace ? extractCiteRefs(workspace.direct_answer.narrative) : [];
+  const pendingProposals = proposals.filter((p) => p.status === "pending_review");
+  const pendingCount = pendingProposals.length;
+  const hasBlock = pendingProposals.some((p) => p.safety_report.overall_severity === "block");
+
   const clinicianMcpConfigJson = clinicianJwt
     ? JSON.stringify(
         {
@@ -706,596 +892,892 @@ export function ClinicianPage() {
     }
   }
 
-  return (
-    <div>
-      {chart && <SafetyStrip chart={chart} />}
+  function openDeveloperDrawer() {
+    setMcpCopied(false);
+    setShowDevDrawer(true);
+  }
 
-      <div className="container container-wide">
-        {shareId ? (
-          <div
-            className="badge badge-info"
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: 12,
-            }}
-          >
-            <span>
-              <Lock size={13} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-              Read-Only Doctor Share Session ({clinicianName}) — Consent Filters Enforced
-            </span>
-            <button
-              type="button"
-              className="btn"
-              style={{ padding: "4px 10px", fontSize: 12 }}
-              onClick={() => {
-                setShareSession(undefined);
-                setChart(null);
-                setSafetyReport(null);
-                setProvenanceJson(null);
-              }}
-            >
-              Lock / Re-enter Passcode
-            </button>
-          </div>
-        ) : (
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 10,
-              marginBottom: 14,
-            }}
-          >
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <span className="badge badge-pass">
-                <ShieldCheck size={13} /> Clinician JWT Active ({loginId})
-              </span>
-              <button
-                type="button"
-                className="btn"
-                disabled={replayMode}
-                onClick={() => setShowAmbient(true)}
-              >
-                <AudioLines size={14} /> Ambient SOAP & Read-Back
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={replayMode}
-                onClick={handleOrderRenalLabs}
-              >
-                <FlaskConical size={14} /> Order BMP+A1c (Health Gorilla)
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setMcpCopied(false);
-                  setShowClinicianMcp(true);
-                }}
-              >
-                <KeyRound size={14} /> Clinician MCP (<code>/mcp/clinician</code>)
-              </button>
-              <button type="button" className="btn" onClick={handleLogout}>
-                <LogOut size={14} /> Sign Out
-              </button>
-            </div>
+  const patientSelect =
+    patients.length > 0 ? (
+      <select
+        className="input input-sm"
+        aria-label="Active patient"
+        value={patientId}
+        onChange={(e) => handlePatientSelect(e.target.value)}
+      >
+        {patients.map((p) => (
+          <option key={p.patient_id} value={p.patient_id}>
+            {p.display_name} ({p.resource_count})
+          </option>
+        ))}
+      </select>
+    ) : (
+      <span className="muted">{chart?.safety_banner.patient_name ?? patientId}</span>
+    );
 
-            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-              <Clock size={14} className="muted" />
-              <input
-                className="input"
-                style={{ width: 205, padding: "6px 10px", fontSize: 12 }}
-                placeholder="Bi-temporal as_of RFC3339..."
-                value={asOfInput}
-                onChange={(e) => setAsOfInput(e.target.value)}
-              />
-              <button
-                type="button"
-                className="pill"
-                onClick={() => setActiveAsOf(asOfInput.trim() || undefined)}
-              >
-                {activeAsOf ? "Replay" : "As Of"}
-              </button>
-              {activeAsOf && (
+  const timeControls = (
+    <>
+      <div className="seg seg-sm seg-fill" role="group" aria-label="Chart time">
+        <button
+          type="button"
+          className={`seg-btn${!activeAsOf ? " is-active" : ""}`}
+          aria-pressed={!activeAsOf}
+          onClick={goLive}
+        >
+          Live
+        </button>
+        <button
+          type="button"
+          className={`seg-btn${activeAsOf ? " is-active" : ""}`}
+          aria-pressed={Boolean(activeAsOf)}
+          aria-expanded={asOfOpen || Boolean(activeAsOf)}
+          onClick={() => setAsOfOpen((o) => !o || Boolean(activeAsOf))}
+        >
+          As of…
+        </button>
+      </div>
+      {(asOfOpen || activeAsOf) && (
+        <form className="ws-asof" onSubmit={submitAsOf}>
+          <input
+            className="input input-sm mono"
+            aria-label="Replay chart as of (RFC3339)"
+            placeholder="RFC3339, e.g. 2026-11-01T00:00:00Z"
+            value={asOfInput}
+            onChange={(e) => setAsOfInput(e.target.value)}
+          />
+          <button type="submit" className="btn btn-sm">
+            Replay
+          </button>
+        </form>
+      )}
+    </>
+  );
+
+  /* pane bodies */
+
+  const assistantBody = (
+    <>
+      {replayMode && (
+        <div className="notice notice-watch">The assistant is disabled during historical replay.</div>
+      )}
+      {queryErr && <div className="notice notice-critical">{queryErr}</div>}
+      {!workspace && !loading ? (
+        <div className="pane-empty">
+          <span className="eyebrow">Assistant</span>
+          <h3 className="pane-empty-title">Ask the chart.</h3>
+          <p>
+            Answers are grounded in this patient&apos;s FHIR record and cited to source. Drafts go
+            to Orders for your signature.
+          </p>
+          <ul className="pane-suggest">
+            {QUICK_COMMANDS.map((c) => (
+              <li key={c}>
                 <button
                   type="button"
-                  className="pill"
-                  onClick={() => {
-                    setAsOfInput("");
-                    setActiveAsOf(undefined);
-                  }}
+                  className="pane-suggest-item"
+                  onClick={() => runCommand(c)}
+                  disabled={replayMode || loading}
                 >
-                  Live
+                  {c}
                 </button>
-              )}
-              {patients.length > 0 && (
-                <select
-                  className="input"
-                  style={{ width: 230, padding: "6px 10px" }}
-                  value={patientId}
-                  onChange={(e) => handlePatientSelect(e.target.value)}
-                >
-                  {patients.map((p) => (
-                    <option key={p.patient_id} value={p.patient_id}>
-                      {p.display_name} ({p.resource_count})
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-          </div>
-        )}
-
-        {!shareId && remoteStatus?.configured && (
-          <div
-            className="card"
-            style={{
-              padding: "10px 14px",
-              marginBottom: 12,
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 10,
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <span className="badge badge-pass">Live FHIR R4 Connected ({remoteStatus.vendor})</span>
-              <span className="mono muted">{remoteStatus.base_url}</span>
-            </div>
-            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-              <input
-                className="input"
-                style={{ width: 175, padding: "6px 10px", fontSize: 12 }}
-                placeholder="Remote Patient ID"
-                value={remotePatientInput}
-                onChange={(e) => setRemotePatientInput(e.target.value)}
-              />
-              <button type="button" className="btn" disabled={syncing} onClick={handleSyncHelios}>
-                <RefreshCw size={14} /> {syncing ? "Syncing..." : `Sync from ${remoteStatus.vendor ?? "FHIR R4"}`}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {activeAsOf && (
-          <div className="badge badge-warn" style={{ display: "flex", marginBottom: 12 }}>
-            HISTORICAL REPLAY MODE — Viewing frozen snapshot as of {activeAsOf}. Live copilot
-            narrative, drafting, and signing are disabled until returning to Live mode.
-          </div>
-        )}
-
-        {syncBanner && (
-          <div className="badge badge-pass" style={{ display: "flex", marginBottom: 10 }}>
-            {syncBanner}
-          </div>
-        )}
-
-        {labBanner && (
-          <div className="badge badge-info" style={{ display: "flex", marginBottom: 10 }}>
-            {labBanner}
-          </div>
-        )}
-
-        {chartErr && (
-          <div className="badge badge-block" style={{ display: "flex", marginBottom: 10 }}>
-            {chartErr}
-          </div>
-        )}
-
-        {chart?.notices.map((n, i) => (
-          <div key={i} className="badge badge-indeterminate" style={{ display: "flex", marginBottom: 10 }}>
-            {n.text}
-          </div>
-        ))}
-
-        <div className="cockpit-tabs" role="tablist" aria-label="Visual Clinical Cockpit Views">
-          {visibleTabs.map((t) => {
-            const active = activeTab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={`cockpit-tab ${active ? "active" : ""}`}
-                onClick={() => setCockpitTab(t.id)}
-              >
-                {cockpitTabIcon(t.id)}
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
+              </li>
+            ))}
+          </ul>
         </div>
-
-        <div className="cockpit-panel" role="tabpanel">
-          {!chart ? (
-            !chartErr && (
-              <div className="card muted" style={{ padding: "24px" }}>
-                Loading compiled chart…
-              </div>
-            )
-          ) : (
+      ) : (
+        <div className="pane-thread" aria-live="polite">
+          {workspace && (
             <>
-              {activeTab === "overview" && (
-                <>
-                  <OrganSystemKpiGrid
-                    chart={chart}
-                    safetyReport={safetyReport}
-                    activeLens={organLens}
-                    onFocusLens={(l) => {
-                      setOrganLens(l);
-                      setCockpitTab("charts");
-                    }}
-                    onFocusHazards={() =>
-                      document
-                        .getElementById("cockpit-hazards")
-                        ?.scrollIntoView({ behavior: "smooth" })
-                    }
-                  />
-                  <LongitudinalClinicalChart
-                    chart={chart}
-                    compact
-                    lens={organLens}
-                    onLensChange={setOrganLens}
-                    onCiteClick={inspectProvenance}
-                  />
-                  {safetyReport && (
-                    <div id="cockpit-hazards">
-                      <SafetyFindingsCard report={safetyReport} />
-                    </div>
+              {lastQuery && <div className="pane-q">{lastQuery}</div>}
+              <div className="pane-a">
+                <div className="pane-a-meta">
+                  {workspace.direct_answer.flagged_unverified_count === 0 ? (
+                    <span className="status status-ok">Provenance verified</span>
+                  ) : (
+                    <span className="status status-watch">
+                      {workspace.direct_answer.flagged_unverified_count} unverified segment
+                      {workspace.direct_answer.flagged_unverified_count === 1 ? "" : "s"}
+                    </span>
                   )}
-                </>
-              )}
-
-              {activeTab === "charts" && (
-                <>
-                  <LongitudinalClinicalChart
-                    chart={chart}
-                    lens={organLens}
-                    onLensChange={setOrganLens}
+                </div>
+                <div className="pane-answer">
+                  <CitedText
+                    text={workspace.direct_answer.narrative}
                     onCiteClick={inspectProvenance}
+                    activeCiteRef={activeCiteRef}
                   />
-                  <LabTrendCard chart={chart} focusCodes={[]} onCiteClick={inspectProvenance} />
-                </>
-              )}
-
-              {activeTab === "simulator" && !shareId && clinicianJwt && (
-                <SafetySimulator
-                  key={patientId}
-                  patientId={patientId}
-                  clinicianJwt={clinicianJwt}
-                  disabled={replayMode}
-                  disabledReason="Historical replay is read-only — return to Live to simulate."
-                  onStageProposal={stageSimulatedOrder}
-                  onCiteClick={inspectProvenance}
-                  onUnauthorized={handleLogout}
-                />
-              )}
-
-              {activeTab === "meds" && (
-                <>
-                  <div className="card">
-                    <div className="card-header">
-                      <h3 className="card-title">Medication Timeline</h3>
-                    </div>
-                    <MedicationTimelineStrip chart={chart} onCiteClick={inspectProvenance} />
-                  </div>
-                  <MedicationTimelineCard chart={chart} onCiteClick={inspectProvenance} />
-                  <ProblemSummaryCard chart={chart} />
-                </>
-              )}
-
-              {activeTab === "copilot" &&
-                !shareId &&
-                (replayMode ? (
-                  <div className="badge badge-warn" style={{ display: "flex" }}>
-                    AI Copilot is disabled during historical replay.
-                  </div>
-                ) : (
-                  <>
-                    {!workspace && (
-                      <div className="card" style={{ textAlign: "center", padding: "36px 24px" }}>
-                        <h2 style={{ margin: "0 0 8px", fontSize: 20 }}>AI Copilot Ready</h2>
-                        <p className="muted" style={{ maxWidth: 520, margin: "0 auto 18px" }}>
-                          No cluttered tabs. Ask anything below or click a prompt chip to
-                          materialize only the clinical cards and safety checks needed right now.
-                        </p>
-                        <div
-                          style={{
-                            display: "flex",
-                            flexWrap: "wrap",
-                            gap: 8,
-                            justifyContent: "center",
-                          }}
-                        >
-                          {QUICK_COMMANDS.map((cmd) => (
-                            <button
-                              key={cmd}
-                              type="button"
-                              className="pill"
-                              disabled={replayMode}
-                              onClick={() => runCommand(cmd)}
-                            >
-                              {cmd}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {workspace && (
-                      <div className="card" style={{ borderColor: "#cbd5e1" }}>
-                        <div className="card-header">
-                          <h3 className="card-title">Grounded Clinical Synthesis</h3>
-                          {workspace.direct_answer.flagged_unverified_count === 0 ? (
-                            <span className="badge badge-pass">100% Provenance Verified</span>
-                          ) : (
-                            <span className="badge badge-warn">
-                              {workspace.direct_answer.flagged_unverified_count} Unverified
-                              Segment(s)
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: 15, lineHeight: 1.6 }}>
-                          <CitedText
-                            text={workspace.direct_answer.narrative}
-                            onCiteClick={inspectProvenance}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {visibleCards.map((card, idx) => {
-                      if (card.card_type === "lab_trend_card") {
-                        return (
-                          <LabTrendCard
-                            key={idx}
-                            chart={chart}
-                            focusCodes={card.focus_codes}
-                            onCiteClick={inspectProvenance}
-                          />
-                        );
-                      }
-                      if (card.card_type === "medication_timeline_card") {
-                        return (
-                          <MedicationTimelineCard
-                            key={idx}
-                            chart={chart}
-                            onCiteClick={inspectProvenance}
-                          />
-                        );
-                      }
-                      if (card.card_type === "problem_summary_card") {
-                        return <ProblemSummaryCard key={idx} chart={chart} />;
-                      }
-                      if (card.card_type === "safety_findings_card" && safetyReport) {
-                        return <SafetyFindingsCard key={idx} report={safetyReport} />;
-                      }
-                      return null;
-                    })}
-                  </>
-                ))}
+                </div>
+                {visibleCards.length > 0 && (
+                  <button type="button" className="link" onClick={() => setView("assistant")}>
+                    Open {visibleCards.length} card{visibleCards.length === 1 ? "" : "s"} in canvas →
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+          {loading && (
+            <>
+              {pendingQuery && <div className="pane-q">{pendingQuery}</div>}
+              <div className="pane-thinking">Reading the chart…</div>
             </>
           )}
         </div>
+      )}
+    </>
+  );
 
-        {!shareId && proposals.length > 0 && (
-          <div style={{ marginTop: 18 }}>
-            <div className="muted" style={{ fontWeight: 650, marginBottom: 8 }}>
-              Two-Phase Clinical Proposals (Human Sign-Off Gate)
-            </div>
-            {proposals.slice(0, 5).map((p) => (
-              <ProposalSignCard
-                key={p.proposal_id}
-                proposal={p}
-                clinicianJwt={clinicianJwt}
-                replayMode={replayMode}
-                remoteFhirConfigured={remoteStatus?.configured}
-                remoteVendor={remoteStatus?.vendor}
-                onSigned={() => loadChart(patientId, activeShareSession, activeAsOf, clinicianJwt)}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-
-      {!shareId && (cockpitTab === "overview" || cockpitTab === "copilot") && (
-        <div className="command-dock">
-          <div className="command-inner">
-            <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
-              {QUICK_COMMANDS.slice(0, 4).map((cmd) => (
+  const evidenceBody = (
+    <>
+      {isShare && (
+        <div className="notice notice-info">
+          Read-only share session — consent filters enforced. Assistant and Orders are unavailable.
+        </div>
+      )}
+      {citeRefs.length === 0 && !activeCiteRef ? (
+        <div className="pane-empty">
+          <span className="eyebrow">Evidence</span>
+          <p>No sources yet. Click any chart point, medication, or citation to inspect its FHIR source.</p>
+        </div>
+      ) : (
+        <>
+          {citeRefs.length > 0 && (
+            <>
+              <div className="eyebrow ev-group">This patient</div>
+              <ol className="ev-list">
+                {citeRefs.map((ref, i) => {
+                  const { resourceType, id } = splitCiteRef(ref);
+                  return (
+                    <li key={ref} className={`ev-item${ref === activeCiteRef ? " is-active" : ""}`}>
+                      <span className="ev-num">{i + 1}</span>
+                      <div className="ev-body">
+                        <div className="ev-title">
+                          {resourceType} · {id}
+                        </div>
+                        <button
+                          type="button"
+                          className={`cite-chip${ref === activeCiteRef ? " is-active" : ""}`}
+                          onClick={() => inspectProvenance(ref)}
+                        >
+                          {ref}
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+            </>
+          )}
+          {activeCiteRef && (
+            <section className="ev-detail" aria-label="FHIR source">
+              <div className="ev-detail-head">
+                <span className="eyebrow">FHIR source</span>
+                <span className="mono" title={provenanceTitle}>
+                  {provenanceTitle}
+                </span>
                 <button
-                  key={cmd}
                   type="button"
-                  className="pill"
-                  disabled={replayMode}
-                  onClick={() => runCommand(cmd)}
+                  className="btn btn-ghost btn-sm btn-icon"
+                  aria-label="Close source"
+                  onClick={clearProvenance}
                 >
-                  {cmd}
+                  <X size={14} />
                 </button>
-              ))}
+              </div>
+              {provenanceJson ? (
+                <pre className="code-box ev-json">{provenanceJson}</pre>
+              ) : (
+                <div className="pane-thinking">Loading source…</div>
+              )}
+            </section>
+          )}
+        </>
+      )}
+    </>
+  );
+
+  const ordersBody =
+    !isShare && proposals.length > 0 ? (
+      <div className="ord-list">
+        {proposals.slice(0, 5).map((p) => (
+          <ProposalSignCard
+            key={p.proposal_id}
+            proposal={p}
+            clinicianJwt={clinicianJwt}
+            replayMode={replayMode}
+            remoteFhirConfigured={remoteStatus?.configured}
+            remoteVendor={remoteStatus?.vendor}
+            onSigned={reloadChartAfterSign}
+            compact
+            onCiteClick={inspectProvenance}
+          />
+        ))}
+      </div>
+    ) : (
+      <div className="pane-empty">
+        <span className="eyebrow">Orders</span>
+        <p>No pending drafts. Draft from the Assistant or stage one from the Safety simulator.</p>
+      </div>
+    );
+
+  return (
+    <div className={`ws-root${chart ? " has-strip" : ""}${replayMode ? " is-replay" : ""}`}>
+      {chart && (
+        <SafetyStrip
+          chart={chart}
+          safetyReport={safetyReport}
+          asOf={activeAsOf ?? null}
+          onOpenHazards={() => {
+            if (isShare) {
+              setView("overview");
+              scrollToHazards();
+            } else {
+              setPaneTab("orders");
+            }
+          }}
+        />
+      )}
+
+      <div className="ws-grid">
+        <aside className="ws-rail" aria-label="Chart navigation">
+          {!isShare && (
+            <>
+              <div className="ws-rail-section ws-rail-patient">
+                <span className="eyebrow">Patient</span>
+                {patientSelect}
+              </div>
+              <div className="ws-rail-section ws-rail-time">
+                <span className="eyebrow">Time</span>
+                {timeControls}
+              </div>
+            </>
+          )}
+
+          <nav className="ws-nav" aria-label="Canvas views">
+            {viewIds.map((id) => {
+              const meta = VIEW_META[id];
+              const Icon = meta.Icon;
+              const isActive = activeView === id;
+              const count = id === "assistant" ? visibleCards.length : undefined;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  className={`ws-nav-item${isActive ? " is-active" : ""}`}
+                  aria-current={isActive ? "page" : undefined}
+                  title={meta.label}
+                  aria-label={meta.label}
+                  onClick={() => setView(id)}
+                >
+                  <Icon size={16} aria-hidden="true" />
+                  <span className="ws-nav-label">{meta.label}</span>
+                  {count != null && <span className="ws-nav-count">{count}</span>}
+                </button>
+              );
+            })}
+          </nav>
+
+          {!isShare && (
+            <div className="ws-rail-section ws-rail-actions">
+              <span className="eyebrow">Actions</span>
+              <button
+                type="button"
+                className="ws-action"
+                disabled={replayMode}
+                title="Ambient note & read-back"
+                aria-label="Ambient note & read-back"
+                onClick={() => setShowAmbient(true)}
+              >
+                <AudioLines size={15} aria-hidden="true" />
+                <span className="ws-nav-label">Ambient note &amp; read-back</span>
+              </button>
+              <button
+                type="button"
+                className="ws-action"
+                disabled={replayMode}
+                title="Order BMP + A1c (Health Gorilla)"
+                aria-label="Order BMP + A1c"
+                onClick={handleOrderRenalLabs}
+              >
+                <FlaskConical size={15} aria-hidden="true" />
+                <span className="ws-nav-label">Order BMP + A1c</span>
+              </button>
             </div>
+          )}
+
+          <div className="ws-rail-footer">
+            {isShare ? (
+              <>
+                <span className="status status-info ws-share-label">Read-only share session</span>
+                <span className="ws-user">{clinicianName}</span>
+                <div className="ws-rail-footer-actions">
+                  <button
+                    type="button"
+                    className="link"
+                    title="Lock & re-enter passcode"
+                    aria-label="Lock & re-enter passcode"
+                    onClick={lockShare}
+                  >
+                    <Lock size={14} aria-hidden="true" />
+                    <span className="ws-nav-label">Lock &amp; re-enter passcode</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="ws-user">{clinicianName}</span>
+                <span className="ws-user-id mono">{loginId}</span>
+                <div className="ws-rail-footer-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    title="Developer & integrations"
+                    aria-label="Developer & integrations"
+                    onClick={openDeveloperDrawer}
+                  >
+                    <KeyRound size={14} aria-hidden="true" />
+                    <span className="ws-nav-label">Developer &amp; integrations</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="link"
+                    title="Sign out"
+                    aria-label="Sign out"
+                    onClick={handleLogout}
+                  >
+                    <LogOut size={14} aria-hidden="true" />
+                    <span className="ws-nav-label">Sign out</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {isShare ? (
+            <button type="button" className="btn btn-ghost btn-sm ws-rail-mobile-only" onClick={lockShare}>
+              <Lock size={14} aria-hidden="true" /> Lock
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm ws-rail-mobile-only"
+              onClick={openDeveloperDrawer}
+            >
+              <SlidersHorizontal size={14} aria-hidden="true" /> Chart settings
+            </button>
+          )}
+        </aside>
+
+        <main className="ws-canvas" id="ws-canvas">
+          <div className="ws-canvas-inner">
+            {chart && chart.notices.length > 0 && (
+              <details className="ws-notices">
+                <summary className="notice notice-info">
+                  {chart.notices[0].text.length > 96
+                    ? `${chart.notices[0].text.slice(0, 96)}…`
+                    : chart.notices[0].text}
+                  {" · "}
+                  {chart.notices.length} notice{chart.notices.length === 1 ? "" : "s"}
+                </summary>
+                {chart.notices.map((n, i) => (
+                  <div key={`${n.code}-${i}`} className="notice notice-info">
+                    {n.text}
+                  </div>
+                ))}
+              </details>
+            )}
+            {replayMode && (
+              <div className="notice notice-watch">
+                <span>
+                  Historical replay as of <span className="mono">{activeAsOf}</span> — copilot,
+                  drafting and signing are disabled.{" "}
+                  <button type="button" className="link" onClick={goLive}>
+                    Return to Live
+                  </button>
+                </span>
+              </div>
+            )}
+            {syncBanner && <div className="notice notice-ok">{syncBanner}</div>}
+            {labBanner && <div className="notice notice-info">{labBanner}</div>}
+            {chartErr && <div className="notice notice-critical">{chartErr}</div>}
+
+            <header className="ws-view-head">
+              <span className="eyebrow">{viewMeta.eyebrow}</span>
+              <h2 className="ws-view-title">
+                {activeView === "assistant" && lastQuery ? lastQuery : viewMeta.title}
+              </h2>
+            </header>
+
+            {!chart ? (
+              !chartErr && <div className="ws-loading">Loading compiled chart…</div>
+            ) : (
+              <>
+                {activeView === "overview" && (
+                  <>
+                    <OrganSystemKpiGrid
+                      chart={chart}
+                      safetyReport={safetyReport}
+                      activeLens={organLens}
+                      onFocusLens={(l) => {
+                        setOrganLens(l);
+                        setView("trends");
+                      }}
+                      onFocusHazards={scrollToHazards}
+                    />
+                    <LongitudinalClinicalChart
+                      chart={chart}
+                      compact
+                      lens={organLens}
+                      onLensChange={setOrganLens}
+                      onCiteClick={inspectProvenance}
+                      activeCiteRef={activeCiteRef}
+                    />
+                    {safetyReport && (
+                      <SafetyFindingsCard
+                        id="cockpit-hazards"
+                        report={safetyReport}
+                        onCiteClick={inspectProvenance}
+                      />
+                    )}
+                  </>
+                )}
+
+                {activeView === "trends" && (
+                  <>
+                    <LongitudinalClinicalChart
+                      chart={chart}
+                      lens={organLens}
+                      onLensChange={setOrganLens}
+                      onCiteClick={inspectProvenance}
+                      activeCiteRef={activeCiteRef}
+                    />
+                    <LabTrendCard
+                      chart={chart}
+                      onCiteClick={inspectProvenance}
+                      activeCiteRef={activeCiteRef}
+                    />
+                  </>
+                )}
+
+                {activeView === "medications" && (
+                  <>
+                    <section className="card">
+                      <header className="card-header">
+                        <h3 className="section-title">Medication timeline</h3>
+                      </header>
+                      <MedicationTimelineStrip
+                        chart={chart}
+                        onCiteClick={inspectProvenance}
+                        activeCiteRef={activeCiteRef}
+                      />
+                    </section>
+                    <MedicationTimelineCard
+                      chart={chart}
+                      onCiteClick={inspectProvenance}
+                      activeCiteRef={activeCiteRef}
+                    />
+                    <ProblemSummaryCard chart={chart} onCiteClick={inspectProvenance} />
+                  </>
+                )}
+
+                {activeView === "simulator" && !isShare && clinicianJwt && (
+                  <SafetySimulator
+                    key={patientId}
+                    patientId={patientId}
+                    clinicianJwt={clinicianJwt}
+                    disabled={replayMode}
+                    disabledReason="Historical replay is read-only — return to Live to simulate."
+                    onStageProposal={stageSimulatedOrder}
+                    onCiteClick={inspectProvenance}
+                    onUnauthorized={handleLogout}
+                    onOpenOrders={() => setPaneTab("orders")}
+                  />
+                )}
+
+                {activeView === "assistant" &&
+                  !isShare &&
+                  visibleCards.map((card, idx) => {
+                    if (card.card_type === "lab_trend_card") {
+                      return (
+                        <LabTrendCard
+                          key={idx}
+                          chart={chart}
+                          focusCodes={card.focus_codes}
+                          onCiteClick={inspectProvenance}
+                          activeCiteRef={activeCiteRef}
+                        />
+                      );
+                    }
+                    if (card.card_type === "medication_timeline_card") {
+                      return (
+                        <MedicationTimelineCard
+                          key={idx}
+                          chart={chart}
+                          onCiteClick={inspectProvenance}
+                          activeCiteRef={activeCiteRef}
+                        />
+                      );
+                    }
+                    if (card.card_type === "problem_summary_card") {
+                      return (
+                        <ProblemSummaryCard key={idx} chart={chart} onCiteClick={inspectProvenance} />
+                      );
+                    }
+                    if (card.card_type === "safety_findings_card" && safetyReport) {
+                      return (
+                        <SafetyFindingsCard
+                          key={idx}
+                          report={safetyReport}
+                          onCiteClick={inspectProvenance}
+                        />
+                      );
+                    }
+                    return null;
+                  })}
+              </>
+            )}
+          </div>
+        </main>
+
+        <aside className="ws-pane" aria-label="Assistant, evidence and orders">
+          <div className="ws-pane-head">
+            <div className="seg seg-fill" role="tablist" aria-label="Pane">
+              {!isShare && (
+                <button
+                  type="button"
+                  role="tab"
+                  id="ws-tab-assistant"
+                  aria-selected={activePane === "assistant"}
+                  aria-controls="ws-pane-body"
+                  className={`seg-btn${activePane === "assistant" ? " is-active" : ""}`}
+                  onClick={() => setPaneTab("assistant")}
+                >
+                  Assistant
+                </button>
+              )}
+              <button
+                type="button"
+                role="tab"
+                id="ws-tab-evidence"
+                aria-selected={activePane === "evidence"}
+                aria-controls="ws-pane-body"
+                className={`seg-btn${activePane === "evidence" ? " is-active" : ""}`}
+                onClick={() => setPaneTab("evidence")}
+              >
+                Evidence
+                {citeRefs.length > 0 && <span className="seg-count">{citeRefs.length}</span>}
+              </button>
+              {!isShare && (
+                <button
+                  type="button"
+                  role="tab"
+                  id="ws-tab-orders"
+                  aria-selected={activePane === "orders"}
+                  aria-controls="ws-pane-body"
+                  className={`seg-btn${activePane === "orders" ? " is-active" : ""}`}
+                  onClick={() => setPaneTab("orders")}
+                >
+                  Orders
+                  {pendingCount > 0 && (
+                    <span className={`seg-count${hasBlock ? " is-critical" : ""}`}>{pendingCount}</span>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+          <div
+            className="ws-pane-body"
+            id="ws-pane-body"
+            role="tabpanel"
+            aria-labelledby={`ws-tab-${activePane}`}
+          >
+            {activePane === "assistant" && assistantBody}
+            {activePane === "evidence" && evidenceBody}
+            {activePane === "orders" && ordersBody}
+          </div>
+          {activePane === "assistant" && !isShare && (
             <form
-              className="command-row"
+              className="ws-composer"
               onSubmit={(e) => {
                 e.preventDefault();
                 runCommand();
               }}
             >
-              <input
-                className="input"
-                disabled={replayMode}
-                placeholder={
-                  replayMode
-                    ? "Return to Live mode to run clinical queries..."
-                    : "Ask chart or draft note/order (e.g., 'Draft order for Amoxicillin 500mg TID')..."
-                }
+              <textarea
+                ref={composerRef}
+                className="ws-composer-input"
+                rows={1}
+                aria-label="Ask the chart or draft an order"
                 value={query}
+                disabled={replayMode}
+                placeholder={replayMode ? "Return to Live to ask or draft…" : "Ask the chart or draft an order…"}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    if (!loading) runCommand();
+                  }
+                }}
                 onChange={(e) => setQuery(e.target.value)}
               />
-              <button type="button" className="btn" disabled={replayMode} onClick={startVoiceDictation}>
-                <Mic size={16} color={listening ? "#b91c1c" : undefined} />
-                {listening ? "Listening" : "Voice"}
-              </button>
-              <button type="submit" className="btn btn-primary" disabled={loading || replayMode}>
-                <Send size={15} /> {loading ? "..." : "Run"}
-              </button>
+              <div className="ws-composer-bar">
+                <span className="ws-composer-hint">Enter to send · Shift+Enter for newline</span>
+                <button
+                  type="button"
+                  className={`btn btn-ghost btn-sm btn-icon${listening ? " is-listening" : ""}`}
+                  aria-label={listening ? "Listening" : "Voice dictation"}
+                  title={listening ? "Listening…" : "Voice dictation"}
+                  onClick={startVoiceDictation}
+                  disabled={replayMode}
+                >
+                  <Mic size={15} />
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm btn-icon"
+                  aria-label="Send"
+                  title="Send"
+                  disabled={loading || replayMode || !query.trim()}
+                >
+                  <ArrowUp size={15} />
+                </button>
+              </div>
             </form>
-          </div>
-        </div>
-      )}
+          )}
+        </aside>
+      </div>
 
-      {showAmbient && !shareId && (
+      {showAmbient && !isShare && (
         <div className="drawer-backdrop" onClick={() => setShowAmbient(false)}>
-          <div className="drawer" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Ambient encounter and drug/dose read-back"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="card-header">
-              <h3 className="card-title">Ambient Encounter & Drug/Dose Read-Back</h3>
-              <button type="button" className="btn" onClick={() => setShowAmbient(false)}>
-                <X size={15} />
+              <div>
+                <span className="eyebrow">Ambient encounter</span>
+                <h3 className="section-title">SOAP note &amp; drug/dose read-back</h3>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm btn-icon"
+                aria-label="Close"
+                onClick={() => setShowAmbient(false)}
+              >
+                <X size={14} />
               </button>
             </div>
-            <div className="badge badge-warn" style={{ marginBottom: 10, display: "flex" }}>
-              All-party recording consent required in applicable US states before live capture.
-            </div>
-            <textarea
-              className="input"
-              rows={4}
-              value={transcript}
-              onChange={(e) => setTranscript(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn btn-primary"
-              style={{ marginTop: 10 }}
-              disabled={ambientBusy}
-              onClick={handleAmbientExtract}
-            >
-              {ambientBusy ? "Extracting..." : "Extract SOAP + Drug/Dose Read-Back"}
-            </button>
+            <div className="ws-drawer-stack">
+              <div className="notice notice-watch">
+                All-party recording consent required in applicable US states before live capture.
+              </div>
+              <textarea
+                className="input"
+                rows={4}
+                aria-label="Encounter transcript"
+                value={transcript}
+                onChange={(e) => setTranscript(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={ambientBusy || replayMode}
+                onClick={handleAmbientExtract}
+              >
+                {ambientBusy ? "Extracting…" : "Extract SOAP + drug/dose read-back"}
+              </button>
 
-            {ambientResult && (
-              <div style={{ marginTop: 16 }}>
-                <div className="card">
-                  <h4 className="card-title">{ambientResult.extraction.soap_draft.title}</h4>
-                  <p className="muted" style={{ whiteSpace: "pre-wrap" }}>
-                    {ambientResult.extraction.soap_draft.note_text}
-                  </p>
-                </div>
-                {ambientResult.extraction.extracted_orders.map((ord, idx) => (
-                  <div key={idx} className="card" style={{ borderColor: "#99f6e4" }}>
-                    <strong>{ord.read_back_summary}</strong>
-                    <label style={{ display: "flex", gap: 8, marginTop: 8, fontSize: 13 }}>
-                      <input
-                        type="checkbox"
-                        checked={!!confirmedReadBacks[idx]}
-                        onChange={(e) =>
-                          setConfirmedReadBacks((prev) => ({ ...prev, [idx]: e.target.checked }))
-                        }
-                      />
-                      I explicitly confirm spoken drug name, dose ({ord.dose_mg ?? "?"} {ord.unit}),
-                      and frequency.
-                    </label>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      style={{ marginTop: 8 }}
-                      disabled={!confirmedReadBacks[idx] || ambientBusy}
-                      onClick={() => promoteAmbientOrder(idx)}
-                    >
-                      Promote to Safety-Gated Draft Order
-                    </button>
+              {ambientResult && (
+                <>
+                  <section className="card">
+                    <h4 className="card-title">{ambientResult.extraction.soap_draft.title}</h4>
+                    <p className="ws-soap">{ambientResult.extraction.soap_draft.note_text}</p>
+                  </section>
+                  <div>
+                    <span className="eyebrow">Read-back · confirm before drafting</span>
+                    {ambientResult.extraction.extracted_orders.map((ord, idx) => (
+                      <div key={idx} className="ws-readback">
+                        <strong>{ord.read_back_summary}</strong>
+                        <label className="ws-readback-ack">
+                          <input
+                            type="checkbox"
+                            checked={!!confirmedReadBacks[idx]}
+                            onChange={(e) =>
+                              setConfirmedReadBacks((prev) => ({ ...prev, [idx]: e.target.checked }))
+                            }
+                          />
+                          <span>
+                            I explicitly confirm spoken drug name, dose ({ord.dose_mg ?? "?"} {ord.unit}),
+                            and frequency.
+                          </span>
+                        </label>
+                        <div>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={!confirmedReadBacks[idx] || ambientBusy || replayMode}
+                            onClick={() => promoteAmbientOrder(idx)}
+                          >
+                            Promote to safety-gated draft order
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {showClinicianMcp && !shareId && clinicianJwt && (
-        <div className="drawer-backdrop" onClick={() => setShowClinicianMcp(false)}>
-          <div className="drawer" onClick={(e) => e.stopPropagation()}>
-            <div className="card-header">
-              <h3 className="card-title">
-                <KeyRound size={16} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                Clinician MCP (<code>/mcp/clinician</code>)
-              </h3>
-              <button type="button" className="btn" onClick={() => setShowClinicianMcp(false)}>
-                <X size={15} />
-              </button>
-            </div>
-
-            <div className="badge badge-info" style={{ display: "flex", marginBottom: 12 }}>
-              Read-Only + Deterministic Safety Check — No Autonomous Prescribing
-            </div>
-
-            <p className="muted" style={{ marginTop: 0, lineHeight: 1.55 }}>
-              Connect Claude Desktop, Cursor, or an internal clinical copilot over Streamable HTTP
-              using your active Clinician JWT. Patient tokens are rejected (<code>401</code>), and
-              no write or order-signing tools are exposed.
-            </p>
-
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: 6,
-              }}
-            >
-              <span style={{ fontWeight: 600, fontSize: 13 }}>Streamable HTTP MCP Config</span>
-              <button type="button" className="btn" onClick={handleCopyMcpConfig}>
-                {mcpCopied ? <Check size={14} /> : <Copy size={14} />}
-                {mcpCopied ? "Copied" : "Copy JSON"}
-              </button>
-            </div>
-            <pre className="code-box">{clinicianMcpConfigJson}</pre>
-
-            <div className="card" style={{ marginTop: 14, marginBottom: 0 }}>
-              <div className="card-header" style={{ marginBottom: 8 }}>
-                <h4 className="card-title">Exposed Read-Only Clinician Tools (4)</h4>
-              </div>
-              <div style={{ display: "grid", gap: 8, fontSize: 13 }}>
-                <div>
-                  <code className="mono">list_patients</code> — List accessible patient vaults and
-                  resource counts.
-                </div>
-                <div>
-                  <code className="mono">get_patient_chart</code> — Compile consent-filtered chart (
-                  <code className="mono">patient_id</code>, optional <code className="mono">as_of</code>{" "}
-                  RFC3339).
-                </div>
-                <div>
-                  <code className="mono">evaluate_medication_order</code> — Run deterministic
-                  safety check returning <code className="mono">SafetyReport</code> +{" "}
-                  <code className="mono">safety_readset_sha256</code> (never prescribes or writes).
-                </div>
-                <div>
-                  <code className="mono">get_security_posture</code> — Inspect active KEK ID,
-                  terminology manifest, and HMAC audit chain verification status.
-                </div>
-              </div>
+                </>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {provenanceJson && (
-        <div className="drawer-backdrop" onClick={() => setProvenanceJson(null)}>
-          <div className="drawer" onClick={(e) => e.stopPropagation()}>
+      {showDevDrawer && !isShare && clinicianJwt && (
+        <div className="drawer-backdrop" onClick={() => setShowDevDrawer(false)}>
+          <div
+            className="drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Developer and integrations"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="card-header">
-              <h3 className="card-title">FHIR Provenance: {provenanceTitle}</h3>
-              <button type="button" className="btn" onClick={() => setProvenanceJson(null)}>
-                <X size={15} />
+              <div>
+                <span className="eyebrow">Settings</span>
+                <h3 className="section-title">Developer &amp; integrations</h3>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm btn-icon"
+                aria-label="Close"
+                onClick={() => setShowDevDrawer(false)}
+              >
+                <X size={14} />
               </button>
             </div>
-            <pre className="code-box">{provenanceJson}</pre>
+
+            {/* Patient + time controls: visible here when the rail collapses (<1180px) */}
+            <section className="ws-dev-section ws-dev-chart">
+              <span className="eyebrow">Chart</span>
+              <label className="ws-dev-field">
+                Patient
+                {patientSelect}
+              </label>
+              <div className="ws-dev-field">
+                <span>Time</span>
+                {timeControls}
+              </div>
+              <div className="ws-dev-row">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={replayMode}
+                  onClick={() => {
+                    setShowDevDrawer(false);
+                    setShowAmbient(true);
+                  }}
+                >
+                  <AudioLines size={14} /> Ambient note &amp; read-back
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={replayMode}
+                  onClick={handleOrderRenalLabs}
+                >
+                  <FlaskConical size={14} /> Order BMP + A1c
+                </button>
+              </div>
+            </section>
+
+            <section className="ws-dev-section">
+              <span className="eyebrow">Session</span>
+              <div className="ws-dev-row">
+                <span className="status status-ok">Clinician JWT active</span>
+                <span className="mono muted">{loginId}</span>
+              </div>
+              <div className="ws-dev-row">
+                <span className="muted">{clinicianName}</span>
+                <button type="button" className="btn btn-sm" onClick={handleLogout}>
+                  <LogOut size={14} /> Sign out
+                </button>
+              </div>
+            </section>
+
+            <section className="ws-dev-section">
+              <span className="eyebrow">Remote FHIR R4</span>
+              {remoteStatus?.configured ? (
+                <>
+                  <div className="ws-dev-row">
+                    <span className="status status-ok">Connected · {remoteStatus.vendor}</span>
+                    <span className="mono muted">{remoteStatus.base_url}</span>
+                  </div>
+                  <form
+                    className="command-row"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleSyncHelios();
+                    }}
+                  >
+                    <input
+                      className="input input-sm"
+                      aria-label="Remote patient ID"
+                      placeholder="Remote patient ID"
+                      value={remotePatientInput}
+                      onChange={(e) => setRemotePatientInput(e.target.value)}
+                    />
+                    <button type="submit" className="btn btn-sm" disabled={syncing}>
+                      <RefreshCw size={14} />{" "}
+                      {syncing ? "Syncing…" : `Sync from ${remoteStatus.vendor ?? "FHIR R4"}`}
+                    </button>
+                  </form>
+                </>
+              ) : (
+                <p className="muted">No remote FHIR R4 endpoint is configured on this server.</p>
+              )}
+              {syncBanner && <div className="notice notice-ok">{syncBanner}</div>}
+            </section>
+
+            <section className="ws-dev-section">
+              <span className="eyebrow">Clinician MCP</span>
+              <div className="notice notice-info">
+                Read-only + deterministic safety check — no autonomous prescribing.
+              </div>
+              <p className="muted">
+                Connect Claude Desktop, Cursor, or an internal clinical copilot over Streamable HTTP
+                using your active clinician JWT. Patient tokens are rejected (<code>401</code>), and
+                no write or order-signing tools are exposed.
+              </p>
+              <div className="ws-dev-row">
+                <span className="ws-dev-label">
+                  Streamable HTTP config · <code>/mcp/clinician</code>
+                </span>
+                <button type="button" className="btn btn-sm" onClick={handleCopyMcpConfig}>
+                  {mcpCopied ? <Check size={14} /> : <Copy size={14} />}
+                  {mcpCopied ? "Copied" : "Copy JSON"}
+                </button>
+              </div>
+              <pre className="code-box">{clinicianMcpConfigJson}</pre>
+              <h4 className="card-title">Exposed read-only clinician tools (4)</h4>
+              <div className="ws-dev-tools">
+                <div>
+                  <code>list_patients</code> — List accessible patient vaults and resource counts.
+                </div>
+                <div>
+                  <code>get_patient_chart</code> — Compile consent-filtered chart (<code>patient_id</code>,
+                  optional <code>as_of</code> RFC3339).
+                </div>
+                <div>
+                  <code>evaluate_medication_order</code> — Run deterministic safety check returning{" "}
+                  <code>SafetyReport</code> + <code>safety_readset_sha256</code> (never prescribes or
+                  writes).
+                </div>
+                <div>
+                  <code>get_security_posture</code> — Inspect active KEK ID, terminology manifest, and
+                  HMAC audit chain verification status.
+                </div>
+              </div>
+            </section>
           </div>
         </div>
       )}
