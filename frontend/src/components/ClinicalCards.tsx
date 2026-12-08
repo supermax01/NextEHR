@@ -1,17 +1,18 @@
 import "../styles/clinical.css";
-import React, { useState } from "react";
-import { api } from "../api";
+import React, { useEffect, useRef, useState } from "react";
+import { api, ApiError } from "../api";
 import {
   ClinicalProposal,
   CompiledChart,
   CompiledLabTrend,
   CompiledMedication,
+  RejectProposalResponse,
   SafetyFinding,
   SafetyReport,
   SafetySeverity,
 } from "../types";
-import { CheckCircle2 } from "lucide-react";
-import { citationFor, formatClinicalValue, trustTierLabel } from "./ClinicalCharts";
+import { CheckCircle2, Plus } from "lucide-react";
+import { citationFor, displayUnit, formatClinicalValue, trustTierLabel } from "./ClinicalCharts";
 
 // ---------------------------------------------------------------------------
 // Severity helpers
@@ -124,13 +125,15 @@ export function CitedText({ text, onCiteClick, activeCiteRef = null, variant = "
   const refs = extractCiteRefs(text);
   const parts = text.split(/(\[cite:[^\]]+\]|\[Unverified\])/g);
   const isCite = (p: string | undefined) => p !== undefined && p.startsWith("[cite:") && p.endsWith("]");
-  return (
-    <span className="cited-text">
-      {parts.map((part, idx) => {
-        if (isCite(part)) {
-          const ref = part.slice(6, -1);
-          const active = activeCiteRef !== null && activeCiteRef === ref;
-          if (variant === "inline") {
+
+  if (variant === "inline") {
+    return (
+      <span className="cited-text">
+        {parts.map((part, idx) => {
+          if (!part) return null;
+          if (isCite(part)) {
+            const ref = part.slice(6, -1);
+            const active = activeCiteRef !== null && activeCiteRef === ref;
             return (
               <button
                 key={idx}
@@ -144,36 +147,97 @@ export function CitedText({ text, onCiteClick, activeCiteRef = null, variant = "
               </button>
             );
           }
-          const n = refs.indexOf(ref) + 1;
+          if (part === "[Unverified]") {
+            return (
+              <span key={idx} className="unverified-tag">
+                Unverified
+              </span>
+            );
+          }
+          return <React.Fragment key={idx}>{part}</React.Fragment>;
+        })}
+      </span>
+    );
+  }
+
+  type RawToken = { kind: "cite"; ref: string } | { kind: "unverified" } | { kind: "text"; value: string };
+  const rawTokens: RawToken[] = [];
+  for (const part of parts) {
+    if (!part) continue;
+    if (isCite(part)) rawTokens.push({ kind: "cite", ref: part.slice(6, -1) });
+    else if (part === "[Unverified]") rawTokens.push({ kind: "unverified" });
+    else rawTokens.push({ kind: "text", value: part });
+  }
+
+  // Superscripts sit tight against the preceding word and following punctuation (no orphan spaces).
+  const trimmedTokens: RawToken[] = [];
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i];
+    if (tok.kind === "text") {
+      let v = tok.value;
+      if (rawTokens[i + 1]?.kind === "cite") v = v.replace(/\s+$/, "");
+      if (rawTokens[i - 1]?.kind === "cite") v = v.replace(/^\s+([.,;:!?)\]])/, "$1");
+      if (v.length > 0) trimmedTokens.push({ kind: "text", value: v });
+    } else {
+      trimmedTokens.push(tok);
+    }
+  }
+
+  type RenderSeg = { kind: "cite_run"; refs: string[] } | { kind: "unverified" } | { kind: "text"; value: string };
+  const segs: RenderSeg[] = [];
+  for (const tok of trimmedTokens) {
+    if (tok.kind === "cite") {
+      const prev = segs[segs.length - 1];
+      if (prev && prev.kind === "cite_run") {
+        prev.refs.push(tok.ref);
+      } else {
+        segs.push({ kind: "cite_run", refs: [tok.ref] });
+      }
+    } else {
+      segs.push(tok);
+    }
+  }
+
+  return (
+    <span className="cited-text">
+      {segs.map((seg, idx) => {
+        if (seg.kind === "cite_run") {
           return (
-            <sup key={idx} className="cite-sup-wrap">
-              <button
-                type="button"
-                className={`cite-sup${active ? " is-active" : ""}`}
-                onClick={() => onCiteClick(ref)}
-                title={ref}
-                aria-label={`Source ${n}: ${ref}`}
-                aria-pressed={active}
-              >
-                {n}
-              </button>
+            <sup key={idx} className={`cite-sup-wrap${seg.refs.length > 1 ? " cite-sup-run" : ""}`}>
+              {seg.refs.map((ref, ri) => {
+                const n = refs.indexOf(ref) + 1;
+                const active = activeCiteRef !== null && activeCiteRef === ref;
+                return (
+                  <React.Fragment key={`${ref}-${ri}`}>
+                    {ri > 0 && (
+                      <span className="cite-sup-sep" aria-hidden="true">
+                        ,
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className={`cite-sup${active ? " is-active" : ""}`}
+                      onClick={() => onCiteClick(ref)}
+                      title={ref}
+                      aria-label={`Source ${n}: ${ref}`}
+                      aria-pressed={active}
+                    >
+                      {n}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
             </sup>
           );
         }
-        if (part === "[Unverified]") {
+        if (seg.kind === "unverified") {
           return (
             <span key={idx} className="unverified-tag">
               Unverified
             </span>
           );
         }
-        // Superscripts sit tight against the preceding word and following punctuation (no orphan spaces).
-        let text = part;
-        if (variant === "superscript") {
-          if (isCite(parts[idx + 1])) text = text.replace(/\s+$/, "");
-          if (isCite(parts[idx - 1])) text = text.replace(/^\s+([.,;:!?)\]])/, "$1");
-        }
-        return <React.Fragment key={idx}>{text}</React.Fragment>;
+        return <React.Fragment key={idx}>{seg.value}</React.Fragment>;
       })}
     </span>
   );
@@ -188,6 +252,8 @@ export interface SafetyStripProps {
   safetyReport?: SafetyReport | null; // enables the "N blocked" fact
   asOf?: string | null; // non-null ⇒ historical state
   onOpenHazards?: () => void; // click on "N blocked / review" fact
+  onAddAllergy?: () => void; // omitted in share/replay/patient ⇒ no "Add" button
+  onCiteClick?: (citeRef: string) => void; // popover "source" links
 }
 
 type MetricTone = "critical" | "watch" | "ok" | "none";
@@ -199,7 +265,45 @@ function renalTone(v: number | null | undefined): MetricTone {
   return "ok";
 }
 
-export function SafetyStrip({ chart, safetyReport = null, asOf = null, onOpenHazards }: SafetyStripProps) {
+export function SafetyStrip({
+  chart,
+  safetyReport = null,
+  asOf = null,
+  onOpenHazards,
+  onAddAllergy,
+  onCiteClick,
+}: SafetyStripProps) {
+  const [allergyOpen, setAllergyOpen] = useState(false);
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setAllergyOpen(false);
+  }, [chart.patient_id]);
+
+  useEffect(() => {
+    if (!allergyOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      if (anchorRef.current && !anchorRef.current.contains(ev.target as Node)) {
+        setAllergyOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setAllergyOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [allergyOpen]);
+
   const b = chart.safety_banner;
   const age =
     b.age_years !== null && b.age_years !== undefined && Number.isFinite(b.age_years)
@@ -261,11 +365,86 @@ export function SafetyStrip({ chart, safetyReport = null, asOf = null, onOpenHaz
           </span>
         )}
       </div>
-      <div className="ss-row ss-facts">
-        <div className={`ss-fact ss-allergy is-${allergyTone}`}>
-          <span className="ss-label">Allergies</span>
-          <span className="ss-dot" aria-hidden="true" />
-          <span className="ss-value">{allergyText}</span>
+      <div className={`ss-row ss-facts${allergyOpen ? " is-pop-open" : ""}`}>
+        <div className="ss-allergy-anchor" ref={anchorRef}>
+          <button
+            ref={triggerRef}
+            type="button"
+            className={`ss-fact ss-allergy ss-allergy-btn is-${allergyTone}`}
+            aria-haspopup="dialog"
+            aria-expanded={allergyOpen}
+            onClick={() => setAllergyOpen((o) => !o)}
+          >
+            <span className="ss-label">Allergies</span>
+            <span className="ss-dot" aria-hidden="true" />
+            <span className="ss-value">{allergyText}</span>
+          </button>
+          {allergyOpen && (
+            <div role="dialog" aria-label="Allergies" className="popover ss-pop">
+              {b.allergy_status === "known_allergies" && b.allergies.length > 0 ? (
+                b.allergies.map((a, idx) => {
+                  const cite = citationFor(a.provenance);
+                  const critLabel =
+                    a.criticality === "unable-to-assess"
+                      ? "Unable to assess"
+                      : a.criticality
+                      ? capitalize(a.criticality)
+                      : "";
+                  return (
+                    <div key={`${cite}-${idx}`} className="ss-pop-row">
+                      <div className="ss-pop-head">
+                        <strong className="ss-pop-substance">{a.substance}</strong>
+                        {a.criticality === "high" ? (
+                          <span className="status status-critical">High criticality</span>
+                        ) : critLabel ? (
+                          <span className="tag">{critLabel}</span>
+                        ) : null}
+                        {a.is_uncoded && <span className="tag">Uncoded</span>}
+                      </div>
+                      {a.reaction && <div className="ss-pop-sub">Reaction: {a.reaction}</div>}
+                      <div className="ss-pop-sub">
+                        <span>
+                          {capitalize(a.verification_status)} · {trustTierLabel(a.provenance.trust_tier)}
+                        </span>
+                        {onCiteClick && (
+                          <button
+                            type="button"
+                            className="cite-chip"
+                            onClick={() => {
+                              setAllergyOpen(false);
+                              triggerRef.current?.focus();
+                              onCiteClick(cite);
+                            }}
+                          >
+                            source
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              ) : b.allergy_status === "nkda_documented" ? (
+                <div className="ss-pop-row">No known drug allergies (clinician-verified)</div>
+              ) : (
+                <div className="notice notice-watch">Allergy status not documented — new orders will Block.</div>
+              )}
+              {onAddAllergy && (
+                <div className="ss-pop-foot">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setAllergyOpen(false);
+                      triggerRef.current?.focus();
+                      onAddAllergy();
+                    }}
+                  >
+                    Add allergy / NKDA
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
         <span className="ss-sep" aria-hidden="true" />
         <div className="ss-fact ss-renal">
@@ -376,6 +555,8 @@ export function LabTrendCard({ chart, focusCodes = [], onCiteClick, activeCiteRe
             const cite = latest ? citationFor(latest.provenance) : null;
             const converted = latest ? latest.raw_unit !== latest.unit : false;
             const active = cite !== null && activeCiteRef !== null && activeCiteRef === cite;
+            const unitDisp = latest ? displayUnit(latest.unit) : "";
+            const rawUnitDisp = latest ? displayUnit(latest.raw_unit) : "";
             return (
               <div key={`${t.loinc}-${t.kind}`} className={`ltc-cell${t.is_abnormal ? " is-abnormal" : ""}`}>
                 <div className="ltc-head">
@@ -384,7 +565,7 @@ export function LabTrendCard({ chart, focusCodes = [], onCiteClick, activeCiteRe
                 </div>
                 <div className="ltc-figure">
                   <span className="ltc-num">{latest ? formatClinicalValue(t.kind, latest.value) : "—"}</span>
-                  {latest && <span className="ltc-unit">{latest.unit}</span>}
+                  {latest && unitDisp && <span className="ltc-unit">{unitDisp}</span>}
                   {latest && !t.latest_verified && <span className="unverified-tag">Unverified</span>}
                 </div>
                 <LabSparkline trend={t} />
@@ -392,7 +573,9 @@ export function LabTrendCard({ chart, focusCodes = [], onCiteClick, activeCiteRe
                   <div className="ltc-foot">
                     <span>
                       {fmtDate(latest.effective_time)}
-                      {converted ? ` · from ${formatClinicalValue("", latest.raw_value)} ${latest.raw_unit}` : ""}
+                      {converted
+                        ? ` · from ${formatClinicalValue("", latest.raw_value)}${rawUnitDisp ? ` ${rawUnitDisp}` : ""}`
+                        : ""}
                     </span>
                     {cite && (
                       <button
@@ -513,9 +696,10 @@ export function MedicationTimelineCard({ chart, onCiteClick, activeCiteRef = nul
 export interface ProblemSummaryCardProps {
   chart: CompiledChart;
   onCiteClick?: (citeRef: string) => void;
+  onAddCondition?: () => void;
 }
 
-export function ProblemSummaryCard({ chart, onCiteClick }: ProblemSummaryCardProps) {
+export function ProblemSummaryCard({ chart, onCiteClick, onAddCondition }: ProblemSummaryCardProps) {
   const n = chart.conditions.length;
   return (
     <section className="card psm">
@@ -524,16 +708,26 @@ export function ProblemSummaryCard({ chart, onCiteClick }: ProblemSummaryCardPro
           <span className="eyebrow">Problems</span>
           <h3 className="section-title">Active problem list</h3>
         </div>
-        <span className="psm-count">
-          {n} condition{n === 1 ? "" : "s"}
-        </span>
+        <div className="psm-head-actions">
+          <span className="psm-count">
+            {n} condition{n === 1 ? "" : "s"}
+          </span>
+          {onAddCondition && (
+            <button type="button" className="btn btn-ghost btn-sm psm-add" onClick={onAddCondition}>
+              <Plus size={14} />
+              Add problem
+            </button>
+          )}
+        </div>
       </header>
       <ul className="psm-list">
         {chart.conditions.map((c, idx) => {
           const prov = c.provenances[0];
+          const inactive = c.clinical_status !== "active";
           return (
-            <li key={idx} className="psm-row">
+            <li key={idx} className={`psm-row${inactive ? " is-inactive" : ""}`}>
               <span>{c.display}</span>
+              {inactive && <span className="tag">{capitalize(c.clinical_status)}</span>}
               {c.code && <span className="psm-code mono">{c.code}</span>}
               {prov && onCiteClick && (
                 <button
@@ -638,6 +832,14 @@ export function SafetyFindingsCard({ report, onCiteClick, id }: SafetyFindingsCa
 // ProposalSignCard — Orders sign gate (logic unchanged; presentation only)
 // ---------------------------------------------------------------------------
 
+const QUICK_REJECT_REASONS = [
+  "Not clinically indicated",
+  "Duplicate therapy",
+  "Allergy / intolerance risk",
+  "Dose or frequency incorrect",
+  "Patient declined",
+] as const;
+
 export interface ProposalSignCardProps {
   proposal: ClinicalProposal;
   clinicianJwt?: string;
@@ -645,6 +847,8 @@ export interface ProposalSignCardProps {
   remoteFhirConfigured?: boolean;
   remoteVendor?: string;
   onSigned: (proposalId: string, msg: string) => void;
+  onRejected?: (res: RejectProposalResponse) => void;
+  stale?: boolean;
   compact?: boolean; // true inside the 380px Orders pane
   onCiteClick?: (citeRef: string) => void;
 }
@@ -656,6 +860,8 @@ export function ProposalSignCard({
   remoteFhirConfigured,
   remoteVendor,
   onSigned,
+  onRejected,
+  stale = false,
   compact = false,
   onCiteClick,
 }: ProposalSignCardProps) {
@@ -665,6 +871,10 @@ export function ProposalSignCard({
   const [stepUpPasscode, setStepUpPasscode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [showReject, setShowReject] = useState(false);
+  const [rejectReason, setRejectReason] = useState("");
+  const [rejecting, setRejecting] = useState(false);
+  const [rejectErr, setRejectErr] = useState<string | null>(null);
   const [erxStatus, setErxStatus] = useState<string | null>(null);
   const [erxSubmitting, setErxSubmitting] = useState(false);
   const [showErxConfirm, setShowErxConfirm] = useState(false);
@@ -685,7 +895,7 @@ export function ProposalSignCard({
   }
 
   async function handleSign(remote = false) {
-    if (replayMode || submitting) return;
+    if (replayMode || stale || submitting || rejecting) return;
     setErr(null);
     setSubmitting(true);
     try {
@@ -734,15 +944,50 @@ export function ProposalSignCard({
     }
   }
 
+  async function handleReject() {
+    if (replayMode || !clinicianJwt || !onRejected || rejecting || submitting) return;
+    const normalized = rejectReason.replace(/\s+/g, " ").trim();
+    if (normalized.length < 8) {
+      setRejectErr("Reason must be at least 8 characters.");
+      return;
+    }
+    setRejectErr(null);
+    setRejecting(true);
+    try {
+      const res = await api.rejectProposal(proposal.proposal_id, normalized, clinicianJwt);
+      setShowReject(false);
+      setRejectReason("");
+      onRejected(res);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        setRejectErr("Already finalized — refresh");
+      } else {
+        setRejectErr(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setRejecting(false);
+    }
+  }
+
   const isOrder = proposal.kind.kind === "pended_draft_order";
   const isTransmitted =
     proposal.kind.kind === "pended_draft_order" && (proposal.kind.transmitted_to_pharmacy || Boolean(erxStatus));
+
+  const expiresMs = Date.parse(proposal.expires_at);
+  const isExpiredPending =
+    proposal.status === "pending_review" && Number.isFinite(expiresMs) && expiresMs <= Date.now();
+  const isEffectivelyExpired = proposal.status === "expired" || isExpiredPending;
+  const isLivePending = proposal.status === "pending_review" && !isEffectivelyExpired;
 
   const tone = severityTone(sev);
   const gateText =
     proposal.status === "committed"
       ? "Committed"
-      : proposal.status === "pending_review"
+      : proposal.status === "rejected"
+      ? "Rejected"
+      : isEffectivelyExpired
+      ? "Expired"
+      : isLivePending
       ? sev === "block"
         ? "Blocked"
         : sev === "warn"
@@ -752,23 +997,34 @@ export function ProposalSignCard({
         : "Clear"
       : capitalize(proposal.status);
   const gateTone: Tone =
-    proposal.status === "committed" ? "ok" : proposal.status === "pending_review" ? tone : "critical";
+    proposal.status === "committed"
+      ? "ok"
+      : proposal.status === "rejected" || isEffectivelyExpired
+      ? "indeterminate"
+      : isLivePending
+      ? tone
+      : "indeterminate";
 
   const signDisabled =
-    replayMode ||
+    Boolean(replayMode) ||
+    stale ||
     submitting ||
+    rejecting ||
     (needsWarnConfirm && !ackWarn) ||
     (needsBlockOverride && overrideComment.trim().length < 8);
+
+  const normalizedRejectLen = rejectReason.replace(/\s+/g, " ").trim().length;
 
   // Sign button rule: clean = ink primary; warn/indeterminate = secondary bordered (enabled after ack);
   // block = outlined crimson danger (enabled after ≥8-char justification). Never the sienna accent.
   const signClass = needsBlockOverride ? "btn btn-danger" : needsWarnConfirm ? "btn" : "btn btn-primary";
 
   const findings = sortFindings(proposal.safety_report.findings);
+  const cardTone = isLivePending ? tone : gateTone;
 
   return (
     <article
-      className={`psc psc-${tone}${compact ? " psc-compact" : ""}${
+      className={`psc psc-${cardTone}${compact ? " psc-compact" : ""}${
         proposal.status === "committed" ? " is-committed" : ""
       }`}
     >
@@ -830,8 +1086,13 @@ export function ProposalSignCard({
         payload {proposal.payload_sha256.slice(0, 16)}… · readset {proposal.base_safety_readset_sha256.slice(0, 16)}…
       </div>
 
-      {proposal.status === "pending_review" ? (
+      {isLivePending ? (
         <div className="psc-gate">
+          {stale && (
+            <div className="notice notice-watch psc-stale">
+              Chart changed since this draft was staged — re-stage before signing.
+            </div>
+          )}
           {needsWarnConfirm && (
             <label className="psc-ack">
               <input type="checkbox" checked={ackWarn} onChange={(e) => setAckWarn(e.target.checked)} />
@@ -893,7 +1154,72 @@ export function ProposalSignCard({
                 Commit to {remoteVendor ?? "remote EHR"}
               </button>
             )}
+            {onRejected && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm psc-reject-toggle"
+                disabled={Boolean(replayMode || !clinicianJwt || submitting || rejecting)}
+                aria-expanded={showReject}
+                onClick={() => {
+                  setShowReject((v) => !v);
+                  setRejectErr(null);
+                }}
+              >
+                Reject
+              </button>
+            )}
           </div>
+          {onRejected && showReject && (
+            <div className="psc-reject">
+              <div className="psc-reject-chips" role="group" aria-label="Quick rejection reasons">
+                {QUICK_REJECT_REASONS.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    className="pill"
+                    disabled={rejecting}
+                    onClick={() => {
+                      setRejectReason(r);
+                      setRejectErr(null);
+                    }}
+                  >
+                    {r}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                className="input input-sm"
+                rows={2}
+                aria-label="Reason for rejection"
+                maxLength={500}
+                placeholder="Reason (min 8 characters) — e.g. duplicate therapy, allergy, not indicated"
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+              />
+              {rejectErr && <div className="notice notice-critical">{rejectErr}</div>}
+              <div className="psc-actions">
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={Boolean(replayMode || !clinicianJwt || rejecting || normalizedRejectLen < 8)}
+                  onClick={handleReject}
+                >
+                  {rejecting ? "Rejecting…" : "Reject draft"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={rejecting}
+                  onClick={() => {
+                    setShowReject(false);
+                    setRejectErr(null);
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       ) : proposal.status === "committed" ? (
         <div className="psc-committed">
@@ -954,6 +1280,20 @@ export function ProposalSignCard({
               {erxErr && <div className="notice notice-critical">{erxErr}</div>}
             </div>
           )}
+        </div>
+      ) : proposal.status === "rejected" ? (
+        <div className="psc-other">
+          <div className="psc-other-head">
+            <span className="status status-indeterminate">
+              Rejected{proposal.rejected_by_name ? ` by ${proposal.rejected_by_name}` : ""}
+            </span>
+            {proposal.rejected_at && <span className="psc-other-date">{fmtDateTime(proposal.rejected_at)}</span>}
+          </div>
+          {proposal.rejection_reason && <blockquote className="psc-reason">{proposal.rejection_reason}</blockquote>}
+        </div>
+      ) : isEffectivelyExpired ? (
+        <div className="psc-other">
+          <span className="status status-indeterminate">Expired — re-stage to sign</span>
         </div>
       ) : (
         <div className="psc-other">

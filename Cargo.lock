@@ -1013,9 +1013,10 @@ dependencies = [
 
 [[package]]
 name = "nextehr-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "hex",
  "regex",
@@ -1028,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "nextehr-eval"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1045,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "nextehr-safety"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1060,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "nextehr-server"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "async-trait",

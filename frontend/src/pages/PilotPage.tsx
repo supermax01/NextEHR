@@ -505,7 +505,7 @@ export function PilotPage() {
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">Bulk FHIR R4 NDJSON interop &amp; runtime KEK rotation</h3>
-          <span className="tag">v0.7.0 interop</span>
+          <span className="tag">v0.8.0 interop</span>
         </div>
 
         <div className="grid-2">

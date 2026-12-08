@@ -1,6 +1,7 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use nextehr_core::compiler::{
-    AllergyStatus, CompiledChart, CompiledMedication, is_safety_relevant,
+    AllergyStatus, CompiledChart, CompiledCondition, CompiledMedication, LabPoint,
+    is_safety_relevant,
 };
 use nextehr_core::consent::ChartCompleteness;
 use nextehr_core::fhir::QuarantineReason;
@@ -9,8 +10,9 @@ use nextehr_core::lexicon::{
     RenalClearanceRule,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
-pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.7.0";
+pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.8.0";
 
 /// 4-valued (+ Info) clinical safety lattice.
 /// Missing or uncoded critical clinical data returns `Indeterminate` (never silently `Pass`).
@@ -62,6 +64,661 @@ impl SafetyReport {
             findings,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CareGapPriority {
+    Critical, // sorts first
+    Watch,
+    Routine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CareGapAction {
+    Simulate,
+    OrderLabs,
+    RecordVitals,
+    DocumentAllergy,
+    ReviewMeds,
+    DraftNote,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CareGapItem {
+    pub gap_id: String,
+    pub priority: CareGapPriority,
+    pub title: String,
+    pub rationale: String,
+    pub action_kind: CareGapAction,
+    pub action_label: String,
+    pub evidence_refs: Vec<String>,
+    pub last_observed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CareGapCounts {
+    pub critical: usize,
+    pub watch: usize,
+    pub routine: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CareGapContext {
+    pub pending_draft_notes: usize,
+}
+
+/// Brief-compatible entry point (built-in lexicon, empty context).
+pub fn compute_care_gaps(chart: &CompiledChart, safety: &SafetyReport) -> Vec<CareGapItem> {
+    compute_care_gaps_with_context(
+        chart,
+        safety,
+        &ClinicalLexicon::default(),
+        &CareGapContext::default(),
+    )
+}
+
+pub fn care_gap_counts(gaps: &[CareGapItem]) -> CareGapCounts {
+    let mut counts = CareGapCounts::default();
+    for g in gaps {
+        match g.priority {
+            CareGapPriority::Critical => counts.critical += 1,
+            CareGapPriority::Watch => counts.watch += 1,
+            CareGapPriority::Routine => counts.routine += 1,
+        }
+    }
+    counts
+}
+
+fn looks_like_resource_ref(s: &str) -> bool {
+    if let Some((ty, rest)) = s.split_once('/') {
+        !ty.is_empty()
+            && !rest.is_empty()
+            && ty.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && ty.chars().all(|c| c.is_ascii_alphanumeric())
+            && !rest.contains(char::is_whitespace)
+    } else {
+        false
+    }
+}
+
+fn sorted_dedup(mut refs: Vec<String>) -> Vec<String> {
+    refs.sort();
+    refs.dedup();
+    refs
+}
+
+fn latest_verified_point(chart: &CompiledChart, kind: AnalyteKind) -> Option<&LabPoint> {
+    let cutoff = chart.as_of + Duration::days(1);
+    chart
+        .lab_trends
+        .iter()
+        .filter(|t| t.kind == kind)
+        .flat_map(|t| t.points.iter())
+        .filter(|p| {
+            p.trust_tier.is_clinician_verified()
+                && p.provenance.effective_time.is_some()
+                && p.effective_time <= cutoff
+        })
+        .max_by(|a, b| {
+            a.effective_time
+                .cmp(&b.effective_time)
+                .then_with(|| a.provenance.resource_id.cmp(&b.provenance.resource_id))
+        })
+}
+
+fn days_since_point(as_of: DateTime<Utc>, pt: &LabPoint) -> i64 {
+    (as_of - pt.effective_time).num_days()
+}
+
+fn fmt_date(dt: DateTime<Utc>) -> String {
+    dt.format("%Y-%m-%d").to_string()
+}
+
+fn matching_active_conditions<F>(chart: &CompiledChart, pred: F) -> Vec<&CompiledCondition>
+where
+    F: Fn(&str, &str) -> bool,
+{
+    chart
+        .conditions
+        .iter()
+        .filter(|c| {
+            if c.clinical_status != "active" {
+                return false;
+            }
+            let low = c.display.to_lowercase();
+            let code = c.code.as_deref().unwrap_or("").trim();
+            pred(&low, code)
+        })
+        .collect()
+}
+
+/// Pure + deterministic. Reference time = `chart.as_of`. Output sorted by (priority, gap_id).
+pub fn compute_care_gaps_with_context(
+    chart: &CompiledChart,
+    safety: &SafetyReport,
+    lexicon: &ClinicalLexicon,
+    ctx: &CareGapContext,
+) -> Vec<CareGapItem> {
+    let as_of = chart.as_of;
+    let mut gaps: Vec<CareGapItem> = Vec::new();
+
+    let mut active_classes: HashSet<DrugClass> = HashSet::new();
+    let mut active_rxnorms: HashSet<String> = HashSet::new();
+    let mut biguanide_meds: Vec<&CompiledMedication> = Vec::new();
+    let mut raas_meds: Vec<&CompiledMedication> = Vec::new();
+    let mut vka_meds: Vec<&CompiledMedication> = Vec::new();
+    let mut gdmt_core_meds: Vec<&CompiledMedication> = Vec::new();
+
+    for m in &chart.active_medications {
+        let comps = lexicon.lookup_drug_components(m.rxnorm_code.as_deref(), &m.medication_name);
+        if let Some(rx) = m.rxnorm_code.as_deref() {
+            let trimmed = rx.trim();
+            if !trimmed.is_empty() {
+                active_rxnorms.insert(trimmed.to_string());
+            }
+        }
+        let mut is_biguanide = false;
+        let mut is_raas = false;
+        let mut is_vka = false;
+        let mut is_gdmt_core = false;
+        for d in comps {
+            active_rxnorms.insert(d.rxnorm.to_string());
+            for &cls in d.classes {
+                active_classes.insert(cls);
+                if cls == DrugClass::Biguanide {
+                    is_biguanide = true;
+                }
+                if matches!(
+                    cls,
+                    DrugClass::AceInhibitor
+                        | DrugClass::Arb
+                        | DrugClass::Arni
+                        | DrugClass::PotassiumSparingDiuretic
+                ) {
+                    is_raas = true;
+                }
+                if cls == DrugClass::VitaminKAntagonist {
+                    is_vka = true;
+                }
+                if matches!(
+                    cls,
+                    DrugClass::BetaBlocker
+                        | DrugClass::AceInhibitor
+                        | DrugClass::Arb
+                        | DrugClass::Arni
+                ) {
+                    is_gdmt_core = true;
+                }
+            }
+        }
+        if is_biguanide {
+            biguanide_meds.push(m);
+        }
+        if is_raas {
+            raas_meds.push(m);
+        }
+        if is_vka {
+            vka_meds.push(m);
+        }
+        if is_gdmt_core {
+            gdmt_core_meds.push(m);
+        }
+    }
+
+    let diabetes_conds = matching_active_conditions(chart, |low, code| {
+        (low.contains("diabetes") && !low.contains("insipidus"))
+            || matches!(code, "44054006" | "73211009" | "46635009")
+    });
+    let ckd_conds = matching_active_conditions(chart, |low, code| {
+        low.contains("chronic kidney disease")
+            || low.contains("ckd")
+            || matches!(code, "709044004" | "700379002" | "431857002" | "433144002")
+    });
+    let hfref_conds = matching_active_conditions(chart, |low, code| {
+        low.contains("reduced ejection") || low.contains("hfref") || code == "703272007"
+    });
+
+    // 1. GAP-SAFETY-BLOCK
+    let block_findings: Vec<&SafetyFinding> = safety
+        .findings
+        .iter()
+        .filter(|f| f.severity == SafetySeverity::Block)
+        .collect();
+    if !block_findings.is_empty() {
+        let n = block_findings.len();
+        let mut ids: Vec<String> = block_findings.iter().map(|f| f.rule_id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        let ids_joined = ids.into_iter().take(3).collect::<Vec<_>>().join(", ");
+        let ev: Vec<String> = block_findings
+            .iter()
+            .flat_map(|f| f.evidence_refs.iter())
+            .filter(|r| looks_like_resource_ref(r))
+            .cloned()
+            .collect();
+        gaps.push(CareGapItem {
+            gap_id: "GAP-SAFETY-BLOCK".to_string(),
+            priority: CareGapPriority::Critical,
+            title: "Active medication blocked by safety kernel".to_string(),
+            rationale: format!(
+                "{} Block finding(s) on current medications: {}. Resolve or document an override.",
+                n, ids_joined
+            ),
+            action_kind: CareGapAction::ReviewMeds,
+            action_label: "Review medications".to_string(),
+            evidence_refs: sorted_dedup(ev),
+            last_observed_at: None,
+        });
+    }
+
+    // 2. GAP-ALLERGY-UNKNOWN
+    if chart.safety_banner.allergy_status == AllergyStatus::UnknownNoData {
+        gaps.push(CareGapItem {
+            gap_id: "GAP-ALLERGY-UNKNOWN".to_string(),
+            priority: CareGapPriority::Critical,
+            title: "Allergy status not documented".to_string(),
+            rationale: "No clinician-verified allergy or NKDA entry. Every new order will Block until allergy status is recorded.".to_string(),
+            action_kind: CareGapAction::DocumentAllergy,
+            action_label: "Document allergies or NKDA".to_string(),
+            evidence_refs: Vec::new(),
+            last_observed_at: None,
+        });
+    }
+
+    // 3. GAP-METFORMIN-EGFR
+    if !biguanide_meds.is_empty()
+        && let Some(e) = chart.safety_banner.verified_egfr
+        && e < 45.0
+    {
+        let egfr_pt = latest_verified_point(chart, AnalyteKind::Egfr);
+        let mut ev: Vec<String> = biguanide_meds
+            .iter()
+            .flat_map(|m| m.provenances.iter().map(|p| p.citation_tag()))
+            .collect();
+        if let Some(pt) = egfr_pt {
+            ev.push(pt.provenance.citation_tag());
+        }
+        let (priority, title, rationale) = if e < 30.0 {
+            (
+                CareGapPriority::Critical,
+                "Metformin with eGFR below 30".to_string(),
+                format!(
+                    "Verified eGFR {:.0} mL/min/1.73m² — metformin is contraindicated; discontinue.",
+                    e
+                ),
+            )
+        } else {
+            (
+                CareGapPriority::Watch,
+                "Metformin with eGFR below 45".to_string(),
+                format!(
+                    "Verified eGFR {:.0} mL/min/1.73m² — do not initiate; cap at 1000 mg/day and reassess.",
+                    e
+                ),
+            )
+        };
+        gaps.push(CareGapItem {
+            gap_id: "GAP-METFORMIN-EGFR".to_string(),
+            priority,
+            title,
+            rationale,
+            action_kind: CareGapAction::ReviewMeds,
+            action_label: "Review metformin".to_string(),
+            evidence_refs: sorted_dedup(ev),
+            last_observed_at: egfr_pt.map(|p| p.effective_time),
+        });
+    }
+
+    // 4 & 5. GAP-K-RAAS and GAP-K-MONITOR
+    if !raas_meds.is_empty() {
+        let k_pt = latest_verified_point(chart, AnalyteKind::Potassium);
+        let med_ev = || -> Vec<String> {
+            raas_meds
+                .iter()
+                .flat_map(|m| m.provenances.iter().map(|p| p.citation_tag()))
+                .collect()
+        };
+        if let Some(pt) = k_pt
+            && days_since_point(as_of, pt) <= 180
+            && pt.value > 5.0
+        {
+            let mut ev = med_ev();
+            ev.push(pt.provenance.citation_tag());
+            let med_names = raas_meds
+                .iter()
+                .map(|m| m.medication_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let priority = if pt.value >= 5.5 {
+                CareGapPriority::Critical
+            } else {
+                CareGapPriority::Watch
+            };
+            gaps.push(CareGapItem {
+                gap_id: "GAP-K-RAAS".to_string(),
+                priority,
+                title: format!("Potassium {:.1} on RAAS / K⁺-sparing therapy", pt.value),
+                rationale: format!(
+                    "Verified K⁺ {:.1} mmol/L on {} while on {}. Recheck BMP and review dose.",
+                    pt.value,
+                    fmt_date(pt.effective_time),
+                    med_names
+                ),
+                action_kind: CareGapAction::ReviewMeds,
+                action_label: "Review RAAS / K⁺".to_string(),
+                evidence_refs: sorted_dedup(ev),
+                last_observed_at: Some(pt.effective_time),
+            });
+        }
+
+        if k_pt.is_none_or(|pt| days_since_point(as_of, pt) > 365) {
+            let mut ev = med_ev();
+            if let Some(pt) = k_pt {
+                ev.push(pt.provenance.citation_tag());
+            }
+            let last_s = k_pt
+                .map(|pt| fmt_date(pt.effective_time))
+                .unwrap_or_else(|| "never".to_string());
+            gaps.push(CareGapItem {
+                gap_id: "GAP-K-MONITOR".to_string(),
+                priority: CareGapPriority::Routine,
+                title: "No potassium in 12 months on RAAS therapy".to_string(),
+                rationale: format!(
+                    "Last verified K⁺: {}. Annual BMP recommended on ACEi/ARB/ARNI/MRA.",
+                    last_s
+                ),
+                action_kind: CareGapAction::OrderLabs,
+                action_label: "Order BMP".to_string(),
+                evidence_refs: sorted_dedup(ev),
+                last_observed_at: k_pt.map(|p| p.effective_time),
+            });
+        }
+    }
+
+    // 6. GAP-WARFARIN-INR
+    if !vka_meds.is_empty() {
+        let inr_pt = latest_verified_point(chart, AnalyteKind::Inr);
+        if inr_pt.is_none_or(|pt| days_since_point(as_of, pt) > 30) {
+            let mut ev: Vec<String> = vka_meds
+                .iter()
+                .flat_map(|m| m.provenances.iter().map(|p| p.citation_tag()))
+                .collect();
+            if let Some(pt) = inr_pt {
+                ev.push(pt.provenance.citation_tag());
+            }
+            let priority = if inr_pt.is_none_or(|pt| days_since_point(as_of, pt) > 60) {
+                CareGapPriority::Critical
+            } else {
+                CareGapPriority::Watch
+            };
+            let prefix = match inr_pt {
+                Some(pt) => format!(
+                    "Last verified INR: {:.1} on {}",
+                    pt.value,
+                    fmt_date(pt.effective_time)
+                ),
+                None => "No verified INR on file".to_string(),
+            };
+            gaps.push(CareGapItem {
+                gap_id: "GAP-WARFARIN-INR".to_string(),
+                priority,
+                title: "INR overdue on warfarin".to_string(),
+                rationale: format!("{} — monitor at least every 4 weeks on warfarin.", prefix),
+                action_kind: CareGapAction::OrderLabs,
+                action_label: "Order INR".to_string(),
+                evidence_refs: sorted_dedup(ev),
+                last_observed_at: inr_pt.map(|p| p.effective_time),
+            });
+        }
+    }
+
+    // 7. GAP-RENAL-MONITOR
+    let has_ckd_or_low_egfr =
+        !ckd_conds.is_empty() || chart.safety_banner.verified_egfr.is_some_and(|e| e < 60.0);
+    if has_ckd_or_low_egfr {
+        let scr_pt = latest_verified_point(chart, AnalyteKind::Creatinine);
+        let egfr_pt = latest_verified_point(chart, AnalyteKind::Egfr);
+        let has_fresh_renal = scr_pt.is_some_and(|pt| days_since_point(as_of, pt) <= 180)
+            || egfr_pt.is_some_and(|pt| days_since_point(as_of, pt) <= 180);
+        if !has_fresh_renal {
+            let mut ev: Vec<String> = ckd_conds
+                .iter()
+                .filter_map(|c| c.provenances.first().map(|p| p.citation_tag()))
+                .collect();
+            if let Some(pt) = scr_pt {
+                ev.push(pt.provenance.citation_tag());
+            }
+            if let Some(pt) = egfr_pt {
+                ev.push(pt.provenance.citation_tag());
+            }
+            let last_dt = match (scr_pt, egfr_pt) {
+                (Some(a), Some(b)) => Some(a.effective_time.max(b.effective_time)),
+                (Some(a), None) => Some(a.effective_time),
+                (None, Some(b)) => Some(b.effective_time),
+                (None, None) => None,
+            };
+            let last_s = last_dt.map(fmt_date).unwrap_or_else(|| "never".to_string());
+            gaps.push(CareGapItem {
+                gap_id: "GAP-RENAL-MONITOR".to_string(),
+                priority: CareGapPriority::Watch,
+                title: "Renal function not checked in 6 months".to_string(),
+                rationale: format!(
+                    "CKD or eGFR < 60 without a verified creatinine/eGFR since {}.",
+                    last_s
+                ),
+                action_kind: CareGapAction::OrderLabs,
+                action_label: "Order renal panel".to_string(),
+                evidence_refs: sorted_dedup(ev),
+                last_observed_at: last_dt,
+            });
+        }
+    }
+
+    // 8. GAP-A1C-OVERDUE
+    if !diabetes_conds.is_empty() {
+        let a1c_pt = latest_verified_point(chart, AnalyteKind::Hba1c);
+        let overdue = match a1c_pt {
+            None => true,
+            Some(pt) if pt.value >= 7.0 => days_since_point(as_of, pt) > 90,
+            Some(pt) => days_since_point(as_of, pt) > 180,
+        };
+        if overdue {
+            let mut ev: Vec<String> = diabetes_conds
+                .iter()
+                .filter_map(|c| c.provenances.first().map(|p| p.citation_tag()))
+                .collect();
+            if let Some(pt) = a1c_pt {
+                ev.push(pt.provenance.citation_tag());
+            }
+            let priority = if a1c_pt.is_none_or(|pt| pt.value >= 8.0) {
+                CareGapPriority::Watch
+            } else {
+                CareGapPriority::Routine
+            };
+            let prefix = match a1c_pt {
+                Some(pt) => format!(
+                    "Last verified HbA1c: {:.1}% on {}",
+                    pt.value,
+                    fmt_date(pt.effective_time)
+                ),
+                None => "No verified HbA1c on file".to_string(),
+            };
+            gaps.push(CareGapItem {
+                gap_id: "GAP-A1C-OVERDUE".to_string(),
+                priority,
+                title: "HbA1c overdue".to_string(),
+                rationale: format!(
+                    "{} — ADA: every 3 months above goal, every 6 months at goal.",
+                    prefix
+                ),
+                action_kind: CareGapAction::OrderLabs,
+                action_label: "Order HbA1c".to_string(),
+                evidence_refs: sorted_dedup(ev),
+                last_observed_at: a1c_pt.map(|p| p.effective_time),
+            });
+        }
+    }
+
+    // 9. GAP-VITALS-STALE
+    {
+        let mut missing: Vec<&str> = Vec::new();
+        let mut ev: Vec<String> = Vec::new();
+        let mut latest_stale: Option<DateTime<Utc>> = None;
+        for (kind, label) in [
+            (AnalyteKind::SystolicBp, "blood pressure"),
+            (AnalyteKind::HeartRate, "heart rate"),
+            (AnalyteKind::Spo2, "SpO₂"),
+        ] {
+            let pt = latest_verified_point(chart, kind);
+            if pt.is_none_or(|p| days_since_point(as_of, p) > 90) {
+                missing.push(label);
+                if let Some(p) = pt {
+                    ev.push(p.provenance.citation_tag());
+                    latest_stale = Some(
+                        latest_stale.map_or(p.effective_time, |cur| cur.max(p.effective_time)),
+                    );
+                }
+            }
+        }
+        if !missing.is_empty() {
+            gaps.push(CareGapItem {
+                gap_id: "GAP-VITALS-STALE".to_string(),
+                priority: CareGapPriority::Watch,
+                title: "Clinic vitals missing or stale".to_string(),
+                rationale: format!(
+                    "No clinician-verified {} in the last 90 days.",
+                    missing.join(", ")
+                ),
+                action_kind: CareGapAction::RecordVitals,
+                action_label: "Record vitals".to_string(),
+                evidence_refs: sorted_dedup(ev),
+                last_observed_at: latest_stale,
+            });
+        }
+    }
+
+    // 10 & 11. GAP-HFREF-GDMT and GAP-HFREF-PILLARS
+    if !hfref_conds.is_empty() {
+        let has_bb = active_classes.contains(&DrugClass::BetaBlocker);
+        let has_core_raas = active_classes.contains(&DrugClass::AceInhibitor)
+            || active_classes.contains(&DrugClass::Arb)
+            || active_classes.contains(&DrugClass::Arni);
+        let cond_ev: Vec<String> = hfref_conds
+            .iter()
+            .filter_map(|c| c.provenances.first().map(|p| p.citation_tag()))
+            .collect();
+        if !has_bb || !has_core_raas {
+            let mut missing_core: Vec<&str> = Vec::new();
+            if !has_bb {
+                missing_core.push("evidence-based beta-blocker");
+            }
+            if !has_core_raas {
+                missing_core.push("ACEi/ARB/ARNI");
+            }
+            gaps.push(CareGapItem {
+                gap_id: "GAP-HFREF-GDMT".to_string(),
+                priority: CareGapPriority::Watch,
+                title: "HFrEF without core GDMT".to_string(),
+                rationale: format!("Missing: {}.", missing_core.join(", ")),
+                action_kind: CareGapAction::ReviewMeds,
+                action_label: "Review GDMT".to_string(),
+                evidence_refs: sorted_dedup(cond_ev),
+                last_observed_at: None,
+            });
+        } else {
+            let has_sglt2 = active_classes.contains(&DrugClass::Sglt2Inhibitor);
+            let has_mra = active_rxnorms.contains("9997")
+                || active_rxnorms.contains("298869")
+                || chart.active_medications.iter().any(|m| {
+                    ClinicalLexicon::matches_term(&m.medication_name.to_lowercase(), "eplerenone")
+                });
+            if !has_sglt2 || !has_mra {
+                let mut missing_pillars: Vec<&str> = Vec::new();
+                if !has_sglt2 {
+                    missing_pillars.push("SGLT2 inhibitor");
+                }
+                if !has_mra {
+                    missing_pillars.push("MRA");
+                }
+                let mut ev = cond_ev;
+                ev.extend(
+                    gdmt_core_meds
+                        .iter()
+                        .flat_map(|m| m.provenances.iter().map(|p| p.citation_tag())),
+                );
+                gaps.push(CareGapItem {
+                    gap_id: "GAP-HFREF-PILLARS".to_string(),
+                    priority: CareGapPriority::Routine,
+                    title: "Consider remaining HFrEF GDMT pillars".to_string(),
+                    rationale: format!(
+                        "On beta-blocker + RAAS inhibitor; not on {}. Simulate before drafting.",
+                        missing_pillars.join(", ")
+                    ),
+                    action_kind: CareGapAction::Simulate,
+                    action_label: "Simulate addition".to_string(),
+                    evidence_refs: sorted_dedup(ev),
+                    last_observed_at: None,
+                });
+            }
+        }
+    }
+
+    // 12. GAP-NOTE-PENDING
+    if ctx.pending_draft_notes > 0 {
+        gaps.push(CareGapItem {
+            gap_id: "GAP-NOTE-PENDING".to_string(),
+            priority: CareGapPriority::Watch,
+            title: format!(
+                "{} draft note(s) awaiting signature",
+                ctx.pending_draft_notes
+            ),
+            rationale: "Unsigned draft notes expire 15 minutes after staging; sign or re-stage."
+                .to_string(),
+            action_kind: CareGapAction::DraftNote,
+            action_label: "Review draft note".to_string(),
+            evidence_refs: Vec::new(),
+            last_observed_at: None,
+        });
+    }
+
+    // 13. GAP-NOTE-MISSING
+    if let Some((newest_enc, t)) = chart
+        .encounters
+        .iter()
+        .filter_map(|e| e.period_start.map(|dt| (e, dt)))
+        .filter(|(_, dt)| *dt <= as_of + Duration::days(1))
+        .max_by(|(ea, ta), (eb, tb)| ta.cmp(tb).then_with(|| eb.id.cmp(&ea.id)))
+        && (as_of - t) <= Duration::days(30)
+    {
+        let has_linked_or_same_day_doc = chart.documents.iter().any(|d| {
+            d.encounter_id.as_deref() == Some(newest_enc.id.as_str())
+                || (d.created_at - t).abs() <= Duration::days(1)
+        });
+        if !has_linked_or_same_day_doc {
+            gaps.push(CareGapItem {
+                gap_id: "GAP-NOTE-MISSING".to_string(),
+                priority: CareGapPriority::Routine,
+                title: format!("Visit on {} has no signed note", fmt_date(t)),
+                rationale: format!(
+                    "{} encounter for “{}” has no linked signed note.",
+                    newest_enc.class_display, newest_enc.reason
+                ),
+                action_kind: CareGapAction::DraftNote,
+                action_label: "Write visit note".to_string(),
+                evidence_refs: vec![newest_enc.provenance.citation_tag()],
+                last_observed_at: Some(t),
+            });
+        }
+    }
+
+    gaps.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.gap_id.cmp(&b.gap_id))
+    });
+    gaps
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1870,8 +2527,8 @@ mod tests {
     }
 
     #[test]
-    fn policy_engine_version_is_v0_7_0() {
-        assert_eq!(POLICY_ENGINE_VERSION, "nextehr-safety-v0.7.0");
+    fn policy_engine_version_is_v0_8_0() {
+        assert_eq!(POLICY_ENGINE_VERSION, "nextehr-safety-v0.8.0");
         assert_eq!(
             POLICY_ENGINE_VERSION,
             concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"))
@@ -2105,6 +2762,435 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule_id == "VITAL-HYPOTENSION-BLOCK")
+        );
+    }
+
+    fn test_prov(rt: &str, rid: &str, t: DateTime<Utc>) -> ProvenanceRef {
+        ProvenanceRef {
+            resource_type: rt.to_string(),
+            resource_id: rid.to_string(),
+            version_id: "v1".to_string(),
+            content_sha256: "sha".to_string(),
+            source_system: "epic-us-core".to_string(),
+            fetched_at: t,
+            recorded_at: t,
+            effective_time: Some(t),
+            trust_tier: TrustTier::ClinicianVerifiedEhr,
+        }
+    }
+
+    fn make_med(name: &str, rxnorm: &str, t: DateTime<Utc>) -> CompiledMedication {
+        CompiledMedication {
+            medication_name: name.to_string(),
+            rxnorm_code: Some(rxnorm.to_string()),
+            dose_mg: Some(10.0),
+            daily_frequency: Some(1.0),
+            sig_text: "PO daily".to_string(),
+            status: "active".to_string(),
+            is_uncoded: false,
+            primary_trust_tier: TrustTier::ClinicianVerifiedEhr,
+            provenances: vec![test_prov(
+                "MedicationRequest",
+                &format!("med-{}", rxnorm),
+                t,
+            )],
+        }
+    }
+
+    fn make_cond(display: &str, code: &str, t: DateTime<Utc>) -> CompiledCondition {
+        CompiledCondition {
+            display: display.to_string(),
+            code: Some(code.to_string()),
+            clinical_status: "active".to_string(),
+            provenances: vec![test_prov("Condition", &format!("cond-{}", code), t)],
+        }
+    }
+
+    #[test]
+    fn care_gaps_cover_all_rules_and_seed_profiles_deterministically() {
+        use nextehr_core::compiler::{CompiledDocument, CompiledEncounter, CompiledPgxMarker};
+
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+
+        // 1. Maria synthetic profile
+        let mut maria = make_test_chart(
+            now,
+            vec![
+                make_trend(
+                    "98979-8",
+                    "eGFR (CKD-EPI 2021)",
+                    AnalyteKind::Egfr,
+                    "mL/min/1.73m2",
+                    28.0,
+                    now - Duration::days(5),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "2160-0",
+                    "Serum Creatinine",
+                    AnalyteKind::Creatinine,
+                    "mg/dL",
+                    1.92,
+                    now - Duration::days(5),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "2823-3",
+                    "Serum Potassium",
+                    AnalyteKind::Potassium,
+                    "mmol/L",
+                    5.2,
+                    now - Duration::days(5),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "4548-4",
+                    "Hemoglobin A1c",
+                    AnalyteKind::Hba1c,
+                    "%",
+                    7.4,
+                    now - Duration::days(5),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "6301-6",
+                    "INR",
+                    AnalyteKind::Inr,
+                    "{INR}",
+                    2.4,
+                    now - Duration::days(5),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+            ],
+        );
+        maria.safety_banner.verified_egfr = Some(28.0);
+        maria.active_medications = vec![
+            make_med("Lisinopril 20mg daily", "29046", now - Duration::days(60)),
+            make_med("Metformin 1000mg BID", "6809", now - Duration::days(90)),
+            make_med("Warfarin 5mg daily", "11289", now - Duration::days(45)),
+        ];
+        maria.conditions = vec![
+            make_cond(
+                "Type 2 diabetes mellitus",
+                "44054006",
+                now - Duration::days(200),
+            ),
+            make_cond(
+                "Chronic kidney disease stage 3B",
+                "700379002",
+                now - Duration::days(120),
+            ),
+        ];
+        maria.encounters = vec![CompiledEncounter {
+            id: "enc-maria-ckd-dm-followup".to_string(),
+            class_display: "Outpatient".to_string(),
+            reason: "Diabetes and CKD stage 3b follow-up; anticoagulation review".to_string(),
+            period_start: Some(now - Duration::days(5)),
+            status: "finished".to_string(),
+            provenance: test_prov(
+                "Encounter",
+                "enc-maria-ckd-dm-followup",
+                now - Duration::days(5),
+            ),
+            period_end: None,
+            type_display: Some("Office visit".to_string()),
+            practitioner: None,
+        }];
+        maria.documents = vec![CompiledDocument {
+            id: "doc-part2-sud-counseling".to_string(),
+            title: "42 CFR Part 2 SUD Recovery Counseling Note".to_string(),
+            text_preview: "SUD Counseling Note".to_string(),
+            created_at: now - Duration::days(14),
+            provenance: test_prov(
+                "DocumentReference",
+                "doc-part2-sud-counseling",
+                now - Duration::days(14),
+            ),
+            body_text: None,
+            author: None,
+            encounter_id: None,
+            doc_type: None,
+        }];
+        let maria_safety = evaluate_chart_read_side(&maria, &lex, now);
+        let maria_gaps = compute_care_gaps(&maria, &maria_safety);
+        let maria_ids: Vec<&str> = maria_gaps.iter().map(|g| g.gap_id.as_str()).collect();
+        assert_eq!(
+            maria_ids,
+            vec![
+                "GAP-METFORMIN-EGFR",
+                "GAP-SAFETY-BLOCK",
+                "GAP-K-RAAS",
+                "GAP-VITALS-STALE",
+                "GAP-NOTE-MISSING",
+            ]
+        );
+        assert_eq!(compute_care_gaps(&maria, &maria_safety), maria_gaps);
+
+        // 2. Marcus synthetic profile
+        let mut marcus = make_test_chart(
+            now,
+            vec![make_trend(
+                "8480-6",
+                "Systolic BP",
+                AnalyteKind::SystolicBp,
+                "mmHg",
+                148.0,
+                now - Duration::days(2),
+                TrustTier::PatientDeviceStructured,
+            )],
+        );
+        marcus.safety_banner.allergy_status = AllergyStatus::UnknownNoData;
+        marcus.encounters = vec![CompiledEncounter {
+            id: "enc-marcus-htn-visit".to_string(),
+            class_display: "Outpatient".to_string(),
+            reason: "Hypertension follow-up; home blood pressure review".to_string(),
+            period_start: Some(now - Duration::days(21)),
+            status: "finished".to_string(),
+            provenance: test_prov(
+                "Encounter",
+                "enc-marcus-htn-visit",
+                now - Duration::days(21),
+            ),
+            period_end: None,
+            type_display: None,
+            practitioner: None,
+        }];
+        let marcus_safety = evaluate_chart_read_side(&marcus, &lex, now);
+        let marcus_gaps = compute_care_gaps(&marcus, &marcus_safety);
+        let marcus_ids: Vec<&str> = marcus_gaps.iter().map(|g| g.gap_id.as_str()).collect();
+        assert_eq!(
+            marcus_ids,
+            vec![
+                "GAP-ALLERGY-UNKNOWN",
+                "GAP-VITALS-STALE",
+                "GAP-NOTE-MISSING"
+            ]
+        );
+
+        // 3. David synthetic profile
+        let mut david = make_test_chart(
+            now,
+            vec![
+                make_trend(
+                    "8480-6",
+                    "Systolic BP",
+                    AnalyteKind::SystolicBp,
+                    "mmHg",
+                    126.0,
+                    now - Duration::days(3),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "8867-4",
+                    "Heart Rate",
+                    AnalyteKind::HeartRate,
+                    "/min",
+                    72.0,
+                    now - Duration::days(3),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "2708-6",
+                    "Oxygen Saturation (SpO2)",
+                    AnalyteKind::Spo2,
+                    "%",
+                    98.0,
+                    now - Duration::days(3),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "2823-3",
+                    "Serum Potassium",
+                    AnalyteKind::Potassium,
+                    "mmol/L",
+                    4.5,
+                    now - Duration::days(4),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "4548-4",
+                    "Hemoglobin A1c",
+                    AnalyteKind::Hba1c,
+                    "%",
+                    6.9,
+                    now - Duration::days(4),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "2160-0",
+                    "Serum Creatinine",
+                    AnalyteKind::Creatinine,
+                    "mg/dL",
+                    1.18,
+                    now - Duration::days(4),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "98979-8",
+                    "eGFR (CKD-EPI 2021)",
+                    AnalyteKind::Egfr,
+                    "mL/min/1.73m2",
+                    71.0,
+                    now - Duration::days(4),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+            ],
+        );
+        david.safety_banner.verified_egfr = Some(71.0);
+        david.safety_banner.verified_crcl = Some(82.0);
+        david.active_medications = vec![
+            make_med("Carvedilol 12.5mg BID", "20352", now - Duration::days(300)),
+            make_med("Clopidogrel 75mg daily", "32968", now - Duration::days(380)),
+            make_med(
+                "Sacubitril/Valsartan 49/51mg BID",
+                "1656340",
+                now - Duration::days(280),
+            ),
+        ];
+        david.conditions = vec![
+            make_cond(
+                "Heart failure with reduced ejection fraction",
+                "703272007",
+                now - Duration::days(420),
+            ),
+            make_cond(
+                "Type 2 diabetes mellitus",
+                "44054006",
+                now - Duration::days(900),
+            ),
+        ];
+        david.pgx_markers = vec![CompiledPgxMarker {
+            gene: "CYP2C19".to_string(),
+            phenotype: "*2/*2 Poor Metabolizer".to_string(),
+            loinc: Some("57132-3".to_string()),
+            trust_tier: TrustTier::ClinicianVerifiedEhr,
+            provenance: test_prov(
+                "Observation",
+                "obs-david-cyp2c19",
+                now - Duration::days(200),
+            ),
+        }];
+        david.encounters = vec![CompiledEncounter {
+            id: "enc-david-hf-followup".to_string(),
+            class_display: "Outpatient".to_string(),
+            reason: "Heart failure follow-up".to_string(),
+            period_start: Some(now - Duration::days(3)),
+            status: "finished".to_string(),
+            provenance: test_prov(
+                "Encounter",
+                "enc-david-hf-followup",
+                now - Duration::days(3),
+            ),
+            period_end: None,
+            type_display: None,
+            practitioner: None,
+        }];
+        david.documents = vec![CompiledDocument {
+            id: "doc-david-hf-followup-note".to_string(),
+            title: "Heart failure follow-up — progress note".to_string(),
+            text_preview: "Heart failure follow-up — progress note".to_string(),
+            created_at: now - Duration::days(3),
+            provenance: test_prov(
+                "DocumentReference",
+                "doc-david-hf-followup-note",
+                now - Duration::days(3),
+            ),
+            body_text: Some("SOAP".to_string()),
+            author: None,
+            encounter_id: Some("enc-david-hf-followup".to_string()),
+            doc_type: None,
+        }];
+        let david_safety = evaluate_chart_read_side(&david, &lex, now);
+        let david_gaps = compute_care_gaps(&david, &david_safety);
+        let david_ids: Vec<&str> = david_gaps.iter().map(|g| g.gap_id.as_str()).collect();
+        assert_eq!(david_ids, vec!["GAP-SAFETY-BLOCK", "GAP-HFREF-PILLARS"]);
+
+        // 4. Positive triggers for remaining rule ids:
+        //    GAP-K-MONITOR, GAP-WARFARIN-INR, GAP-RENAL-MONITOR, GAP-A1C-OVERDUE,
+        //    GAP-HFREF-GDMT, GAP-NOTE-PENDING
+        let mut rest = make_test_chart(
+            now,
+            vec![
+                make_trend(
+                    "8480-6",
+                    "Systolic BP",
+                    AnalyteKind::SystolicBp,
+                    "mmHg",
+                    120.0,
+                    now - Duration::days(10),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "8867-4",
+                    "Heart Rate",
+                    AnalyteKind::HeartRate,
+                    "/min",
+                    70.0,
+                    now - Duration::days(10),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+                make_trend(
+                    "2708-6",
+                    "Oxygen Saturation (SpO2)",
+                    AnalyteKind::Spo2,
+                    "%",
+                    99.0,
+                    now - Duration::days(10),
+                    TrustTier::ClinicianVerifiedEhr,
+                ),
+            ],
+        );
+        rest.active_medications = vec![
+            make_med("Lisinopril 10mg daily", "29046", now - Duration::days(100)),
+            make_med("Warfarin 5mg daily", "11289", now - Duration::days(100)),
+        ];
+        rest.conditions = vec![
+            make_cond(
+                "Type 2 diabetes mellitus",
+                "44054006",
+                now - Duration::days(300),
+            ),
+            make_cond(
+                "Chronic kidney disease",
+                "709044004",
+                now - Duration::days(300),
+            ),
+            make_cond(
+                "Heart failure with reduced ejection fraction",
+                "703272007",
+                now - Duration::days(300),
+            ),
+        ];
+        let rest_safety = SafetyReport::from_findings(Vec::new());
+        let rest_gaps = compute_care_gaps_with_context(
+            &rest,
+            &rest_safety,
+            &lex,
+            &CareGapContext {
+                pending_draft_notes: 2,
+            },
+        );
+        let rest_ids: Vec<&str> = rest_gaps.iter().map(|g| g.gap_id.as_str()).collect();
+        assert_eq!(
+            rest_ids,
+            vec![
+                "GAP-WARFARIN-INR",
+                "GAP-A1C-OVERDUE",
+                "GAP-HFREF-GDMT",
+                "GAP-NOTE-PENDING",
+                "GAP-RENAL-MONITOR",
+                "GAP-K-MONITOR",
+            ]
+        );
+        let counts = care_gap_counts(&rest_gaps);
+        assert_eq!(
+            counts,
+            CareGapCounts {
+                critical: 1,
+                watch: 4,
+                routine: 1,
+            }
         );
     }
 }

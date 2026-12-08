@@ -11,7 +11,7 @@ env:
 
 jobs:
   rust:
-    name: Rust Fmt, Clippy, Tests & 14-Gate Eval
+    name: Rust Fmt, Clippy, Tests & 15-Gate Eval
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +25,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace unit tests
         run: cargo test --workspace --locked
-      - name: Run 14-gate safety, security & interop eval harness
+      - name: Run 15-gate safety, security & interop eval harness
         run: cargo run --locked -p nextehr-eval
 
   frontend:

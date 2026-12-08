@@ -2,7 +2,9 @@ import {
   AmbientExtraction,
   AuditEventRecord,
   AuditHeadAnchor,
+  CareGapsResponse,
   ClinicalProposal,
+  ClinicalWriteResponse,
   CommitOutcome,
   CompiledChart,
   ConsentGrant,
@@ -10,6 +12,10 @@ import {
   PatientListEntry,
   PilotDashboardSummary,
   ProposalKind,
+  RecordAllergyRequest,
+  RecordConditionRequest,
+  RecordVitalsRequest,
+  RejectProposalResponse,
   RemoteFhirStatus,
   SafetyReport,
   SafetySimulationRequest,
@@ -17,6 +23,7 @@ import {
   SecurityPosture,
   ValidationResult,
   VerifiedOAuthClient,
+  WorklistResponse,
   WorkspaceResponse,
 } from "./types";
 
@@ -128,15 +135,100 @@ export const api = {
       signal,
     }),
 
-  createProposal: (patientId: string, kind: ProposalKind, clinicianJwt?: string) =>
+  createProposal: (
+    patientId: string,
+    kind: ProposalKind,
+    clinicianJwt?: string,
+    encounterId?: string
+  ) =>
     jsonReq<ClinicalProposal>("/api/v1/clinician/proposals", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         ...authHeaders(clinicianJwt),
       },
-      body: JSON.stringify({ patient_id: patientId, kind }),
+      body: JSON.stringify(
+        encounterId
+          ? { patient_id: patientId, kind, encounter_id: encounterId }
+          : { patient_id: patientId, kind }
+      ),
     }),
+
+  getWorklist: (clinicianJwt: string, signal?: AbortSignal) =>
+    jsonReq<WorklistResponse>("/api/v1/clinician/worklist", {
+      headers: authHeaders(clinicianJwt),
+      signal,
+    }),
+
+  getCareGaps: (
+    patientId: string,
+    shareSession?: string,
+    asOf?: string,
+    jwt?: string,
+    signal?: AbortSignal
+  ) => {
+    const qs = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
+    const headers = authHeaders(jwt, shareSession);
+    return jsonReq<CareGapsResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/care-gaps${qs}`,
+      {
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        signal,
+      }
+    );
+  },
+
+  recordVitals: (patientId: string, body: RecordVitalsRequest, clinicianJwt: string) =>
+    jsonReq<ClinicalWriteResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/vitals`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  recordAllergy: (patientId: string, body: RecordAllergyRequest, clinicianJwt: string) =>
+    jsonReq<ClinicalWriteResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/allergies`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  recordCondition: (patientId: string, body: RecordConditionRequest, clinicianJwt: string) =>
+    jsonReq<ClinicalWriteResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/conditions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  rejectProposal: (proposalId: string, reason: string, clinicianJwt: string) =>
+    jsonReq<RejectProposalResponse>(
+      `/api/v1/clinician/proposals/${encodeURIComponent(proposalId)}/reject`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(clinicianJwt),
+        },
+        body: JSON.stringify({ reason }),
+      }
+    ),
 
   signProposal: (
     proposalId: string,

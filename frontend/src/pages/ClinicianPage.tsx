@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { ApiError, api } from "../api";
 import {
@@ -10,25 +10,41 @@ import {
   SafetyFindingsCard,
   SafetyStrip,
   extractCiteRefs,
+  severityLabel,
 } from "../components/ClinicalCards";
 import {
   LongitudinalClinicalChart,
   MedicationTimelineStrip,
   OrganSystemKpiGrid,
 } from "../components/ClinicalCharts";
+import {
+  CareGapsPanel,
+  ClinicalFlowsheet,
+  CommandItem,
+  CommandPalette,
+  EncountersNotesPanel,
+  QuickRecordModal,
+  QuickRecordMode,
+  WorklistView,
+  deriveFollowUps,
+} from "../components/ClinicalWorkflows";
 import { SafetySimulator } from "../components/SafetySimulator";
 import {
   AmbientExtraction,
+  AssistantTurn,
   CardRef,
+  CareGapItem,
   ClinicalProposal,
+  ClinicalWriteResponse,
   CompiledChart,
   DemoAccountsInfo,
   OrganLens,
   PatientListEntry,
   PendedDraftOrderKind,
+  RejectProposalResponse,
   RemoteFhirStatus,
   SafetyReport,
-  WorkspaceResponse,
+  WorklistResponse,
 } from "../types";
 import {
   Activity,
@@ -37,29 +53,71 @@ import {
   ChartLine,
   Check,
   Copy,
+  FileText,
   FlaskConical,
   KeyRound,
   LayoutDashboard,
+  ListChecks,
   Lock,
   LogOut,
   Mic,
   Pill,
+  Plus,
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
+  Users,
   X,
 } from "lucide-react";
 import "../styles/workspace.css";
 
-type CanvasView = "overview" | "trends" | "medications" | "simulator" | "assistant";
+type CanvasView =
+  | "worklist"
+  | "overview"
+  | "trends"
+  | "notes"
+  | "care_gaps"
+  | "medications"
+  | "simulator"
+  | "assistant";
 type PaneTab = "assistant" | "evidence" | "orders";
+type OrdersFilter = "pending" | "history";
+type TrendsMode = "charts" | "flowsheet";
 
 const VIEW_META: Record<
   CanvasView,
   { label: string; eyebrow: string; title: string; Icon: typeof LayoutDashboard }
 > = {
-  overview: { label: "Overview", eyebrow: "Clinical overview", title: "At a glance", Icon: LayoutDashboard },
-  trends: { label: "Labs & trends", eyebrow: "Labs & trends", title: "Longitudinal labs & vitals", Icon: ChartLine },
+  worklist: {
+    label: "Worklist",
+    eyebrow: "Clinic worklist",
+    title: "Today's patients",
+    Icon: Users,
+  },
+  overview: {
+    label: "Overview",
+    eyebrow: "Clinical overview",
+    title: "At a glance",
+    Icon: LayoutDashboard,
+  },
+  trends: {
+    label: "Labs & trends",
+    eyebrow: "Labs & trends",
+    title: "Longitudinal labs & vitals",
+    Icon: ChartLine,
+  },
+  notes: {
+    label: "Notes & visits",
+    eyebrow: "Encounters & notes",
+    title: "Visits and signed notes",
+    Icon: FileText,
+  },
+  care_gaps: {
+    label: "Care gaps",
+    eyebrow: "Deterministic care gaps",
+    title: "What needs attention",
+    Icon: ListChecks,
+  },
   medications: {
     label: "Medications & problems",
     eyebrow: "Medications & problems",
@@ -80,6 +138,24 @@ const VIEW_META: Record<
   },
 };
 
+const VIEW_CHORD_HINTS: Partial<Record<CanvasView, string>> = {
+  worklist: "G then W",
+  overview: "G then O",
+  trends: "G then T",
+  notes: "G then N",
+  care_gaps: "G then C",
+  medications: "G then M",
+};
+
+const CHORD_KEY_TO_VIEW: Record<string, CanvasView | undefined> = {
+  w: "worklist",
+  o: "overview",
+  t: "trends",
+  n: "notes",
+  c: "care_gaps",
+  m: "medications",
+};
+
 const QUICK_COMMANDS = [
   "Show renal function, creatinine, and eGFR",
   "Review active medications and safety interactions",
@@ -97,6 +173,20 @@ function mergeProposals(
 ): ClinicalProposal[] {
   const seen = new Set(created.map((p) => p.proposal_id));
   return [...created, ...prev.filter((p) => !seen.has(p.proposal_id))];
+}
+
+function isLivePendingProposal(p: ClinicalProposal, nowMs: number): boolean {
+  if (p.status !== "pending_review") return false;
+  const exp = Date.parse(p.expires_at);
+  return Number.isNaN(exp) ? true : exp > nowMs;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest("[contenteditable='true']"));
 }
 
 /** Read a stored JWT, discarding (and clearing) malformed or expired tokens so no authed call fires with them. */
@@ -149,10 +239,22 @@ export function ClinicianPage() {
   const [proposals, setProposals] = useState<ClinicalProposal[]>([]);
   const [chartErr, setChartErr] = useState<string | null>(null);
 
+  // v0.8 worklist, care gaps, workflows, thread & command palette state
+  const [worklist, setWorklist] = useState<WorklistResponse | null>(null);
+  const [worklistErr, setWorklistErr] = useState<string | null>(null);
+  const [worklistLoading, setWorklistLoading] = useState(false);
+  const [careGaps, setCareGaps] = useState<CareGapItem[] | null>(null);
+  const [careGapsErr, setCareGapsErr] = useState<string | null>(null);
+  const [careGapsLoading, setCareGapsLoading] = useState(false);
+  const [trendsMode, setTrendsMode] = useState<TrendsMode>("charts");
+  const [ordersFilter, setOrdersFilter] = useState<OrdersFilter>("pending");
+  const [thread, setThread] = useState<AssistantTurn[]>([]);
+  const [quickRecord, setQuickRecord] = useState<QuickRecordMode | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [writeBanner, setWriteBanner] = useState<string | null>(null);
+
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
-  const [workspace, setWorkspace] = useState<WorkspaceResponse | null>(null);
-  const [lastQuery, setLastQuery] = useState("");
   const [pendingQuery, setPendingQuery] = useState("");
   const [queryErr, setQueryErr] = useState<string | null>(null);
   const [provenanceJson, setProvenanceJson] = useState<string | null>(null);
@@ -193,13 +295,69 @@ export function ClinicianPage() {
 
   const queryAbortRef = useRef<AbortController | null>(null);
   const ambientAbortRef = useRef<AbortController | null>(null);
+  const worklistAbortRef = useRef<AbortController | null>(null);
+  const writeBannerTimerRef = useRef<number | null>(null);
   const requestGenRef = useRef(0);
   const provenanceGenRef = useRef(0);
+  const turnSeqRef = useRef(0);
+  const gChordAtRef = useRef(0);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const threadEndRef = useRef<HTMLDivElement | null>(null);
   const patientIdRef = useRef(patientId);
   patientIdRef.current = patientId;
 
   const activeShareSession = shareId ? shareSession : undefined;
+  const isShare = Boolean(shareId);
+  const replayMode = Boolean(activeAsOf);
+  const isAuthedWorkspace = isShare ? Boolean(activeShareSession) : Boolean(clinicianJwt);
+
+  // Latest assistant turn drives materialized cards & Evidence citations per §5.2
+  const latestTurn = thread.length > 0 ? thread[thread.length - 1] : null;
+  const workspace = latestTurn?.workspace ?? null;
+  const lastQuery = latestTurn?.query ?? "";
+  const visibleCards: CardRef[] = workspace?.cards ?? [];
+
+  const viewIds: CanvasView[] = useMemo(
+    () =>
+      isShare
+        ? ["overview", "trends", "notes", "care_gaps", "medications"]
+        : [
+            "worklist",
+            "overview",
+            "trends",
+            "notes",
+            "care_gaps",
+            "medications",
+            "simulator",
+            ...(visibleCards.length > 0 ? (["assistant"] as CanvasView[]) : []),
+          ],
+    [isShare, visibleCards.length]
+  );
+
+  function clearWriteBannerTimer() {
+    if (writeBannerTimerRef.current !== null) {
+      window.clearTimeout(writeBannerTimerRef.current);
+      writeBannerTimerRef.current = null;
+    }
+  }
+
+  function showWriteBanner(msg: string) {
+    clearWriteBannerTimer();
+    setWriteBanner(msg);
+    writeBannerTimerRef.current = window.setTimeout(() => {
+      setWriteBanner(null);
+      writeBannerTimerRef.current = null;
+    }, 6000);
+  }
+
+  useEffect(() => {
+    return () => {
+      clearWriteBannerTimer();
+      queryAbortRef.current?.abort();
+      ambientAbortRef.current?.abort();
+      worklistAbortRef.current?.abort();
+    };
+  }, []);
 
   // Public endpoint, only needed for the login hint.
   useEffect(() => {
@@ -230,19 +388,43 @@ export function ClinicianPage() {
     el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX_PX)}px`;
   }, [query, paneTab]);
 
+  // Auto-scroll assistant pane body to newest turn (respecting prefers-reduced-motion)
+  useEffect(() => {
+    if (isShare || paneTab !== "assistant" || (thread.length === 0 && !loading)) return;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    threadEndRef.current?.scrollIntoView({
+      behavior: prefersReduced ? "auto" : "smooth",
+      block: "end",
+    });
+  }, [isShare, paneTab, thread.length, loading]);
+
   // Reset transient share / query / drawer state when switching between /clinician and /share/:shareId
   useEffect(() => {
     requestGenRef.current += 1;
     provenanceGenRef.current += 1;
     queryAbortRef.current?.abort();
     ambientAbortRef.current?.abort();
+    worklistAbortRef.current?.abort();
+    clearWriteBannerTimer();
+    setWriteBanner(null);
     setShareSession(undefined);
     setPasscode("");
     setRedeemErr(null);
-    setWorkspace(null);
-    setLastQuery("");
+    setWorklist(null);
+    setWorklistErr(null);
+    setWorklistLoading(false);
+    setCareGaps(null);
+    setCareGapsErr(null);
+    setCareGapsLoading(false);
+    setThread([]);
     setPendingQuery("");
     setQueryErr(null);
+    setOrdersFilter("pending");
+    setQuickRecord(null);
+    setPaletteOpen(false);
     setAmbientResult(null);
     setShowAmbient(false);
     setShowDevDrawer(false);
@@ -284,6 +466,44 @@ export function ClinicianPage() {
     return () => controller.abort();
   }, [shareId, clinicianJwt]);
 
+  function refreshWorklist(jwtOverride?: string) {
+    const tok = jwtOverride ?? clinicianJwt;
+    if (shareId || !tok || !sessionVerified) return;
+    worklistAbortRef.current?.abort();
+    const controller = new AbortController();
+    worklistAbortRef.current = controller;
+    setWorklistLoading(true);
+    setWorklistErr(null);
+    api
+      .getWorklist(tok, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setWorklist(res);
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof ApiError && err.status === 401) {
+          handleLogout();
+          return;
+        }
+        setWorklistErr(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setWorklistLoading(false);
+        }
+      });
+  }
+
+  // Load worklist whenever worklist view is active (clinician only)
+  useEffect(() => {
+    if (shareId || !clinicianJwt || !sessionVerified || view !== "worklist") return;
+    refreshWorklist(clinicianJwt);
+    return () => {
+      worklistAbortRef.current?.abort();
+    };
+  }, [shareId, clinicianJwt, sessionVerified, view]);
+
   async function loadChart(
     pid: string,
     sessionTok?: string,
@@ -292,11 +512,34 @@ export function ClinicianPage() {
     signal?: AbortSignal
   ) {
     setChartErr(null);
-    const data = await api.getChart(pid, sessionTok, asOf, jwt, signal);
+    setCareGapsErr(null);
+    setCareGapsLoading(true);
+
+    const chartPromise = api.getChart(pid, sessionTok, asOf, jwt, signal);
+    const gapsPromise = api
+      .getCareGaps(pid, sessionTok, asOf, jwt, signal)
+      .then((res) => ({ ok: true as const, res }))
+      .catch((err: unknown) => ({ ok: false as const, err }));
+
+    const [data, gapsOutcome] = await Promise.all([chartPromise, gapsPromise]);
     if (signal?.aborted) return;
     setChart(data.chart);
     setSafetyReport(data.safety_findings);
     setProposals(data.proposals);
+
+    if (gapsOutcome.ok) {
+      setCareGaps(gapsOutcome.res.care_gaps);
+      setCareGapsLoading(false);
+    } else {
+      setCareGapsLoading(false);
+      const err = gapsOutcome.err;
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (err instanceof ApiError && err.status === 401) {
+        throw err;
+      }
+      setCareGaps([]);
+      setCareGapsErr(err instanceof Error ? err.message : String(err));
+    }
   }
 
   useEffect(() => {
@@ -315,6 +558,8 @@ export function ClinicianPage() {
     setChart(null);
     setSafetyReport(null);
     setProposals([]);
+    setCareGaps(null);
+    setCareGapsErr(null);
     setChartErr(null);
 
     loadChart(
@@ -325,6 +570,7 @@ export function ClinicianPage() {
       controller.signal
     ).catch((err) => {
       if (err instanceof DOMException && err.name === "AbortError") return;
+      setCareGapsLoading(false);
       if (err instanceof ApiError && err.status === 401) {
         if (shareId) {
           setShareSession(undefined);
@@ -339,9 +585,62 @@ export function ClinicianPage() {
     return () => controller.abort();
   }, [patientId, shareId, activeShareSession, activeAsOf, clinicianJwt, sessionVerified]);
 
-  // Escape closes any open drawer
+  // Global keyboard shortcuts (mounted once, cleaned up): ⌘K / Ctrl+K & G chord navigation (§5.6)
+  const shortcutStateRef = useRef({
+    isAuthedWorkspace,
+    viewIds,
+    paletteOpen,
+    quickRecordOpen: quickRecord !== null,
+    drawerOpen: showAmbient || showDevDrawer,
+  });
+  shortcutStateRef.current = {
+    isAuthedWorkspace,
+    viewIds,
+    paletteOpen,
+    quickRecordOpen: quickRecord !== null,
+    drawerOpen: showAmbient || showDevDrawer,
+  };
+
   useEffect(() => {
-    if (!showAmbient && !showDevDrawer) return;
+    function onGlobalKeyDown(e: KeyboardEvent) {
+      const st = shortcutStateRef.current;
+      if (!st.isAuthedWorkspace) return;
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        gChordAtRef.current = 0;
+        setPaletteOpen((open) => !open);
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (st.paletteOpen || st.quickRecordOpen || st.drawerOpen) return;
+      if (isEditableTarget(e.target)) return;
+
+      const key = e.key.toLowerCase();
+      const now = Date.now();
+      if (now - gChordAtRef.current <= 800) {
+        gChordAtRef.current = 0;
+        const targetView = CHORD_KEY_TO_VIEW[key];
+        if (targetView && st.viewIds.includes(targetView)) {
+          e.preventDefault();
+          setView(targetView);
+          return;
+        }
+      }
+
+      if (key === "g") {
+        gChordAtRef.current = now;
+      }
+    }
+
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, []);
+
+  // Escape closes any open drawer (only when neither CommandPalette nor QuickRecordModal is open)
+  useEffect(() => {
+    if ((!showAmbient && !showDevDrawer) || paletteOpen || quickRecord !== null) return;
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") {
         setShowAmbient(false);
@@ -350,7 +649,7 @@ export function ClinicianPage() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showAmbient, showDevDrawer]);
+  }, [showAmbient, showDevDrawer, paletteOpen, quickRecord]);
 
   async function handleClinicianSignIn(e: React.FormEvent) {
     e.preventDefault();
@@ -375,6 +674,9 @@ export function ClinicianPage() {
     provenanceGenRef.current += 1;
     queryAbortRef.current?.abort();
     ambientAbortRef.current?.abort();
+    worklistAbortRef.current?.abort();
+    clearWriteBannerTimer();
+    setWriteBanner(null);
     sessionStorage.removeItem("nextehr_clinician_jwt");
     sessionStorage.removeItem("nextehr_clinician_id");
     sessionStorage.removeItem("nextehr_clinician_name");
@@ -382,12 +684,21 @@ export function ClinicianPage() {
     setSessionVerified(false);
     setChart(null);
     setSafetyReport(null);
-    setWorkspace(null);
-    setLastQuery("");
+    setWorklist(null);
+    setWorklistErr(null);
+    setWorklistLoading(false);
+    setCareGaps(null);
+    setCareGapsErr(null);
+    setCareGapsLoading(false);
+    setThread([]);
     setPendingQuery("");
     setQueryErr(null);
+    setOrdersFilter("pending");
+    setQuickRecord(null);
+    setPaletteOpen(false);
     setProposals([]);
     setPatients([]);
+    setRemoteStatus(null);
     setAmbientResult(null);
     setShowAmbient(false);
     setShowDevDrawer(false);
@@ -414,7 +725,7 @@ export function ClinicianPage() {
       const res = await api.redeemShareLink(shareId, passcode, clinicianName);
       setShareSession(res.session_token);
       setPatientId(res.patient_id);
-      setWorkspace(null);
+      setThread([]);
       setPasscode("");
     } catch (err) {
       setRedeemErr(err instanceof Error ? err.message : String(err));
@@ -423,14 +734,43 @@ export function ClinicianPage() {
 
   function lockShare() {
     provenanceGenRef.current += 1;
+    clearWriteBannerTimer();
+    setWriteBanner(null);
     setShareSession(undefined);
     setChart(null);
     setSafetyReport(null);
+    setCareGaps(null);
+    setCareGapsErr(null);
+    setProposals([]);
+    setPaletteOpen(false);
+    setQuickRecord(null);
     setProvenanceJson(null);
     setProvenanceTitle("");
     setActiveCiteRef(null);
     setView("overview");
     setPaneTab("evidence");
+  }
+
+  function refreshCareGapsQuietly(pid: string) {
+    if (shareId || !clinicianJwt || activeAsOf) return;
+    api
+      .getCareGaps(pid, undefined, undefined, clinicianJwt)
+      .then((res) => {
+        if (pid === patientIdRef.current) {
+          setCareGaps(res.care_gaps);
+          setCareGapsErr(null);
+        }
+      })
+      .catch(() => null);
+  }
+
+  function clearAssistantThread() {
+    requestGenRef.current += 1;
+    queryAbortRef.current?.abort();
+    setLoading(false);
+    setPendingQuery("");
+    setThread([]);
+    setQueryErr(null);
   }
 
   async function runCommand(cmdText?: string) {
@@ -454,13 +794,26 @@ export function ClinicianPage() {
       if (controller.signal.aborted || gen !== requestGenRef.current || targetPid !== patientIdRef.current) {
         return;
       }
-      setWorkspace(res.workspace);
-      setLastQuery(text);
+      const turn: AssistantTurn = {
+        id: `${Date.now()}-${++turnSeqRef.current}`,
+        patient_id: targetPid,
+        query: text,
+        workspace: res.workspace,
+        asked_at: new Date().toISOString(),
+      };
+      setThread((prev) => [...prev, turn].slice(-20));
       setChart(res.chart);
       setSafetyReport(res.safety_findings);
       if (res.created_proposals.length > 0) {
         setProposals((prev) => mergeProposals(res.created_proposals, prev));
         setPaneTab("orders");
+        setOrdersFilter("pending");
+        if (res.created_proposals.some((p) => p.kind.kind === "draft_note")) {
+          refreshCareGapsQuietly(targetPid);
+        }
+        if (worklist !== null || view === "worklist") {
+          refreshWorklist();
+        }
       }
       if (!cmdText) setQuery("");
     } catch (err) {
@@ -531,6 +884,10 @@ export function ClinicianPage() {
       setProposals((prev) => mergeProposals([prop], prev));
       setShowAmbient(false);
       setPaneTab("orders");
+      setOrdersFilter("pending");
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         handleLogout();
@@ -543,7 +900,7 @@ export function ClinicianPage() {
   }
 
   async function handleOrderRenalLabs() {
-    if (!clinicianJwt || activeAsOf) return;
+    if (shareId || !clinicianJwt || activeAsOf) return;
     setChartErr(null);
     try {
       const res = await api.submitLabOrder(
@@ -561,6 +918,80 @@ export function ClinicianPage() {
     }
   }
 
+  function handleCareGapAction(gap: CareGapItem) {
+    if (isShare || replayMode) return;
+    switch (gap.action_kind) {
+      case "record_vitals":
+        setQuickRecord("vitals");
+        break;
+      case "document_allergy":
+        setQuickRecord("allergy");
+        break;
+      case "order_labs":
+        void handleOrderRenalLabs();
+        break;
+      case "review_meds":
+        setView("medications");
+        break;
+      case "simulate":
+        setView("simulator");
+        break;
+      case "draft_note":
+        setView("notes");
+        break;
+    }
+  }
+
+  function applyWriteResponse(res: ClinicalWriteResponse, mode: QuickRecordMode) {
+    setChart(res.chart);
+    setSafetyReport(res.safety_report);
+    setCareGaps(res.care_gaps);
+    setProposals(res.proposals);
+    setCareGapsErr(null);
+    setChartErr(null);
+    const n = res.written_refs.length;
+    const msg =
+      mode === "vitals"
+        ? `Vitals recorded · ${n} observation${n === 1 ? "" : "s"}`
+        : mode === "allergy"
+          ? res.chart.safety_banner.allergy_status === "nkda_documented"
+            ? "NKDA documented · verified in chart"
+            : "Allergy documented · verified in chart"
+          : "Problem added to active problem list";
+    showWriteBanner(msg);
+    if (worklist !== null || view === "worklist") {
+      refreshWorklist();
+    }
+    if (clinicianJwt) {
+      api
+        .listPatients(clinicianJwt)
+        .then(setPatients)
+        .catch(() => null);
+    }
+  }
+
+  function applyRejectResponse(res: RejectProposalResponse) {
+    setChart(res.chart);
+    setSafetyReport(res.safety_report);
+    setCareGaps(res.care_gaps);
+    setProposals(res.proposals);
+    setCareGapsErr(null);
+    setChartErr(null);
+    const nowMs = Date.now();
+    const remainingPending = res.proposals.filter((p) => isLivePendingProposal(p, nowMs));
+    if (remainingPending.length === 0) {
+      setOrdersFilter("history");
+    }
+    const label =
+      res.proposal.kind.kind === "pended_draft_order"
+        ? res.proposal.kind.medication_name
+        : res.proposal.kind.title;
+    showWriteBanner(`Draft rejected · ${label}`);
+    if (worklist !== null || view === "worklist") {
+      refreshWorklist();
+    }
+  }
+
   async function handleSyncHelios() {
     if (!clinicianJwt || syncing) return;
     const pid = remotePatientInput.trim();
@@ -575,8 +1006,7 @@ export function ClinicianPage() {
       const list = await api.listPatients(clinicianJwt);
       setPatients(list);
       provenanceGenRef.current += 1;
-      setWorkspace(null);
-      setLastQuery("");
+      setThread([]);
       setQueryErr(null);
       setAmbientResult(null);
       setLabBanner(null);
@@ -585,6 +1015,9 @@ export function ClinicianPage() {
       setActiveCiteRef(null);
       setOrganLens("all");
       setPatientId(res.patient_id);
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         handleLogout();
@@ -661,17 +1094,26 @@ export function ClinicianPage() {
   }
 
   function handlePatientSelect(newPid: string) {
+    if (newPid === patientId) {
+      setView("overview");
+      return;
+    }
     requestGenRef.current += 1;
     provenanceGenRef.current += 1;
     queryAbortRef.current?.abort();
     ambientAbortRef.current?.abort();
+    clearWriteBannerTimer();
+    setWriteBanner(null);
     setLoading(false);
     setAmbientBusy(false);
     setPatientId(newPid);
-    setWorkspace(null);
-    setLastQuery("");
+    setCareGaps(null);
+    setCareGapsErr(null);
+    setThread([]);
     setPendingQuery("");
     setQueryErr(null);
+    setOrdersFilter("pending");
+    setQuickRecord(null);
     setAmbientResult(null);
     setShowAmbient(false);
     setLabBanner(null);
@@ -699,6 +1141,10 @@ export function ClinicianPage() {
       if (targetPid === patientIdRef.current) {
         setProposals((prev) => mergeProposals([prop], prev));
         setPaneTab("orders");
+        setOrdersFilter("pending");
+      }
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
       }
       return prop;
     } catch (err) {
@@ -730,6 +1176,15 @@ export function ClinicianPage() {
       }
       setChartErr(err instanceof Error ? err.message : String(err));
     });
+    if (worklist !== null || view === "worklist") {
+      refreshWorklist();
+    }
+    if (clinicianJwt) {
+      api
+        .listPatients(clinicianJwt)
+        .then(setPatients)
+        .catch(() => null);
+    }
   }
 
   function scrollToHazards() {
@@ -739,6 +1194,137 @@ export function ClinicianPage() {
         ?.scrollIntoView({ behavior: "smooth", block: "start" })
     );
   }
+
+  // CommandPalette items (§5.6 & §5.7: Share mode = Views only)
+  const commandItems: CommandItem[] = useMemo(() => {
+    const items: CommandItem[] = [];
+
+    if (!isShare) {
+      const rowByPid = new Map(worklist?.rows.map((r) => [r.patient_id, r]) ?? []);
+      for (const p of patients) {
+        const wRow = rowByPid.get(p.patient_id);
+        let hint = `${p.resource_count} resources`;
+        if (wRow) {
+          const sev = severityLabel(wRow.overall_severity);
+          const crit = wRow.care_gap_counts.critical;
+          const total =
+            wRow.care_gap_counts.critical + wRow.care_gap_counts.watch + wRow.care_gap_counts.routine;
+          const gapText =
+            crit > 0
+              ? `${crit} critical gap${crit === 1 ? "" : "s"}`
+              : `${total} gap${total === 1 ? "" : "s"}`;
+          hint = `${sev} · ${gapText}`;
+        }
+        items.push({
+          id: `patient-${p.patient_id}`,
+          group: "Patients",
+          label: p.display_name,
+          hint,
+          keywords: `${p.patient_id} ${wRow?.pgx_flags.join(" ") ?? ""}`,
+          run: () => handlePatientSelect(p.patient_id),
+        });
+      }
+    }
+
+    for (const id of viewIds) {
+      const meta = VIEW_META[id];
+      items.push({
+        id: `view-${id}`,
+        group: "Views",
+        label: meta.label,
+        hint: VIEW_CHORD_HINTS[id],
+        keywords: `${meta.eyebrow} ${meta.title}`,
+        run: () => setView(id),
+      });
+    }
+
+    if (!isShare) {
+      if (!replayMode) {
+        items.push(
+          {
+            id: "act-record-vitals",
+            group: "Actions",
+            label: "Record vitals",
+            keywords: "bp blood pressure heart rate spo2 temperature weight vitals",
+            run: () => setQuickRecord("vitals"),
+          },
+          {
+            id: "act-add-allergy",
+            group: "Actions",
+            label: "Add allergy / NKDA",
+            keywords: "allergy nkda intolerance reaction",
+            run: () => setQuickRecord("allergy"),
+          },
+          {
+            id: "act-add-problem",
+            group: "Actions",
+            label: "Add problem",
+            keywords: "condition diagnosis snomed problem list",
+            run: () => setQuickRecord("condition"),
+          },
+          {
+            id: "act-write-note",
+            group: "Actions",
+            label: "Write visit note",
+            keywords: "soap note encounter progress document",
+            run: () => setView("notes"),
+          },
+          {
+            id: "act-order-labs",
+            group: "Actions",
+            label: "Order BMP + A1c",
+            keywords: "labs renal creatinine potassium hba1c health gorilla",
+            run: () => {
+              void handleOrderRenalLabs();
+            },
+          },
+          {
+            id: "act-ambient",
+            group: "Actions",
+            label: "Ambient note & read-back",
+            keywords: "transcript ambient voice soap",
+            run: () => setShowAmbient(true),
+          }
+        );
+      } else {
+        items.push({
+          id: "act-return-live",
+          group: "Actions",
+          label: "Return to Live",
+          keywords: "exit replay historical as_of live",
+          run: () => goLive(),
+        });
+      }
+
+      items.push({
+        id: "act-toggle-trends",
+        group: "Actions",
+        label: "Toggle Charts / Flowsheet",
+        hint: trendsMode === "charts" ? "→ Flowsheet" : "→ Charts",
+        keywords: "flowsheet tabular charts trends labs vitals",
+        run: () => {
+          setTrendsMode((m) => (m === "charts" ? "flowsheet" : "charts"));
+          setView("trends");
+        },
+      });
+
+      if (!replayMode) {
+        QUICK_COMMANDS.forEach((cmd, idx) => {
+          items.push({
+            id: `assistant-cmd-${idx}`,
+            group: "Assistant",
+            label: cmd,
+            keywords: "copilot ask draft assistant",
+            run: () => {
+              void runCommand(cmd);
+            },
+          });
+        });
+      }
+    }
+
+    return items;
+  }, [isShare, replayMode, patients, worklist, viewIds, trendsMode, patientId, clinicianJwt, activeAsOf]);
 
   /* ───────────── pre-auth screens ───────────── */
 
@@ -842,27 +1428,26 @@ export function ClinicianPage() {
 
   /* ───────────── signed-in / share-session workspace ───────────── */
 
-  const visibleCards: CardRef[] = workspace?.cards ?? [];
-  const replayMode = Boolean(activeAsOf);
-  const isShare = Boolean(shareId);
-
-  const viewIds: CanvasView[] = isShare
-    ? ["overview", "trends", "medications"]
-    : [
-        "overview",
-        "trends",
-        "medications",
-        "simulator",
-        ...(visibleCards.length > 0 ? (["assistant"] as CanvasView[]) : []),
-      ];
   const activeView: CanvasView = viewIds.includes(view) ? view : "overview";
   const activePane: PaneTab = isShare ? "evidence" : paneTab;
   const viewMeta = VIEW_META[activeView];
 
   const citeRefs = workspace ? extractCiteRefs(workspace.direct_answer.narrative) : [];
-  const pendingProposals = proposals.filter((p) => p.status === "pending_review");
+
+  const nowMs = Date.now();
+  const sortedProposals = [...proposals].sort(
+    (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
+  );
+  const pendingProposals = sortedProposals.filter((p) => isLivePendingProposal(p, nowMs));
+  const historyProposals = sortedProposals.filter((p) => !isLivePendingProposal(p, nowMs));
   const pendingCount = pendingProposals.length;
+  const historyCount = historyProposals.length;
   const hasBlock = pendingProposals.some((p) => p.safety_report.overall_severity === "block");
+
+  const criticalGapCount = careGaps ? careGaps.filter((g) => g.priority === "critical").length : 0;
+  const watchGapCount = careGaps ? careGaps.filter((g) => g.priority === "watch").length : 0;
+  const attentionGapCount = criticalGapCount + watchGapCount;
+  const documentCount = chart ? chart.documents.length : 0;
 
   const clinicianMcpConfigJson = clinicianJwt
     ? JSON.stringify(
@@ -957,11 +1542,18 @@ export function ClinicianPage() {
 
   const assistantBody = (
     <>
+      {thread.length > 0 && (
+        <div className="ws-pane-tools">
+          <button type="button" className="btn btn-ghost btn-sm" onClick={clearAssistantThread}>
+            Clear
+          </button>
+        </div>
+      )}
       {replayMode && (
         <div className="notice notice-watch">The assistant is disabled during historical replay.</div>
       )}
       {queryErr && <div className="notice notice-critical">{queryErr}</div>}
-      {!workspace && !loading ? (
+      {thread.length === 0 && !loading ? (
         <div className="pane-empty">
           <span className="eyebrow">Assistant</span>
           <h3 className="pane-empty-title">Ask the chart.</h3>
@@ -986,41 +1578,62 @@ export function ClinicianPage() {
         </div>
       ) : (
         <div className="pane-thread" aria-live="polite">
-          {workspace && (
-            <>
-              {lastQuery && <div className="pane-q">{lastQuery}</div>}
-              <div className="pane-a">
-                <div className="pane-a-meta">
-                  {workspace.direct_answer.flagged_unverified_count === 0 ? (
-                    <span className="status status-ok">Provenance verified</span>
-                  ) : (
-                    <span className="status status-watch">
-                      {workspace.direct_answer.flagged_unverified_count} unverified segment
-                      {workspace.direct_answer.flagged_unverified_count === 1 ? "" : "s"}
-                    </span>
+          {thread.map((turn, idx) => {
+            const isLatest = idx === thread.length - 1;
+            const turnCards = turn.workspace.cards;
+            const followUps = isLatest ? deriveFollowUps(turn.workspace, chart, turn.query) : [];
+            return (
+              <div key={turn.id} className="pane-turn">
+                <div className="pane-q">{turn.query}</div>
+                <div className="pane-a">
+                  <div className="pane-a-meta">
+                    {turn.workspace.direct_answer.flagged_unverified_count === 0 ? (
+                      <span className="status status-ok">Provenance verified</span>
+                    ) : (
+                      <span className="status status-watch">
+                        {turn.workspace.direct_answer.flagged_unverified_count} unverified segment
+                        {turn.workspace.direct_answer.flagged_unverified_count === 1 ? "" : "s"}
+                      </span>
+                    )}
+                  </div>
+                  <div className="pane-answer">
+                    <CitedText
+                      text={turn.workspace.direct_answer.narrative}
+                      onCiteClick={inspectProvenance}
+                      activeCiteRef={activeCiteRef}
+                    />
+                  </div>
+                  {isLatest && turnCards.length > 0 && (
+                    <button type="button" className="link" onClick={() => setView("assistant")}>
+                      Open {turnCards.length} card{turnCards.length === 1 ? "" : "s"} in canvas →
+                    </button>
+                  )}
+                  {isLatest && followUps.length > 0 && (
+                    <div className="ws-followups" role="group" aria-label="Suggested follow-ups">
+                      {followUps.map((chip) => (
+                        <button
+                          key={chip}
+                          type="button"
+                          className="ws-chip"
+                          disabled={loading || replayMode}
+                          onClick={() => runCommand(chip)}
+                        >
+                          {chip}
+                        </button>
+                      ))}
+                    </div>
                   )}
                 </div>
-                <div className="pane-answer">
-                  <CitedText
-                    text={workspace.direct_answer.narrative}
-                    onCiteClick={inspectProvenance}
-                    activeCiteRef={activeCiteRef}
-                  />
-                </div>
-                {visibleCards.length > 0 && (
-                  <button type="button" className="link" onClick={() => setView("assistant")}>
-                    Open {visibleCards.length} card{visibleCards.length === 1 ? "" : "s"} in canvas →
-                  </button>
-                )}
               </div>
-            </>
-          )}
+            );
+          })}
           {loading && (
-            <>
+            <div className="pane-turn">
               {pendingQuery && <div className="pane-q">{pendingQuery}</div>}
               <div className="pane-thinking">Reading the chart…</div>
-            </>
+            </div>
           )}
+          <div ref={threadEndRef} />
         </div>
       )}
     </>
@@ -1095,29 +1708,74 @@ export function ClinicianPage() {
     </>
   );
 
-  const ordersBody =
-    !isShare && proposals.length > 0 ? (
-      <div className="ord-list">
-        {proposals.slice(0, 5).map((p) => (
-          <ProposalSignCard
-            key={p.proposal_id}
-            proposal={p}
-            clinicianJwt={clinicianJwt}
-            replayMode={replayMode}
-            remoteFhirConfigured={remoteStatus?.configured}
-            remoteVendor={remoteStatus?.vendor}
-            onSigned={reloadChartAfterSign}
-            compact
-            onCiteClick={inspectProvenance}
-          />
-        ))}
+  const displayedProposals = ordersFilter === "pending" ? pendingProposals : historyProposals;
+  const ordersBody = !isShare ? (
+    <>
+      <div className="seg seg-sm seg-fill ord-subtabs" role="tablist" aria-label="Order filter">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={ordersFilter === "pending"}
+          className={`seg-btn${ordersFilter === "pending" ? " is-active" : ""}`}
+          onClick={() => setOrdersFilter("pending")}
+        >
+          Pending ({pendingCount})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={ordersFilter === "history"}
+          className={`seg-btn${ordersFilter === "history" ? " is-active" : ""}`}
+          onClick={() => setOrdersFilter("history")}
+        >
+          History ({historyCount})
+        </button>
       </div>
-    ) : (
-      <div className="pane-empty">
-        <span className="eyebrow">Orders</span>
-        <p>No pending drafts. Draft from the Assistant or stage one from the Safety simulator.</p>
-      </div>
-    );
+      {displayedProposals.length > 0 ? (
+        <div className="ord-list">
+          {displayedProposals.map((p) => (
+            <ProposalSignCard
+              key={p.proposal_id}
+              proposal={p}
+              clinicianJwt={clinicianJwt}
+              replayMode={replayMode}
+              remoteFhirConfigured={remoteStatus?.configured}
+              remoteVendor={remoteStatus?.vendor}
+              onSigned={(_proposalId, msg) => {
+                showWriteBanner(msg);
+                reloadChartAfterSign();
+              }}
+              onRejected={!isShare && !replayMode ? applyRejectResponse : undefined}
+              stale={
+                p.status === "pending_review" &&
+                Boolean(chart) &&
+                p.base_safety_readset_sha256 !== chart?.safety_readset_sha256
+              }
+              compact
+              onCiteClick={inspectProvenance}
+            />
+          ))}
+        </div>
+      ) : ordersFilter === "pending" ? (
+        <div className="pane-empty">
+          <span className="eyebrow">Orders</span>
+          <p>
+            No pending drafts. Draft from the Assistant, stage a visit note, or simulate an order.
+          </p>
+        </div>
+      ) : (
+        <div className="pane-empty">
+          <span className="eyebrow">Order history</span>
+          <p>No signed, rejected, or expired drafts for this patient yet.</p>
+        </div>
+      )}
+    </>
+  ) : (
+    <div className="pane-empty">
+      <span className="eyebrow">Orders</span>
+      <p>Orders are unavailable in read-only share sessions.</p>
+    </div>
+  );
 
   return (
     <div className={`ws-root${chart ? " has-strip" : ""}${replayMode ? " is-replay" : ""}`}>
@@ -1134,6 +1792,8 @@ export function ClinicianPage() {
               setPaneTab("orders");
             }
           }}
+          onAddAllergy={!isShare && !replayMode ? () => setQuickRecord("allergy") : undefined}
+          onCiteClick={inspectProvenance}
         />
       )}
 
@@ -1157,7 +1817,16 @@ export function ClinicianPage() {
               const meta = VIEW_META[id];
               const Icon = meta.Icon;
               const isActive = activeView === id;
-              const count = id === "assistant" ? visibleCards.length : undefined;
+              let count: number | undefined;
+              let isCritCount = false;
+              if (id === "assistant") {
+                count = visibleCards.length;
+              } else if (id === "care_gaps" && attentionGapCount > 0) {
+                count = attentionGapCount;
+                isCritCount = criticalGapCount > 0;
+              } else if (id === "notes" && documentCount > 0) {
+                count = documentCount;
+              }
               return (
                 <button
                   key={id}
@@ -1170,7 +1839,11 @@ export function ClinicianPage() {
                 >
                   <Icon size={16} aria-hidden="true" />
                   <span className="ws-nav-label">{meta.label}</span>
-                  {count != null && <span className="ws-nav-count">{count}</span>}
+                  {count != null && (
+                    <span className={`ws-nav-count${isCritCount ? " is-critical" : ""}`}>
+                      {count}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1179,6 +1852,17 @@ export function ClinicianPage() {
           {!isShare && (
             <div className="ws-rail-section ws-rail-actions">
               <span className="eyebrow">Actions</span>
+              <button
+                type="button"
+                className="ws-action"
+                disabled={replayMode}
+                title="Record vitals, allergy, or problem"
+                aria-label="Record vitals"
+                onClick={() => setQuickRecord("vitals")}
+              >
+                <Plus size={15} aria-hidden="true" />
+                <span className="ws-nav-label">Record vitals</span>
+              </button>
               <button
                 type="button"
                 className="ws-action"
@@ -1205,6 +1889,19 @@ export function ClinicianPage() {
           )}
 
           <div className="ws-rail-footer">
+            <button
+              type="button"
+              className="ws-kbd-hint"
+              title="Search commands (⌘K)"
+              aria-label="Search commands"
+              onClick={() => setPaletteOpen(true)}
+            >
+              <span>
+                <span className="kbd">⌘</span>
+                <span className="kbd">K</span>
+              </span>
+              <span className="ws-nav-label">Search</span>
+            </button>
             {isShare ? (
               <>
                 <span className="status status-info ws-share-label">Read-only share session</span>
@@ -1268,8 +1965,28 @@ export function ClinicianPage() {
         </aside>
 
         <main className="ws-canvas" id="ws-canvas">
-          <div className="ws-canvas-inner">
-            {chart && chart.notices.length > 0 && (
+          <div
+            className={`ws-canvas-inner${
+              activeView === "worklist" || activeView === "notes" ? " is-wide" : ""
+            }`}
+          >
+            {writeBanner && (
+              <div className="notice notice-ok ws-write-banner" role="status">
+                <span>{writeBanner}</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm btn-icon"
+                  aria-label="Dismiss notification"
+                  onClick={() => {
+                    clearWriteBannerTimer();
+                    setWriteBanner(null);
+                  }}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            )}
+            {chart && chart.notices.length > 0 && activeView !== "worklist" && (
               <details className="ws-notices">
                 <summary className="notice notice-info">
                   {chart.notices[0].text.length > 96
@@ -1307,7 +2024,20 @@ export function ClinicianPage() {
               </h2>
             </header>
 
-            {!chart ? (
+            {activeView === "worklist" && !isShare ? (
+              <WorklistView
+                rows={worklist?.rows ?? []}
+                loading={worklistLoading && !worklist}
+                error={worklistErr}
+                generatedAt={worklist?.generated_at ?? null}
+                activePatientId={patientId}
+                onOpenPatient={(pid) => {
+                  handlePatientSelect(pid);
+                  setView("overview");
+                }}
+                onRefresh={() => refreshWorklist()}
+              />
+            ) : !chart ? (
               !chartErr && <div className="ws-loading">Loading compiled chart…</div>
             ) : (
               <>
@@ -1322,6 +2052,16 @@ export function ClinicianPage() {
                         setView("trends");
                       }}
                       onFocusHazards={scrollToHazards}
+                    />
+                    <CareGapsPanel
+                      compact
+                      gaps={careGaps ?? []}
+                      loading={careGapsLoading && careGaps === null}
+                      error={careGapsErr}
+                      readOnly={isShare || replayMode}
+                      onAction={isShare || replayMode ? undefined : handleCareGapAction}
+                      onViewAll={() => setView("care_gaps")}
+                      onCiteClick={inspectProvenance}
                     />
                     <LongitudinalClinicalChart
                       chart={chart}
@@ -1343,19 +2083,93 @@ export function ClinicianPage() {
 
                 {activeView === "trends" && (
                   <>
-                    <LongitudinalClinicalChart
-                      chart={chart}
-                      lens={organLens}
-                      onLensChange={setOrganLens}
-                      onCiteClick={inspectProvenance}
-                      activeCiteRef={activeCiteRef}
-                    />
-                    <LabTrendCard
-                      chart={chart}
-                      onCiteClick={inspectProvenance}
-                      activeCiteRef={activeCiteRef}
-                    />
+                    <div className="ws-view-toolbar">
+                      <div className="seg seg-sm" role="group" aria-label="Trends display">
+                        <button
+                          type="button"
+                          className={`seg-btn${trendsMode === "charts" ? " is-active" : ""}`}
+                          aria-pressed={trendsMode === "charts"}
+                          onClick={() => setTrendsMode("charts")}
+                        >
+                          Charts
+                        </button>
+                        <button
+                          type="button"
+                          className={`seg-btn${trendsMode === "flowsheet" ? " is-active" : ""}`}
+                          aria-pressed={trendsMode === "flowsheet"}
+                          onClick={() => setTrendsMode("flowsheet")}
+                        >
+                          Flowsheet
+                        </button>
+                      </div>
+                      {!isShare && !replayMode && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setQuickRecord("vitals")}
+                        >
+                          <Plus size={14} /> Record vitals
+                        </button>
+                      )}
+                    </div>
+                    {trendsMode === "charts" ? (
+                      <>
+                        <LongitudinalClinicalChart
+                          chart={chart}
+                          lens={organLens}
+                          onLensChange={setOrganLens}
+                          onCiteClick={inspectProvenance}
+                          activeCiteRef={activeCiteRef}
+                        />
+                        <LabTrendCard
+                          chart={chart}
+                          onCiteClick={inspectProvenance}
+                          activeCiteRef={activeCiteRef}
+                        />
+                      </>
+                    ) : (
+                      <ClinicalFlowsheet
+                        chart={chart}
+                        lens={organLens}
+                        onLensChange={setOrganLens}
+                        onCiteClick={inspectProvenance}
+                        activeCiteRef={activeCiteRef}
+                      />
+                    )}
                   </>
+                )}
+
+                {activeView === "notes" && (
+                  <EncountersNotesPanel
+                    key={patientId}
+                    chart={chart}
+                    patientId={patientId}
+                    clinicianJwt={isShare ? undefined : clinicianJwt}
+                    readOnly={isShare || replayMode}
+                    onCiteClick={inspectProvenance}
+                    activeCiteRef={activeCiteRef}
+                    onStaged={(p) => {
+                      setProposals((prev) => mergeProposals([p], prev));
+                      setPaneTab("orders");
+                      setOrdersFilter("pending");
+                      refreshCareGapsQuietly(patientId);
+                      if (worklist !== null || view === "worklist") {
+                        refreshWorklist();
+                      }
+                    }}
+                    onUnauthorized={handleLogout}
+                  />
+                )}
+
+                {activeView === "care_gaps" && (
+                  <CareGapsPanel
+                    gaps={careGaps ?? []}
+                    loading={careGapsLoading && careGaps === null}
+                    error={careGapsErr}
+                    readOnly={isShare || replayMode}
+                    onAction={isShare || replayMode ? undefined : handleCareGapAction}
+                    onCiteClick={inspectProvenance}
+                  />
                 )}
 
                 {activeView === "medications" && (
@@ -1375,7 +2189,13 @@ export function ClinicianPage() {
                       onCiteClick={inspectProvenance}
                       activeCiteRef={activeCiteRef}
                     />
-                    <ProblemSummaryCard chart={chart} onCiteClick={inspectProvenance} />
+                    <ProblemSummaryCard
+                      chart={chart}
+                      onCiteClick={inspectProvenance}
+                      onAddCondition={
+                        !isShare && !replayMode ? () => setQuickRecord("condition") : undefined
+                      }
+                    />
                   </>
                 )}
 
@@ -1389,7 +2209,10 @@ export function ClinicianPage() {
                     onStageProposal={stageSimulatedOrder}
                     onCiteClick={inspectProvenance}
                     onUnauthorized={handleLogout}
-                    onOpenOrders={() => setPaneTab("orders")}
+                    onOpenOrders={() => {
+                      setPaneTab("orders");
+                      setOrdersFilter("pending");
+                    }}
                   />
                 )}
 
@@ -1419,7 +2242,14 @@ export function ClinicianPage() {
                     }
                     if (card.card_type === "problem_summary_card") {
                       return (
-                        <ProblemSummaryCard key={idx} chart={chart} onCiteClick={inspectProvenance} />
+                        <ProblemSummaryCard
+                          key={idx}
+                          chart={chart}
+                          onCiteClick={inspectProvenance}
+                          onAddCondition={
+                            !isShare && !replayMode ? () => setQuickRecord("condition") : undefined
+                          }
+                        />
                       );
                     }
                     if (card.card_type === "safety_findings_card" && safetyReport) {
@@ -1545,6 +2375,31 @@ export function ClinicianPage() {
         </aside>
       </div>
 
+      {!isShare && !replayMode && clinicianJwt && (
+        <QuickRecordModal
+          open={quickRecord !== null && !paletteOpen}
+          mode={quickRecord ?? "vitals"}
+          patientId={patientId}
+          patientName={
+            chart?.safety_banner.patient_name ??
+            patients.find((p) => p.patient_id === patientId)?.display_name ??
+            patientId
+          }
+          clinicianJwt={clinicianJwt}
+          allergyStatus={chart?.safety_banner.allergy_status}
+          onModeChange={(m) => setQuickRecord(m)}
+          onClose={() => setQuickRecord(null)}
+          onRecorded={applyWriteResponse}
+          onUnauthorized={handleLogout}
+        />
+      )}
+
+      <CommandPalette
+        open={paletteOpen}
+        items={commandItems}
+        onClose={() => setPaletteOpen(false)}
+      />
+
       {showAmbient && !isShare && (
         <div className="drawer-backdrop" onClick={() => setShowAmbient(false)}>
           <div
@@ -1668,6 +2523,17 @@ export function ClinicianPage() {
                 {timeControls}
               </div>
               <div className="ws-dev-row">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={replayMode}
+                  onClick={() => {
+                    setShowDevDrawer(false);
+                    setQuickRecord("vitals");
+                  }}
+                >
+                  <Plus size={14} /> Record vitals
+                </button>
                 <button
                   type="button"
                   className="btn btn-sm"

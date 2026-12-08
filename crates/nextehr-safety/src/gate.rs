@@ -118,6 +118,25 @@ pub struct ClinicalProposal {
     pub override_rationale: Option<OverrideRationale>,
     #[serde(default)]
     pub override_comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_by_clinician_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_by_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
+}
+
+/// Trims, collapses internal whitespace runs to single spaces, and enforces 8..=500 chars.
+pub fn normalize_rejection_reason(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = collapsed.chars().count();
+    if (8..=500).contains(&n) {
+        Some(collapsed)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +245,10 @@ pub fn create_proposal(
         signed_by_name: None,
         override_rationale: None,
         override_comment: None,
+        rejected_by_clinician_id: None,
+        rejected_by_name: None,
+        rejected_at: None,
+        rejection_reason: None,
     }
 }
 

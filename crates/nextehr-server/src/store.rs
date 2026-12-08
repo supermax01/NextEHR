@@ -11,7 +11,7 @@ use nextehr_core::fhir::{
 use nextehr_core::trust::TrustTier;
 use nextehr_safety::gate::{
     ClinicalProposal, CommitOutcome, GateError, ProposalCommitTarget, ProposalKind, ProposalStatus,
-    SignOffRequest, VerifiedHumanClinician,
+    SignOffRequest, VerifiedHumanClinician, normalize_rejection_reason,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -819,6 +819,89 @@ impl SqliteFhirStore {
         Self::upsert_envelope_locked(&conn, &dek, env)
     }
 
+    pub fn has_resource(
+        &self,
+        patient_id: &str,
+        resource_type: &str,
+        resource_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM fhir_resources WHERE patient_id = ?1 AND resource_type = ?2 AND resource_id = ?3)",
+                params![patient_id, resource_type, resource_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(exists != 0)
+    }
+
+    /// Writes clinician-entered envelopes + one zero-PHI audit row atomically. Returns audit_id.
+    pub fn record_clinician_entries(
+        &self,
+        patient_id: &str,
+        envelopes: &[StoredResourceEnvelope],
+        clinician_id: &str,
+        action: &str,
+        now: DateTime<Utc>,
+    ) -> Result<String, StoreError> {
+        if envelopes.is_empty() || envelopes.iter().any(|env| env.patient_id != patient_id) {
+            return Err(StoreError::Backend(
+                "invalid clinician entry batch".to_string(),
+            ));
+        }
+
+        let kp = self.current_key_provider();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+
+        let pat_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM fhir_resources WHERE patient_id = ?1 AND resource_type = 'Patient'",
+                params![patient_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        if pat_count == 0 {
+            return Err(StoreError::PatientNotFound(patient_id.to_string()));
+        }
+
+        let dek = Self::fetch_patient_dek(&tx, kp.as_ref(), patient_id)?
+            .ok_or_else(|| StoreError::PatientNotFound(patient_id.to_string()))?;
+
+        for env in envelopes {
+            Self::upsert_envelope_locked(&tx, &dek, env)?;
+        }
+
+        let mut refs = Vec::with_capacity(1 + envelopes.len());
+        refs.push(format!("Patient/{}", patient_id));
+        for env in envelopes {
+            refs.push(format!("{}/{}", env.resource_type, env.resource_id));
+        }
+        let mut content_hashes: Vec<&str> = envelopes
+            .iter()
+            .map(|e| e.content_sha256.as_str())
+            .collect();
+        content_hashes.sort_unstable();
+        let payload = sha256_hex(content_hashes.join("\n").as_bytes());
+        let audit_id = Self::append_audit_locked(
+            &tx,
+            &self.audit_hmac_key,
+            patient_id,
+            "clinician",
+            clinician_id,
+            action,
+            refs,
+            &payload,
+            now,
+        )?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(audit_id)
+    }
+
     pub fn list_patients(&self) -> Result<Vec<PatientListEntry>, StoreError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -1157,6 +1240,103 @@ impl SqliteFhirStore {
             out.push(p);
         }
         Ok(out)
+    }
+
+    pub fn reject_proposal(
+        &self,
+        proposal_id: &str,
+        clinician_id: &str,
+        clinician_name: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ClinicalProposal, GateError> {
+        let reason = normalize_rejection_reason(reason).ok_or_else(|| {
+            GateError::Storage("rejection reason must be 8-500 characters".to_string())
+        })?;
+        let kp = self.current_key_provider();
+        let mut conn = self
+            .lock_conn()
+            .map_err(|e| GateError::Storage(e.to_string()))?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| GateError::Storage(e.to_string()))?;
+
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT patient_id, proposal_json FROM proposals WHERE proposal_id = ?1",
+                params![proposal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| GateError::Storage(e.to_string()))?;
+        let Some((patient_id, enc_s)) = row else {
+            return Err(GateError::ProposalNotFound(proposal_id.to_string()));
+        };
+
+        let dek = Self::fetch_patient_dek(&tx, kp.as_ref(), &patient_id)
+            .map_err(|e| GateError::Storage(e.to_string()))?
+            .ok_or_else(|| GateError::Storage("Missing patient DEK for proposal".to_string()))?;
+        let aad = format!("{}|Proposal|{}", patient_id, proposal_id);
+        let plain_s = EnvelopeCipher::decrypt_resource_json(&dek, &aad, &enc_s)
+            .map_err(GateError::Storage)?;
+        let mut stored: ClinicalProposal =
+            serde_json::from_str(&plain_s).map_err(|e| GateError::Storage(e.to_string()))?;
+
+        if stored.status != ProposalStatus::PendingReview {
+            return Err(GateError::AlreadyFinalized);
+        }
+        let has_remote_claim: Option<String> = tx
+            .query_row(
+                "SELECT status FROM remote_commit_claims WHERE proposal_id = ?1",
+                params![proposal_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| GateError::Storage(e.to_string()))?;
+        if has_remote_claim.is_some() {
+            return Err(GateError::AlreadyFinalized);
+        }
+
+        stored.status = ProposalStatus::Rejected;
+        stored.rejected_by_clinician_id = Some(clinician_id.to_string());
+        stored.rejected_by_name = Some(clinician_name.to_string());
+        stored.rejected_at = Some(now);
+        stored.rejection_reason = Some(reason.clone());
+
+        let updated_json =
+            serde_json::to_string(&stored).map_err(|e| GateError::Storage(e.to_string()))?;
+        let enc_updated = EnvelopeCipher::encrypt_resource_json(&dek, &aad, &updated_json)
+            .map_err(GateError::Storage)?;
+        let status_s = serde_json::to_string(&ProposalStatus::Rejected).unwrap();
+        tx.execute(
+            "UPDATE proposals SET status = ?1, proposal_json = ?2 WHERE proposal_id = ?3",
+            params![status_s, enc_updated, proposal_id],
+        )
+        .map_err(|e| GateError::Storage(e.to_string()))?;
+
+        let audit_payload = sha256_hex(
+            format!(
+                "proposal-reject|{}|{}",
+                stored.payload_sha256,
+                sha256_hex(reason.as_bytes())
+            )
+            .as_bytes(),
+        );
+        Self::append_audit_locked(
+            &tx,
+            &self.audit_hmac_key,
+            &patient_id,
+            "clinician",
+            clinician_id,
+            "CLINICAL_PROPOSAL_REJECTED",
+            vec![format!("Proposal/{}", proposal_id)],
+            &audit_payload,
+            now,
+        )
+        .map_err(|e| GateError::Storage(e.to_string()))?;
+
+        tx.commit().map_err(|e| GateError::Storage(e.to_string()))?;
+        Ok(stored)
     }
 
     // ---- Doctor Share Links (POST-only passcode redemption) ----
@@ -2498,38 +2678,45 @@ impl SqliteFhirStore {
     }
 
     pub fn seed_demo_accounts(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let existing_count: i64 = {
-            let conn = self.lock_conn()?;
-            conn.query_row("SELECT COUNT(*) FROM user_accounts", [], |r| r.get(0))
+        let accounts: [(&str, &str, &str, Option<&str>, &str); 4] = [
+            (
+                "clinician-demo-1",
+                "clinician",
+                "Dr. Elena Rostova, MD",
+                Some("1234567890"),
+                "4829",
+            ),
+            (
+                "patient-maria-garcia",
+                "patient",
+                "Maria Elena Garcia",
+                None,
+                "1234",
+            ),
+            (
+                "patient-marcus-vance",
+                "patient",
+                "Marcus Vance",
+                None,
+                "1234",
+            ),
+            ("patient-david-chen", "patient", "David Chen", None, "1234"),
+        ];
+        for (user_id, role, display_name, npi, passcode) in accounts {
+            let exists: bool = {
+                let conn = self.lock_conn()?;
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM user_accounts WHERE user_id = ?1)",
+                    params![user_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
                 .map_err(|e| StoreError::Backend(e.to_string()))?
-        };
-        if existing_count > 0 {
-            return Ok(());
+            };
+            if !exists {
+                self.upsert_user_account(user_id, role, display_name, npi, passcode, now)?;
+            }
         }
-        self.upsert_user_account(
-            "clinician-demo-1",
-            "clinician",
-            "Dr. Elena Rostova, MD",
-            Some("1234567890"),
-            "4829",
-            now,
-        )?;
-        self.upsert_user_account(
-            "patient-maria-garcia",
-            "patient",
-            "Maria Elena Garcia",
-            None,
-            "1234",
-            now,
-        )?;
-        self.upsert_user_account(
-            "patient-marcus-vance",
-            "patient",
-            "Marcus Vance",
-            None,
-            "1234",
-            now,
-        )?;
         Ok(())
     }
 
@@ -2875,7 +3062,11 @@ impl ProposalCommitTarget for SqliteFhirStore {
         let (resource_type, resource_id, raw_json) = match &proposal.kind {
             ProposalKind::DraftNote(note) => {
                 let id = format!("doc-{}", Uuid::new_v4());
-                let json = json!({
+                let has_matching_encounter = !proposal.encounter_id.is_empty()
+                    && current_envs.iter().any(|env| {
+                        env.resource_type == "Encounter" && env.resource_id == proposal.encounter_id
+                    });
+                let mut json = json!({
                     "resourceType": "DocumentReference",
                     "id": id,
                     "status": "current",
@@ -2891,6 +3082,16 @@ impl ProposalCommitTarget for SqliteFhirStore {
                         }
                     }]
                 });
+                if has_matching_encounter && let Some(obj) = json.as_object_mut() {
+                    obj.insert(
+                        "context".to_string(),
+                        json!({
+                            "encounter": [{
+                                "reference": format!("Encounter/{}", proposal.encounter_id)
+                            }]
+                        }),
+                    );
+                }
                 ("DocumentReference".to_string(), id, json)
             }
             ProposalKind::PendedDraftOrder(ord) => {

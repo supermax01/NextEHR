@@ -118,6 +118,36 @@ export const ANALYTE_SPECS: Record<string, AnalyteSpec> = {
     critical: null,
     color: "var(--chart-series)",
   },
+  heart_rate: {
+    kind: "heart_rate",
+    label: "Heart Rate",
+    shortLabel: "HR",
+    lens: "electrolytes_vitals",
+    refLow: 60,
+    refHigh: 100,
+    critical: { value: 40, direction: "below", label: "HR < 40" },
+    color: "var(--chart-series)",
+  },
+  spo2: {
+    kind: "spo2",
+    label: "Oxygen Saturation",
+    shortLabel: "SpO₂",
+    lens: "electrolytes_vitals",
+    refLow: 95,
+    refHigh: 100,
+    critical: { value: 90, direction: "below", label: "SpO₂ < 90" },
+    color: "var(--chart-series)",
+  },
+  temperature: {
+    kind: "temperature",
+    label: "Temperature",
+    shortLabel: "Temp",
+    lens: "electrolytes_vitals",
+    refLow: 36.1,
+    refHigh: 37.8,
+    critical: { value: 38.0, direction: "above", label: "T > 38.0" },
+    color: "var(--chart-series)",
+  },
   hba1c: {
     kind: "hba1c",
     label: "Hemoglobin A1c",
@@ -272,10 +302,12 @@ const DP0_KINDS = new Set([
   "platelets",
   "systolic_bp",
   "diastolic_bp",
+  "heart_rate",
+  "spo2",
   "alt",
   "ast",
 ]);
-const DP1_KINDS = new Set(["potassium", "inr", "hba1c", "bilirubin", "weight"]);
+const DP1_KINDS = new Set(["potassium", "inr", "hba1c", "bilirubin", "weight", "temperature"]);
 
 /** Display precision layer. eGFR/CrCl int; SCr 2dp; K+/INR/A1c/bili/weight 1dp; Na/glucose/plt/BP/ALT/AST int; else smart. */
 export function formatClinicalValue(kind: string, value: number): string {
@@ -372,11 +404,36 @@ function capitalize(s: string): string {
   return s.length > 0 ? s[0].toUpperCase() + s.slice(1).replace(/_/g, " ") : s;
 }
 
-/** Hide dimensionless pseudo-units (INR, ratios) from the display. */
-function unitLabel(unit: string | null | undefined): string {
+/** Canonical UCUM → clinician display. Dimensionless pseudo-units render as "". */
+export function displayUnit(unit: string | null | undefined): string {
   if (!unit) return "";
-  return unit === "1" || unit === "{INR}" || unit === "{ratio}" || unit === "{index}" ? "" : unit;
+  switch (unit) {
+    case "1":
+    case "{INR}":
+    case "{ratio}":
+    case "{index}":
+      return "";
+    case "/min":
+    case "{beats}/min":
+      return "bpm";
+    case "Cel":
+      return "°C";
+    case "[degF]":
+      return "°F";
+    case "mm[Hg]":
+      return "mmHg";
+    case "10*3/uL":
+      return "×10³/µL";
+    case "mL/min/1.73m2":
+      return "mL/min/1.73 m²";
+    case "umol/L":
+      return "µmol/L";
+    default:
+      return unit;
+  }
 }
+
+const unitLabel = displayUnit;
 
 function breachesCritical(spec: AnalyteSpec, value: number): boolean {
   if (!spec.critical) return false;
@@ -551,11 +608,15 @@ export function LongitudinalClinicalChart({
   const [innerLens, setInnerLens] = useState<OrganLens>("all");
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const [medGuideX, setMedGuideX] = useState<number | null>(null);
+  const [crossX, setCrossX] = useState<number | null>(null);
+  const [crossMs, setCrossMs] = useState<number | null>(null);
   const activeLens: OrganLens = lens ?? innerLens;
 
   const hideTip = () => {
     setTooltip(null);
     setMedGuideX(null);
+    setCrossX(null);
+    setCrossMs(null);
   };
 
   const selectLens = (l: OrganLens) => {
@@ -664,6 +725,11 @@ export function LongitudinalClinicalChart({
   const ticks = timeTicks(domain);
 
   const showTip = (t: TooltipState) => setTooltip(t);
+  const showLabPointTip = (t: TooltipState, x: number, ms: number) => {
+    setTooltip(t);
+    setCrossX(x);
+    setCrossMs(ms);
+  };
   const onPointKey = (ev: KeyboardEvent, open: () => void) => {
     if (ev.key === "Escape") {
       hideTip();
@@ -678,9 +744,14 @@ export function LongitudinalClinicalChart({
     return `critical ${spec.critical.direction === "below" ? "<" : ">"} ${fmtNum(spec.critical.value)}`;
   };
 
+  const crossLabel = crossX !== null && crossMs !== null ? fmtAxisDate(crossMs, true) : "";
+  const crossPillW = crossLabel ? crossLabel.length * 6.4 + 12 : 0;
+  const crossPillX =
+    crossX !== null ? Math.min(Math.max(crossX - crossPillW / 2, plotL), Math.max(plotL, plotR - crossPillW)) : 0;
+
   let tipNode: ReactNode = null;
   if (tooltip) {
-    const below = tooltip.y < 140;
+    const below = tooltip.y < 170;
     const left = Math.min(Math.max(tooltip.x, 110), Math.max(110, W - 110));
     tipNode = (
       <div className={`lcc-tooltip${below ? " is-below" : ""}`} role="tooltip" style={{ left, top: tooltip.y }}>
@@ -718,6 +789,22 @@ export function LongitudinalClinicalChart({
           {ticks.map((t, i) => (
             <line key={`g${i}`} x1={xOf(t)} x2={xOf(t)} y1={lanesTop} y2={lanesBottom} className="lcc-grid-line" />
           ))}
+
+          {/* lab point hover / focus crosshair */}
+          {crossX !== null && crossMs !== null && (
+            <g className="lcc-crosshair" aria-hidden="true">
+              <line x1={crossX} x2={crossX} y1={lanesTop} y2={lanesBottom} className="lcc-crosshair-line" />
+              <rect x={crossPillX} y={lanesBottom + 3} width={crossPillW} height={16} rx={3} className="lcc-crosshair-pill" />
+              <text
+                x={crossPillX + crossPillW / 2}
+                y={lanesBottom + 15}
+                textAnchor="middle"
+                className="lcc-crosshair-date"
+              >
+                {crossLabel}
+              </text>
+            </g>
+          )}
 
           {/* single med hover guide (no full-height dashed med lines) */}
           {medGuideX !== null && (
@@ -768,8 +855,50 @@ export function LongitudinalClinicalChart({
             const latestCrit = latest ? breachesCritical(spec, latest.value) : false;
             const latestWatch = latest ? !latestCrit && outsideRef(spec, latest.value) : false;
             const critY = spec.critical ? yOf(spec.critical.value) : null;
-            const latestUnit = latest ? unitLabel(latest.unit) : "";
+            const latestUnit = latest ? displayUnit(latest.unit) : "";
             const showUnit = latestUnit !== "" && (gutterL >= 132 || latestUnit.length <= 6);
+
+            let threshPlacement: { x: number; y: number; anchor: "start" | "middle" | "end"; text: string } | null =
+              null;
+            if (spec.critical && critY !== null && critY >= top && critY <= bottom) {
+              const tText = thresholdText(spec);
+              const w = tText.length * 5.9 + 4;
+              const h = 11;
+              const obstacles: [number, number, number, number][] = pts.map((e) => {
+                const px = xOf(e.ms);
+                const py = yOf(e.p.value);
+                return [px - 6, py - 6, px + 6, py + 6];
+              });
+              if (band && band.h >= 14 && refText) {
+                obstacles.push([plotL + 2, band.y + 1, plotL + 4 + refText.length * 5.6, band.y + 13]);
+              }
+              const candidates: { anchor: "start" | "middle" | "end"; x: number; baseline: number }[] = [
+                { anchor: "end", x: plotR - 4, baseline: critY - 4 },
+                { anchor: "end", x: plotR - 4, baseline: critY + 12 },
+                { anchor: "start", x: plotL + 4, baseline: critY - 4 },
+                { anchor: "start", x: plotL + 4, baseline: critY + 12 },
+                { anchor: "middle", x: (plotL + plotR) / 2, baseline: critY - 4 },
+              ];
+              const boxFor = (c: {
+                anchor: "start" | "middle" | "end";
+                x: number;
+                baseline: number;
+              }): [number, number, number, number] => {
+                const y0 = c.baseline - h + 2;
+                const y1 = c.baseline + 2;
+                if (c.anchor === "end") return [c.x - w, y0, c.x, y1];
+                if (c.anchor === "start") return [c.x, y0, c.x + w, y1];
+                return [c.x - w / 2, y0, c.x + w / 2, y1];
+              };
+              const chosen =
+                candidates.find((c) => {
+                  const [x0, y0, x1, y1] = boxFor(c);
+                  if (y0 < top + 1 || y1 > bottom - 1) return false;
+                  if (x0 < plotL || x1 > plotR) return false;
+                  return !obstacles.some(([ox0, oy0, ox1, oy1]) => x0 < ox1 && x1 > ox0 && y0 < oy1 && y1 > oy0);
+                }) ?? candidates[0];
+              threshPlacement = { x: chosen.x, y: chosen.baseline, anchor: chosen.anchor, text: tText };
+            }
 
             return (
               <g key={`${trend.loinc}-${trend.kind}`} className="lcc-lane">
@@ -781,16 +910,16 @@ export function LongitudinalClinicalChart({
                     {refText}
                   </text>
                 )}
-                {spec.critical && critY !== null && critY >= top && critY <= bottom && (
+                {threshPlacement && critY !== null && (
                   <g>
                     <line x1={plotL} x2={plotR} y1={critY} y2={critY} className="lcc-threshold" />
                     <text
-                      x={plotR - 4}
-                      y={critY - 3 < top + 10 ? critY + 11 : critY - 3}
-                      textAnchor="end"
+                      x={threshPlacement.x}
+                      y={threshPlacement.y}
+                      textAnchor={threshPlacement.anchor}
                       className="lcc-threshold-label"
                     >
-                      {thresholdText(spec)}
+                      {threshPlacement.text}
                     </text>
                   </g>
                 )}
@@ -841,7 +970,8 @@ export function LongitudinalClinicalChart({
                   const cite = citationFor(e.p.provenance);
                   const converted = e.p.raw_unit !== e.p.unit || e.p.raw_value !== e.p.value;
                   const valueText = formatClinicalValue(spec.kind, e.p.value);
-                  const unit = unitLabel(e.p.unit);
+                  const unit = displayUnit(e.p.unit);
+                  const rawUnitDisp = displayUnit(e.p.raw_unit);
                   const aria = `${spec.label} ${valueText}${unit ? ` ${unit}` : ""} on ${fmtDate(
                     e.p.effective_time
                   )}, ${trustTierLabel(e.p.trust_tier)}${
@@ -857,7 +987,9 @@ export function LongitudinalClinicalChart({
                     meta: [
                       `${fmtDateTime(e.p.effective_time)} · ${trustTierLabel(e.p.trust_tier)}`,
                       `Source: ${e.p.provenance.source_system}${
-                        converted ? ` · (from ${fmtNum(e.p.raw_value)} ${e.p.raw_unit})` : ""
+                        converted
+                          ? ` · (from ${fmtNum(e.p.raw_value)}${rawUnitDisp ? ` ${rawUnitDisp}` : ""})`
+                          : ""
                       }`,
                     ],
                     flag: crit
@@ -877,8 +1009,8 @@ export function LongitudinalClinicalChart({
                       aria-label={aria}
                       aria-current={isActive ? "true" : undefined}
                       className={`lcc-pt-group${isActive ? " is-active" : ""}`}
-                      onMouseEnter={() => showTip(tip)}
-                      onFocus={() => showTip(tip)}
+                      onMouseEnter={() => showLabPointTip(tip, x, e.ms)}
+                      onFocus={() => showLabPointTip(tip, x, e.ms)}
                       onBlur={hideTip}
                       onClick={open}
                       onKeyDown={(ev) => onPointKey(ev, open)}
@@ -969,17 +1101,20 @@ export function LongitudinalClinicalChart({
 
           {/* date axis */}
           <line x1={plotL} x2={plotR} y1={lanesBottom} y2={lanesBottom} className="lcc-axis-line" />
-          {ticks.map((t, i) => (
-            <text
-              key={`t${i}`}
-              x={xOf(t)}
-              y={lanesBottom + 16}
-              textAnchor={i === 0 ? "start" : i === ticks.length - 1 ? "end" : "middle"}
-              className="lcc-axis-text"
-            >
-              {fmtAxisDate(t, i === 0)}
-            </text>
-          ))}
+          {ticks.map((t, i) => {
+            const muted = crossX !== null && Math.abs(xOf(t) - crossX) < crossPillW;
+            return (
+              <text
+                key={`t${i}`}
+                x={xOf(t)}
+                y={lanesBottom + 16}
+                textAnchor={i === 0 ? "start" : i === ticks.length - 1 ? "end" : "middle"}
+                className={`lcc-axis-text${muted ? " is-muted" : ""}`}
+              >
+                {fmtAxisDate(t, i === 0)}
+              </text>
+            );
+          })}
         </svg>
         {tipNode}
       </div>
@@ -1093,11 +1228,11 @@ function SubMetric({ m, label }: { m: MetricEval; label?: string }) {
   const spec = analyteSpecFor(m.kind);
   const unit = m.point ? unitLabel(m.point.unit) : "";
   return (
-    <>
+    <span className="kpi-sub-item">
       {label ?? spec.shortLabel} <b>{m.point ? formatClinicalValue(m.kind, m.point.value) : "—"}</b>
       {m.point && unit ? ` ${unit}` : ""}
       {m.point && m.unverified && <span className="kpi-sub-unv"> unverified</span>}
-    </>
+    </span>
   );
 }
 
@@ -1223,13 +1358,18 @@ export function OrganSystemKpiGrid({
           "Renal",
           "Renal",
           renalStatus,
-          { name: "eGFR", kind: "egfr", value: egfrValue, unit: "mL/min/1.73m²", unverified: egfrUnverified },
+          { name: "eGFR", kind: "egfr", value: egfrValue, unit: displayUnit("mL/min/1.73m2"), unverified: egfrUnverified },
           <>
-            SCr <b>{scrValue !== null ? formatClinicalValue("creatinine", scrValue) : "—"}</b>
-            {scrValue !== null ? " mg/dL" : ""}
-            {scrValue !== null && scrUnverified && <span className="kpi-sub-unv"> unverified</span>}
-            {" · "}CrCl <b>{crcl !== null ? formatClinicalValue("crcl", crcl) : "—"}</b>
-            {crcl !== null ? " mL/min" : ""}
+            <span className="kpi-sub-item">
+              SCr <b>{scrValue !== null ? formatClinicalValue("creatinine", scrValue) : "—"}</b>
+              {scrValue !== null ? ` ${displayUnit("mg/dL")}` : ""}
+              {scrValue !== null && scrUnverified && <span className="kpi-sub-unv"> unverified</span>}
+            </span>
+            {" · "}
+            <span className="kpi-sub-item">
+              CrCl <b>{crcl !== null ? formatClinicalValue("crcl", crcl) : "—"}</b>
+              {crcl !== null ? ` ${displayUnit("mL/min")}` : ""}
+            </span>
           </>,
           "egfr"
         )}

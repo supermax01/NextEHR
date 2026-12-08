@@ -2,15 +2,17 @@ import React, { useEffect, useRef, useState } from "react";
 import { ApiError, api } from "../api";
 import { CitedText, MedicationTimelineCard } from "../components/ClinicalCards";
 import { LongitudinalClinicalChart } from "../components/ClinicalCharts";
+import { ClinicalFlowsheet, EncountersNotesPanel } from "../components/ClinicalWorkflows";
 import { ConsentMatrix } from "../components/ConsentMatrix";
 import { AuditEventRecord, CompiledChart, ConsentGrant, DemoAccountsInfo } from "../types";
 import { LogOut, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import "../styles/workspace.css";
 
-type VaultTab = "companion" | "vault" | "mcp";
+type VaultTab = "companion" | "notes" | "vault" | "mcp";
 
 const VAULT_TABS: { id: VaultTab; label: string }[] = [
   { id: "companion", label: "Health companion" },
+  { id: "notes", label: "Visits & notes" },
   { id: "vault", label: "Vault, IPS & share" },
   { id: "mcp", label: "AI & MCP control" },
 ];
@@ -434,8 +436,19 @@ export function PatientPage() {
           </p>
           {demoInfo?.enabled && (
             <div className="auth-hint">
-              Synthetic sandbox · patient <span className="mono">patient-maria-garcia</span> · passcode{" "}
-              <span className="mono">1234</span>
+              Synthetic sandbox · patients{" "}
+              {(demoInfo.patients.length > 0
+                ? demoInfo.patients.map((p) => p.patient_id)
+                : ["patient-maria-garcia", "patient-marcus-vance", "patient-david-chen"]
+              ).map((pid, idx) => (
+                <React.Fragment key={pid}>
+                  {idx > 0 ? " · " : null}
+                  <span className="mono" style={{ whiteSpace: "nowrap" }}>
+                    {pid}
+                  </span>
+                </React.Fragment>
+              ))}{" "}
+              · passcode <span className="mono">1234</span>
             </div>
           )}
           <form className="auth-form" onSubmit={handlePatientLogin}>
@@ -610,6 +623,32 @@ export function PatientPage() {
                 title="Your labs & vitals over time"
                 onCiteClick={inspectCite}
               />
+            )}
+          </div>
+        )}
+
+        {tab === "notes" && (
+          <div className="pv-notes">
+            {chart ? (
+              <>
+                <EncountersNotesPanel
+                  key={patientId}
+                  chart={chart}
+                  patientId={patientId}
+                  readOnly
+                  audience="patient"
+                  onCiteClick={inspectCite}
+                />
+                <ClinicalFlowsheet
+                  chart={chart}
+                  audience="patient"
+                  onCiteClick={inspectCite}
+                />
+              </>
+            ) : (
+              <section className="card">
+                <p className="muted">Loading visits and notes…</p>
+              </section>
             )}
           </div>
         )}

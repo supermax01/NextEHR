@@ -31,8 +31,8 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
-use nextehr_core::compiler::{CompiledChart, compile_chart};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use nextehr_core::compiler::{AllergyStatus, CompiledChart, CompiledEncounter, compile_chart};
 use nextehr_core::consent::{
     ActorRole, ChartCompleteness, ConsentGrant, DisclosureNotice, PolicyMode, authorize_snapshot,
 };
@@ -42,16 +42,19 @@ use nextehr_core::fhir::{
 };
 use nextehr_core::grounding::{WorkspaceResponse, verify_grounding};
 use nextehr_core::ips::{CountryPack, extract_ips_entries, generate_ips_bundle};
-use nextehr_core::lexicon::ClinicalLexicon;
+use nextehr_core::lexicon::{AnalyteKind, BiologicalSex, ClinicalLexicon};
 use nextehr_core::redacted::DataClass;
 use nextehr_core::trust::TrustTier;
 use nextehr_core::validator::validate_us_core_resource;
 use nextehr_safety::gate::{
     ClinicalProposal, CommitOutcome, GateError, ProposalKind, ProposalStatus, SignOffRequest,
-    auth_mint_human_clinician_capability, create_proposal, sign_and_commit_proposal,
+    auth_mint_human_clinician_capability, create_proposal, normalize_rejection_reason,
+    sign_and_commit_proposal,
 };
 use nextehr_safety::rules::{
-    DraftOrderCandidate, SafetyReport, evaluate_chart_read_side, evaluate_order_proposal,
+    CareGapContext, CareGapCounts, CareGapItem, DraftOrderCandidate, SafetyReport, SafetySeverity,
+    care_gap_counts, compute_care_gaps_with_context, evaluate_chart_read_side,
+    evaluate_order_proposal,
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -300,6 +303,30 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/clinician/proposals/{proposal_id}/sign",
             post(sign_proposal_handler),
+        )
+        .route(
+            "/api/v1/clinician/proposals/{proposal_id}/reject",
+            post(reject_proposal_handler),
+        )
+        .route(
+            "/api/v1/clinician/worklist",
+            get(clinician_worklist_handler),
+        )
+        .route(
+            "/api/v1/clinician/patients/{id}/care-gaps",
+            get(care_gaps_handler),
+        )
+        .route(
+            "/api/v1/clinician/patients/{id}/vitals",
+            post(record_vitals_handler),
+        )
+        .route(
+            "/api/v1/clinician/patients/{id}/allergies",
+            post(record_allergy_handler),
+        )
+        .route(
+            "/api/v1/clinician/patients/{id}/conditions",
+            post(record_condition_handler),
         )
         // US Clinical Rails (eRx, Lab Ordering, HIE Record Pull)
         .route("/api/v1/rails/erx/transmit", post(transmit_erx_handler))
@@ -1716,6 +1743,1300 @@ async fn sign_proposal_handler(
     })?;
 
     Ok(Json(outcome))
+}
+
+// ---- v0.8 Daily-Driver EHR Workflows: Worklist, Care Gaps, Clinician Direct Entry & Proposal Rejection ----
+
+/// pending_review AND not yet expired.
+fn is_live_pending(p: &ClinicalProposal, now: DateTime<Utc>) -> bool {
+    p.status == ProposalStatus::PendingReview && p.expires_at > now
+}
+
+fn care_gap_context(proposals: &[ClinicalProposal], now: DateTime<Utc>) -> CareGapContext {
+    CareGapContext {
+        pending_draft_notes: proposals
+            .iter()
+            .filter(|p| is_live_pending(p, now) && matches!(p.kind, ProposalKind::DraftNote(_)))
+            .count(),
+    }
+}
+
+/// Recompile the FullClinician view after a write (fresh Utc::now()).
+async fn clinician_post_write_view(
+    state: &AppState,
+    patient_id: &str,
+    claims: &ClinicianClaims,
+) -> Result<
+    (
+        CompiledChart,
+        SafetyReport,
+        Vec<CareGapItem>,
+        Vec<ClinicalProposal>,
+    ),
+    (StatusCode, String),
+> {
+    let now = Utc::now();
+    let raw = state
+        .store
+        .fetch_patient_envelopes(patient_id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let actor = ActorRole::Clinician {
+        clinician_id: claims.sub.clone(),
+        display_name: claims.display_name.clone(),
+    };
+    let snap = authorize_snapshot(
+        patient_id,
+        actor,
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, now);
+    let report = evaluate_chart_read_side(&chart, &state.lexicon, now);
+    let proposals = state
+        .store
+        .list_proposals_for_patient(patient_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let ctx = care_gap_context(&proposals, now);
+    let gaps = compute_care_gaps_with_context(&chart, &report, &state.lexicon, &ctx);
+    Ok((chart, report, gaps, proposals))
+}
+
+fn short_id() -> String {
+    Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VitalReading {
+    pub value: f64,
+    pub unit: String,
+    pub effective_time: DateTime<Utc>,
+    pub verified: bool,
+    pub citation: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LatestVitals {
+    pub systolic_bp: Option<VitalReading>,
+    pub diastolic_bp: Option<VitalReading>,
+    pub heart_rate: Option<VitalReading>,
+    pub spo2: Option<VitalReading>,
+    pub temperature: Option<VitalReading>,
+    pub weight: Option<VitalReading>,
+}
+
+fn latest_vital_reading(chart: &CompiledChart, kind: AnalyteKind) -> Option<VitalReading> {
+    let pt = chart
+        .lab_trends
+        .iter()
+        .find(|t| t.kind == kind)
+        .and_then(|t| t.latest_any.as_ref())?;
+    Some(VitalReading {
+        value: pt.value,
+        unit: pt.unit.clone(),
+        effective_time: pt.effective_time,
+        verified: pt.trust_tier.is_clinician_verified(),
+        citation: pt.provenance.citation_tag(),
+    })
+}
+
+fn build_latest_vitals(chart: &CompiledChart) -> LatestVitals {
+    LatestVitals {
+        systolic_bp: latest_vital_reading(chart, AnalyteKind::SystolicBp),
+        diastolic_bp: latest_vital_reading(chart, AnalyteKind::DiastolicBp),
+        heart_rate: latest_vital_reading(chart, AnalyteKind::HeartRate),
+        spo2: latest_vital_reading(chart, AnalyteKind::Spo2),
+        temperature: latest_vital_reading(chart, AnalyteKind::Temperature),
+        weight: latest_vital_reading(chart, AnalyteKind::Weight),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorklistRow {
+    pub patient_id: String,
+    pub display_name: String,
+    pub age_years: Option<f64>,
+    pub biological_sex: Option<BiologicalSex>,
+    pub code_status: String,
+    pub allergy_status: AllergyStatus,
+    pub allergy_count: usize,
+    pub overall_severity: SafetySeverity,
+    pub block_count: usize,
+    pub pending_proposals: usize,
+    pub pending_block_proposals: usize,
+    pub care_gap_counts: CareGapCounts,
+    pub top_care_gaps: Vec<CareGapItem>,
+    pub verified_egfr: Option<f64>,
+    pub latest_vitals: LatestVitals,
+    pub last_encounter: Option<CompiledEncounter>,
+    pub active_problem_count: usize,
+    pub active_medication_count: usize,
+    pub pgx_flags: Vec<String>,
+    pub completeness: ChartCompleteness,
+    pub safety_readset_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorklistResponse {
+    pub generated_at: DateTime<Utc>,
+    pub rows: Vec<WorklistRow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CareGapsResponse {
+    pub patient_id: String,
+    pub as_of: DateTime<Utc>,
+    pub care_gaps: Vec<CareGapItem>,
+    pub counts: CareGapCounts,
+    pub overall_severity: SafetySeverity,
+    pub safety_readset_sha256: String,
+    pub completeness: ChartCompleteness,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RecordVitalsReq {
+    #[serde(default)]
+    systolic_bp: Option<f64>,
+    #[serde(default)]
+    diastolic_bp: Option<f64>,
+    #[serde(default)]
+    heart_rate: Option<f64>,
+    #[serde(default)]
+    spo2: Option<f64>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    temperature_unit: Option<String>,
+    #[serde(default)]
+    weight_kg: Option<f64>,
+    #[serde(default)]
+    effective_time: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RecordAllergyReq {
+    #[serde(default)]
+    nkda: bool,
+    #[serde(default)]
+    substance: Option<String>,
+    #[serde(default)]
+    rxnorm_code: Option<String>,
+    #[serde(default)]
+    reaction: Option<String>,
+    #[serde(default)]
+    criticality: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RecordConditionReq {
+    #[serde(default)]
+    display: Option<String>,
+    #[serde(default)]
+    snomed_code: Option<String>,
+    #[serde(default)]
+    clinical_status: Option<String>,
+    #[serde(default)]
+    onset_date: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RejectProposalReq {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClinicalWriteResponse {
+    pub patient_id: String,
+    pub written_refs: Vec<String>,
+    pub audit_id: String,
+    pub chart: CompiledChart,
+    pub safety_report: SafetyReport,
+    pub care_gaps: Vec<CareGapItem>,
+    pub proposals: Vec<ClinicalProposal>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RejectProposalResponse {
+    pub proposal: ClinicalProposal,
+    pub chart: CompiledChart,
+    pub safety_report: SafetyReport,
+    pub care_gaps: Vec<CareGapItem>,
+    pub proposals: Vec<ClinicalProposal>,
+}
+
+async fn clinician_worklist_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<WorklistResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let now = Utc::now();
+    let patients = state
+        .store
+        .list_patients()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut rows = Vec::with_capacity(patients.len());
+    for entry in patients {
+        let Ok(raw) = state.store.fetch_patient_envelopes(&entry.patient_id).await else {
+            continue;
+        };
+        let actor = ActorRole::Clinician {
+            clinician_id: claims.sub.clone(),
+            display_name: claims.display_name.clone(),
+        };
+        let Ok(snap) = authorize_snapshot(
+            &entry.patient_id,
+            actor,
+            &PolicyMode::FullClinician,
+            raw,
+            &state.lexicon,
+            now,
+        ) else {
+            continue;
+        };
+        let chart = compile_chart(&snap, &state.lexicon, now);
+        let report = evaluate_chart_read_side(&chart, &state.lexicon, now);
+        let proposals = state
+            .store
+            .list_proposals_for_patient(&entry.patient_id)
+            .unwrap_or_default();
+        let ctx = care_gap_context(&proposals, now);
+        let gaps = compute_care_gaps_with_context(&chart, &report, &state.lexicon, &ctx);
+        let counts = care_gap_counts(&gaps);
+
+        state
+            .store
+            .append_audit_event(
+                &entry.patient_id,
+                "clinician",
+                &claims.sub,
+                "CLINICIAN_WORKLIST_READ",
+                vec![format!("Patient/{}", entry.patient_id)],
+                &chart.safety_readset_sha256,
+                now,
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        let display_name = if chart.safety_banner.patient_name.trim().is_empty() {
+            entry.display_name
+        } else {
+            chart.safety_banner.patient_name.clone()
+        };
+        let block_count = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == SafetySeverity::Block)
+            .count();
+        let pending_proposals = proposals.iter().filter(|p| is_live_pending(p, now)).count();
+        let pending_block_proposals = proposals
+            .iter()
+            .filter(|p| {
+                is_live_pending(p, now) && p.safety_report.overall_severity == SafetySeverity::Block
+            })
+            .count();
+        let top_care_gaps: Vec<CareGapItem> = gaps.iter().take(3).cloned().collect();
+        let latest_vitals = build_latest_vitals(&chart);
+        let last_encounter = chart.encounters.first().cloned();
+        let active_problem_count = chart
+            .conditions
+            .iter()
+            .filter(|c| c.clinical_status == "active")
+            .count();
+        let active_medication_count = chart.active_medications.len();
+        let pgx_flags: Vec<String> = chart
+            .pgx_markers
+            .iter()
+            .map(|m| format!("{} {}", m.gene, m.phenotype))
+            .collect();
+
+        rows.push(WorklistRow {
+            patient_id: entry.patient_id,
+            display_name,
+            age_years: chart.safety_banner.age_years,
+            biological_sex: chart.safety_banner.biological_sex,
+            code_status: chart.safety_banner.code_status.clone(),
+            allergy_status: chart.safety_banner.allergy_status.clone(),
+            allergy_count: chart.safety_banner.allergies.len(),
+            overall_severity: report.overall_severity,
+            block_count,
+            pending_proposals,
+            pending_block_proposals,
+            care_gap_counts: counts,
+            top_care_gaps,
+            verified_egfr: chart.safety_banner.verified_egfr,
+            latest_vitals,
+            last_encounter,
+            active_problem_count,
+            active_medication_count,
+            pgx_flags,
+            completeness: chart.completeness,
+            safety_readset_sha256: chart.safety_readset_sha256,
+        });
+    }
+
+    rows.sort_by(|a, b| {
+        b.overall_severity
+            .cmp(&a.overall_severity)
+            .then_with(|| b.care_gap_counts.critical.cmp(&a.care_gap_counts.critical))
+            .then_with(|| b.pending_block_proposals.cmp(&a.pending_block_proposals))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+            .then_with(|| a.patient_id.cmp(&b.patient_id))
+    });
+
+    Ok(Json(WorklistResponse {
+        generated_at: now,
+        rows,
+    }))
+}
+
+async fn care_gaps_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ChartQueryParams>,
+    headers: HeaderMap,
+) -> Result<Json<CareGapsResponse>, (StatusCode, String)> {
+    let now = Utc::now();
+    let (actor, policy, restricted) =
+        resolve_clinician_or_share_policy(&state, &id, &headers).await?;
+    let has_as_of = q.as_of.is_some();
+    let (raw, compile_time) = if let Some(as_of_s) = q.as_of {
+        let dt = DateTime::parse_from_rfc3339(&as_of_s)
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid as_of timestamp: {}", e),
+                )
+            })?
+            .with_timezone(&Utc);
+        let envs = state
+            .store
+            .fetch_envelopes_as_of(&id, dt)
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        (envs, dt)
+    } else {
+        let envs = state
+            .store
+            .fetch_patient_envelopes(&id)
+            .await
+            .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+        (envs, now)
+    };
+    let snap = authorize_snapshot(
+        &id,
+        actor.clone(),
+        &policy,
+        raw,
+        &state.lexicon,
+        compile_time,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let chart = compile_chart(&snap, &state.lexicon, compile_time);
+    let safety = evaluate_chart_read_side(&chart, &state.lexicon, compile_time);
+    let read_only = restricted || has_as_of;
+    let ctx = if !read_only {
+        let proposals = state
+            .store
+            .list_proposals_for_patient(&id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        care_gap_context(&proposals, now)
+    } else {
+        CareGapContext::default()
+    };
+    let care_gaps = compute_care_gaps_with_context(&chart, &safety, &state.lexicon, &ctx);
+    let counts = care_gap_counts(&care_gaps);
+
+    let (audit_actor_kind, audit_actor_id) = audit_actor_from_role(&actor);
+    state
+        .store
+        .append_audit_event(
+            &id,
+            audit_actor_kind,
+            &audit_actor_id,
+            "CARE_GAPS_READ",
+            vec![format!("Patient/{}", id)],
+            &chart.safety_readset_sha256,
+            now,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(CareGapsResponse {
+        patient_id: id,
+        as_of: chart.as_of,
+        care_gaps,
+        counts,
+        overall_severity: safety.overall_severity,
+        safety_readset_sha256: chart.safety_readset_sha256,
+        completeness: chart.completeness,
+        read_only,
+    }))
+}
+
+async fn record_vitals_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<RecordVitalsReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<ClinicalWriteResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+
+    let has_any = req.systolic_bp.is_some()
+        || req.diastolic_bp.is_some()
+        || req.heart_rate.is_some()
+        || req.spo2.is_some()
+        || req.temperature.is_some()
+        || req.weight_kg.is_some();
+    if !has_any {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "At least one vital measurement (systolic_bp, diastolic_bp, heart_rate, spo2, temperature, weight_kg) is required".to_string(),
+        ));
+    }
+
+    let bp_pair = match (req.systolic_bp, req.diastolic_bp) {
+        (Some(sbp), Some(dbp)) => {
+            if !sbp.is_finite() || !(40.0..=300.0).contains(&sbp) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "systolic_bp must be between 40 and 300 mmHg".to_string(),
+                ));
+            }
+            if !dbp.is_finite() || !(20.0..=200.0).contains(&dbp) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "diastolic_bp must be between 20 and 200 mmHg".to_string(),
+                ));
+            }
+            if dbp >= sbp || dbp.round() >= sbp.round() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "diastolic_bp must be less than systolic_bp".to_string(),
+                ));
+            }
+            Some((sbp.round(), dbp.round()))
+        }
+        (Some(_), None) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "diastolic_bp is required when systolic_bp is provided".to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "systolic_bp is required when diastolic_bp is provided".to_string(),
+            ));
+        }
+        (None, None) => None,
+    };
+
+    let hr_val = if let Some(hr) = req.heart_rate {
+        if !hr.is_finite() || !(20.0..=250.0).contains(&hr) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "heart_rate must be between 20 and 250 /min".to_string(),
+            ));
+        }
+        Some(hr.round())
+    } else {
+        None
+    };
+
+    let spo2_val = if let Some(sp) = req.spo2 {
+        if !sp.is_finite() || !(40.0..=100.0).contains(&sp) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "spo2 must be between 40 and 100 %".to_string(),
+            ));
+        }
+        Some(sp.round())
+    } else {
+        None
+    };
+
+    let temp_is_f = match req.temperature_unit.as_deref().map(str::trim) {
+        None => false,
+        Some(u) if u.eq_ignore_ascii_case("c") => false,
+        Some(u) if u.eq_ignore_ascii_case("f") => true,
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "temperature_unit must be 'C' or 'F'".to_string(),
+            ));
+        }
+    };
+
+    let temp_val = if let Some(t) = req.temperature {
+        if !t.is_finite() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "temperature must be a finite number".to_string(),
+            ));
+        }
+        let cel = if temp_is_f { (t - 32.0) * 5.0 / 9.0 } else { t };
+        if !(30.0..=45.0).contains(&cel) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "temperature must be between 30 and 45 °C".to_string(),
+            ));
+        }
+        Some((cel * 10.0).round() / 10.0)
+    } else {
+        None
+    };
+
+    let wt_val = if let Some(w) = req.weight_kg {
+        if !w.is_finite() || !(1.0..=500.0).contains(&w) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "weight_kg must be between 1 and 500 kg".to_string(),
+            ));
+        }
+        Some((w * 10.0).round() / 10.0)
+    } else {
+        None
+    };
+
+    let now = Utc::now();
+    let eff_time = if let Some(eff_s) = req
+        .effective_time
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parsed = DateTime::parse_from_rfc3339(eff_s)
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("effective_time must be RFC3339: {}", e),
+                )
+            })?
+            .with_timezone(&Utc);
+        if parsed < now - Duration::days(30) || parsed > now + Duration::minutes(5) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "effective_time must be within the last 30 days and at most 5 minutes in the future".to_string(),
+            ));
+        }
+        parsed
+    } else {
+        now
+    };
+
+    // Ensure patient exists before writing (404 PatientNotFound)
+    state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+
+    let make_vital_env = |tag: &str,
+                          codings: Value,
+                          display: &str,
+                          value: f64,
+                          unit: &str|
+     -> Result<(StoredResourceEnvelope, String), (StatusCode, String)> {
+        let rid = format!("obs-{}-{}", tag, short_id());
+        let raw = json!({
+            "resourceType": "Observation",
+            "id": rid,
+            "status": "final",
+            "category": [{
+                "coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/observation-category",
+                    "code": "vital-signs",
+                    "display": "Vital Signs"
+                }]
+            }],
+            "code": {
+                "coding": codings,
+                "text": display
+            },
+            "subject": { "reference": format!("Patient/{}", id) },
+            "effectiveDateTime": eff_time.to_rfc3339(),
+            "issued": now.to_rfc3339(),
+            "performer": [{ "display": claims.display_name }],
+            "valueQuantity": {
+                "value": value,
+                "unit": unit,
+                "system": "http://unitsofmeasure.org",
+                "code": unit
+            }
+        });
+        let env = StoredResourceEnvelope::new(
+            &id,
+            "nextehr-clinician-entry",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(eff_time),
+            raw,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let cite = format!("{}/{}#v1", env.resource_type, env.resource_id);
+        Ok((env, cite))
+    };
+
+    let mut envelopes = Vec::new();
+    let mut written_refs = Vec::new();
+
+    if let Some((sbp, dbp)) = bp_pair {
+        let (env_sbp, cite_sbp) = make_vital_env(
+            "sbp",
+            json!([{
+                "system": "http://loinc.org",
+                "code": "8480-6",
+                "display": "Systolic blood pressure"
+            }]),
+            "Systolic blood pressure",
+            sbp,
+            "mmHg",
+        )?;
+        envelopes.push(env_sbp);
+        written_refs.push(cite_sbp);
+
+        let (env_dbp, cite_dbp) = make_vital_env(
+            "dbp",
+            json!([{
+                "system": "http://loinc.org",
+                "code": "8462-4",
+                "display": "Diastolic blood pressure"
+            }]),
+            "Diastolic blood pressure",
+            dbp,
+            "mmHg",
+        )?;
+        envelopes.push(env_dbp);
+        written_refs.push(cite_dbp);
+    }
+
+    if let Some(hr) = hr_val {
+        let (env, cite) = make_vital_env(
+            "hr",
+            json!([{
+                "system": "http://loinc.org",
+                "code": "8867-4",
+                "display": "Heart rate"
+            }]),
+            "Heart rate",
+            hr,
+            "/min",
+        )?;
+        envelopes.push(env);
+        written_refs.push(cite);
+    }
+
+    if let Some(sp) = spo2_val {
+        let (env, cite) = make_vital_env(
+            "spo2",
+            json!([
+                {
+                    "system": "http://loinc.org",
+                    "code": "2708-6",
+                    "display": "Oxygen saturation in Arterial blood"
+                },
+                {
+                    "system": "http://loinc.org",
+                    "code": "59408-5",
+                    "display": "Oxygen saturation in Arterial blood by Pulse oximetry"
+                }
+            ]),
+            "Oxygen saturation in Arterial blood by Pulse oximetry",
+            sp,
+            "%",
+        )?;
+        envelopes.push(env);
+        written_refs.push(cite);
+    }
+
+    if let Some(temp) = temp_val {
+        let (env, cite) = make_vital_env(
+            "temp",
+            json!([{
+                "system": "http://loinc.org",
+                "code": "8310-5",
+                "display": "Body temperature"
+            }]),
+            "Body temperature",
+            temp,
+            "Cel",
+        )?;
+        envelopes.push(env);
+        written_refs.push(cite);
+    }
+
+    if let Some(wt) = wt_val {
+        let (env, cite) = make_vital_env(
+            "wt",
+            json!([{
+                "system": "http://loinc.org",
+                "code": "29463-7",
+                "display": "Body weight"
+            }]),
+            "Body weight",
+            wt,
+            "kg",
+        )?;
+        envelopes.push(env);
+        written_refs.push(cite);
+    }
+
+    let audit_id = state
+        .store
+        .record_clinician_entries(
+            &id,
+            &envelopes,
+            &claims.sub,
+            "CLINICIAN_VITALS_RECORDED",
+            now,
+        )
+        .map_err(|e| match e {
+            StoreError::PatientNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        })?;
+
+    let (chart, safety_report, care_gaps, proposals) =
+        clinician_post_write_view(&state, &id, &claims).await?;
+
+    Ok(Json(ClinicalWriteResponse {
+        patient_id: id,
+        written_refs,
+        audit_id,
+        chart,
+        safety_report,
+        care_gaps,
+        proposals,
+    }))
+}
+
+async fn record_allergy_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<RecordAllergyReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<ClinicalWriteResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+
+    let substance_trimmed = req
+        .substance
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if req.nkda && substance_trimmed.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "substance must not be provided when nkda is true".to_string(),
+        ));
+    }
+    if !req.nkda && substance_trimmed.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "substance is required when nkda is false".to_string(),
+        ));
+    }
+    if let Some(sub) = substance_trimmed {
+        let len = sub.chars().count();
+        if !(2..=120).contains(&len) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "substance must be 2-120 characters".to_string(),
+            ));
+        }
+    }
+
+    let reaction = req
+        .reaction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref rxn) = reaction
+        && rxn.chars().count() > 160
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "reaction must be at most 160 characters".to_string(),
+        ));
+    }
+
+    let explicit_rxnorm = req
+        .rxnorm_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref rx) = explicit_rxnorm
+        && (rx.len() > 12 || !rx.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "rxnorm_code must be digits only (max 12)".to_string(),
+        ));
+    }
+
+    let criticality = match req
+        .criticality
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => "unable-to-assess".to_string(),
+        Some(c) => {
+            let low = c.to_ascii_lowercase();
+            if matches!(low.as_str(), "low" | "high" | "unable-to-assess") {
+                low
+            } else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "criticality must be 'low', 'high', or 'unable-to-assess'".to_string(),
+                ));
+            }
+        }
+    };
+
+    let now = Utc::now();
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let pre_snap = authorize_snapshot(
+        &id,
+        ActorRole::Clinician {
+            clinician_id: claims.sub.clone(),
+            display_name: claims.display_name.clone(),
+        },
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let pre_chart = compile_chart(&pre_snap, &state.lexicon, now);
+
+    let raw_allergy = if req.nkda {
+        if pre_chart.safety_banner.allergy_status == AllergyStatus::KnownAllergies {
+            return Err((
+                StatusCode::CONFLICT,
+                "Patient has documented allergies; NKDA would contradict the record".to_string(),
+            ));
+        }
+        if pre_chart.safety_banner.allergy_status == AllergyStatus::NkdaDocumented {
+            return Err((StatusCode::CONFLICT, "NKDA already documented".to_string()));
+        }
+        let rid = format!("allergy-nkda-{}", short_id());
+        json!({
+            "resourceType": "AllergyIntolerance",
+            "id": rid,
+            "clinicalStatus": {
+                "coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-clinical",
+                    "code": "active"
+                }]
+            },
+            "verificationStatus": {
+                "coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-verification",
+                    "code": "confirmed"
+                }]
+            },
+            "code": {
+                "coding": [{
+                    "system": "http://snomed.info/sct",
+                    "code": "716186003",
+                    "display": "No known allergy"
+                }],
+                "text": "No known drug allergies"
+            },
+            "patient": { "reference": format!("Patient/{}", id) },
+            "recordedDate": now.to_rfc3339(),
+            "recorder": { "display": claims.display_name }
+        })
+    } else {
+        let sub = substance_trimmed.expect("validated non-empty substance");
+        let (resolved_rxnorm, coding_val): (Option<String>, Vec<Value>) =
+            if let Some(rx) = explicit_rxnorm {
+                let disp = state
+                    .lexicon
+                    .lookup_drug(Some(&rx), sub)
+                    .map(|d| d.generic_name)
+                    .unwrap_or(sub);
+                (
+                    Some(rx.clone()),
+                    vec![json!({
+                        "system": "http://www.nlm.nih.gov/research/umls/rxnorm",
+                        "code": rx,
+                        "display": disp
+                    })],
+                )
+            } else if let Some(d) = state.lexicon.lookup_drug(None, sub) {
+                (
+                    Some(d.rxnorm.to_string()),
+                    vec![json!({
+                        "system": "http://www.nlm.nih.gov/research/umls/rxnorm",
+                        "code": d.rxnorm,
+                        "display": d.generic_name
+                    })],
+                )
+            } else {
+                (None, Vec::new())
+            };
+
+        let sub_lower = sub.to_lowercase();
+        let dup = pre_chart.safety_banner.allergies.iter().any(|existing| {
+            existing.substance.trim().to_lowercase() == sub_lower
+                || (resolved_rxnorm.is_some() && existing.rxnorm_code == resolved_rxnorm)
+        });
+        if dup {
+            return Err((
+                StatusCode::CONFLICT,
+                "Allergy already documented".to_string(),
+            ));
+        }
+
+        let rid = format!("allergy-{}", short_id());
+        let mut obj = json!({
+            "resourceType": "AllergyIntolerance",
+            "id": rid,
+            "clinicalStatus": {
+                "coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-clinical",
+                    "code": "active"
+                }]
+            },
+            "verificationStatus": {
+                "coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/allergyintolerance-verification",
+                    "code": "confirmed"
+                }]
+            },
+            "type": "allergy",
+            "category": ["medication"],
+            "criticality": criticality,
+            "code": {
+                "coding": coding_val,
+                "text": sub
+            },
+            "patient": { "reference": format!("Patient/{}", id) },
+            "recordedDate": now.to_rfc3339(),
+            "recorder": { "display": claims.display_name }
+        });
+        if let Some(rxn) = reaction {
+            obj["reaction"] = json!([{
+                "manifestation": [{ "text": rxn }]
+            }]);
+        }
+        obj
+    };
+
+    let env = StoredResourceEnvelope::new(
+        &id,
+        "nextehr-clinician-entry",
+        TrustTier::ClinicianVerifiedEhr,
+        "v1",
+        now,
+        None,
+        raw_allergy,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let cite = format!("{}/{}#v1", env.resource_type, env.resource_id);
+
+    let audit_id = state
+        .store
+        .record_clinician_entries(&id, &[env], &claims.sub, "CLINICIAN_ALLERGY_RECORDED", now)
+        .map_err(|e| match e {
+            StoreError::PatientNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        })?;
+
+    let (chart, safety_report, care_gaps, proposals) =
+        clinician_post_write_view(&state, &id, &claims).await?;
+
+    Ok(Json(ClinicalWriteResponse {
+        patient_id: id,
+        written_refs: vec![cite],
+        audit_id,
+        chart,
+        safety_report,
+        care_gaps,
+        proposals,
+    }))
+}
+
+async fn record_condition_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<RecordConditionReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<ClinicalWriteResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+
+    let display = req
+        .display
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "display must be 2-160 characters".to_string(),
+            )
+        })?;
+    let disp_len = display.chars().count();
+    if !(2..=160).contains(&disp_len) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "display must be 2-160 characters".to_string(),
+        ));
+    }
+
+    let snomed = req
+        .snomed_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref sn) = snomed
+        && (!(6..=18).contains(&sn.len()) || !sn.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "snomed_code must be 6-18 digits".to_string(),
+        ));
+    }
+
+    let clinical_status = match req
+        .clinical_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => "active".to_string(),
+        Some(s) => {
+            let low = s.to_ascii_lowercase();
+            if matches!(low.as_str(), "active" | "resolved" | "inactive") {
+                low
+            } else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "clinical_status must be 'active', 'resolved', or 'inactive'".to_string(),
+                ));
+            }
+        }
+    };
+
+    let now = Utc::now();
+    let onset_date = if let Some(od) = req
+        .onset_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if od.len() != 10 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "onset_date must be YYYY-MM-DD".to_string(),
+            ));
+        }
+        let parsed = NaiveDate::parse_from_str(od, "%Y-%m-%d").map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "onset_date must be YYYY-MM-DD".to_string(),
+            )
+        })?;
+        if parsed > now.date_naive() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "onset_date cannot be in the future".to_string(),
+            ));
+        }
+        Some(parsed.format("%Y-%m-%d").to_string())
+    } else {
+        None
+    };
+
+    let raw = state
+        .store
+        .fetch_patient_envelopes(&id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    let pre_snap = authorize_snapshot(
+        &id,
+        ActorRole::Clinician {
+            clinician_id: claims.sub.clone(),
+            display_name: claims.display_name.clone(),
+        },
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    let pre_chart = compile_chart(&pre_snap, &state.lexicon, now);
+
+    let disp_lower = display.to_lowercase();
+    if pre_chart
+        .conditions
+        .iter()
+        .any(|c| c.clinical_status == "active" && c.display.trim().to_lowercase() == disp_lower)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Condition already on the problem list".to_string(),
+        ));
+    }
+
+    let rid = format!("cond-{}", short_id());
+    let coding = if let Some(sn) = snomed {
+        vec![json!({
+            "system": "http://snomed.info/sct",
+            "code": sn,
+            "display": display
+        })]
+    } else {
+        Vec::new()
+    };
+    let mut raw_cond = json!({
+        "resourceType": "Condition",
+        "id": rid,
+        "clinicalStatus": {
+            "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/condition-clinical",
+                "code": clinical_status
+            }]
+        },
+        "verificationStatus": {
+            "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/condition-ver-status",
+                "code": "confirmed"
+            }]
+        },
+        "category": [{
+            "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/condition-category",
+                "code": "problem-list-item"
+            }]
+        }],
+        "code": {
+            "coding": coding,
+            "text": display
+        },
+        "subject": { "reference": format!("Patient/{}", id) },
+        "recordedDate": now.to_rfc3339(),
+        "recorder": { "display": claims.display_name }
+    });
+    if let Some(od) = onset_date {
+        raw_cond["onsetDateTime"] = json!(format!("{}T00:00:00Z", od));
+    }
+
+    let env = StoredResourceEnvelope::new(
+        &id,
+        "nextehr-clinician-entry",
+        TrustTier::ClinicianVerifiedEhr,
+        "v1",
+        now,
+        None,
+        raw_cond,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let cite = format!("{}/{}#v1", env.resource_type, env.resource_id);
+
+    let audit_id = state
+        .store
+        .record_clinician_entries(
+            &id,
+            &[env],
+            &claims.sub,
+            "CLINICIAN_CONDITION_RECORDED",
+            now,
+        )
+        .map_err(|e| match e {
+            StoreError::PatientNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        })?;
+
+    let (chart, safety_report, care_gaps, proposals) =
+        clinician_post_write_view(&state, &id, &claims).await?;
+
+    Ok(Json(ClinicalWriteResponse {
+        patient_id: id,
+        written_refs: vec![cite],
+        audit_id,
+        chart,
+        safety_report,
+        care_gaps,
+        proposals,
+    }))
+}
+
+async fn reject_proposal_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+    payload: Result<Json<RejectProposalReq>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<RejectProposalResponse>, (StatusCode, String)> {
+    let claims = require_clinician_jwt(&state, &headers)?;
+    let Json(req) =
+        payload.map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {}", e)))?;
+    let raw_reason = req.reason.unwrap_or_default();
+    let Some(reason) = normalize_rejection_reason(&raw_reason) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "reason must be 8-500 characters".to_string(),
+        ));
+    };
+
+    let existing = state
+        .store
+        .get_proposal(&proposal_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Proposal {} not found", proposal_id),
+            )
+        })?;
+
+    let now = Utc::now();
+    let proposal = state
+        .store
+        .reject_proposal(
+            &proposal_id,
+            &claims.sub,
+            &claims.display_name,
+            &reason,
+            now,
+        )
+        .map_err(|e| match e {
+            GateError::ProposalNotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+            GateError::AlreadyFinalized | GateError::ProposalExpired => {
+                (StatusCode::CONFLICT, e.to_string())
+            }
+            GateError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            other => (StatusCode::BAD_REQUEST, other.to_string()),
+        })?;
+
+    let (chart, safety_report, care_gaps, proposals) =
+        clinician_post_write_view(&state, &existing.patient_id, &claims).await?;
+
+    Ok(Json(RejectProposalResponse {
+        proposal,
+        chart,
+        safety_report,
+        care_gaps,
+        proposals,
+    }))
 }
 
 #[derive(Deserialize)]

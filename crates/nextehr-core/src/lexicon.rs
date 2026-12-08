@@ -140,6 +140,9 @@ pub enum AnalyteKind {
     Alt,
     Ast,
     Bilirubin,
+    HeartRate,
+    Spo2,
+    Temperature,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -552,6 +555,40 @@ impl ClinicalLexicon {
             }
             (AnalyteKind::Inr, _) if u.is_empty() || u == "{INR}" || u == "1" => {
                 Some((round2(value), "{INR}".to_string()))
+            }
+            // Heart rate canonical: /min
+            (AnalyteKind::HeartRate, _) => {
+                let norm = u.to_ascii_lowercase();
+                if matches!(
+                    norm.as_str(),
+                    "{beats}/min" | "{beat}/min" | "beats/min" | "bpm" | "1/min" | "/min"
+                ) {
+                    Some((round2(value), "/min".to_string()))
+                } else {
+                    None
+                }
+            }
+            // SpO2 canonical: % (fast path covers "%"/"percent"); accept "%{O2}" and "% O2"
+            (AnalyteKind::Spo2, _) => {
+                let norm = u.to_ascii_lowercase().replace(' ', "");
+                if matches!(norm.as_str(), "%{o2}" | "%o2" | "%sat") {
+                    Some((round2(value), "%".to_string()))
+                } else {
+                    None
+                }
+            }
+            // Temperature canonical: Cel; Fahrenheit converted (v - 32) * 5 / 9
+            (AnalyteKind::Temperature, _) => {
+                let norm = u.to_ascii_lowercase();
+                match norm.as_str() {
+                    "c" | "°c" | "degc" | "deg c" | "celsius" | "cel" => {
+                        Some((round2(value), "Cel".to_string()))
+                    }
+                    "[degf]" | "degf" | "deg f" | "°f" | "f" | "fahrenheit" => {
+                        Some((round2((value - 32.0) * 5.0 / 9.0), "Cel".to_string()))
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -1858,6 +1895,26 @@ static DRUG_TABLE: &[DrugEntry] = &[
         acb_score: 0,
     },
     DrugEntry {
+        rxnorm: "20352",
+        generic_name: "carvedilol",
+        aliases: &["coreg", "coreg cr"],
+        classes: &[DrugClass::BetaBlocker, DrugClass::NonSelectiveBetaBlocker],
+        beta_lactam_r1: None,
+        max_daily_dose_mg: Some(100.0),
+        renal_rule: RenalClearanceRule::None,
+        high_interaction_risk: false,
+        inferred_sensitivity: None,
+        qtc_risk: QtcRisk::None,
+        teratogenic_in_pregnancy: false,
+        pediatric_min_age_years: None,
+        pediatric_max_mg_per_kg_day: None,
+        beers_geriatric_avoid: None,
+        hepatic_contraindicated: true, // labeling: contraindicated in severe hepatic impairment
+        lactation_contraindicated: false,
+        mme_conversion_factor: None,
+        acb_score: 0,
+    },
+    DrugEntry {
         rxnorm: "274783",
         generic_name: "insulin glargine",
         aliases: &["lantus", "basaglar", "toujeo"],
@@ -2555,6 +2612,46 @@ static LOINC_TABLE: &[LoincAnalyte] = &[
         ref_high: Some(450.0),
         inferred_sensitivity: None,
     },
+    LoincAnalyte {
+        loinc: "8867-4",
+        display: "Heart Rate",
+        kind: AnalyteKind::HeartRate,
+        canonical_unit: "/min",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(60.0),
+        ref_high: Some(100.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "2708-6",
+        display: "Oxygen Saturation (SpO2)",
+        kind: AnalyteKind::Spo2,
+        canonical_unit: "%",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(95.0),
+        ref_high: Some(100.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "59408-5",
+        display: "Oxygen Saturation by Pulse Oximetry",
+        kind: AnalyteKind::Spo2,
+        canonical_unit: "%",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(95.0),
+        ref_high: Some(100.0),
+        inferred_sensitivity: None,
+    },
+    LoincAnalyte {
+        loinc: "8310-5",
+        display: "Body Temperature",
+        kind: AnalyteKind::Temperature,
+        canonical_unit: "Cel",
+        molar_mass_g_per_mol: None,
+        ref_low: Some(36.1),
+        ref_high: Some(37.8),
+        inferred_sensitivity: None,
+    },
 ];
 
 #[cfg(test)]
@@ -2656,5 +2753,46 @@ mod tests {
         assert!(err.contains("SHA-256 mismatch"));
 
         assert!(lex.with_verified_overlay_json(pack_json, "").is_err());
+    }
+
+    #[test]
+    fn normalizes_vitals_units() {
+        let lex = ClinicalLexicon::default();
+
+        let hr = lex.lookup_analyte(Some("8867-4"), "").unwrap();
+        assert_eq!(hr.kind, AnalyteKind::HeartRate);
+        assert_eq!(
+            lex.normalize_quantity(hr, 72.0, "bpm"),
+            Some((72.0, "/min".to_string()))
+        );
+
+        let temp = lex.lookup_analyte(Some("8310-5"), "").unwrap();
+        assert_eq!(temp.kind, AnalyteKind::Temperature);
+        assert_eq!(
+            lex.normalize_quantity(temp, 98.6, "[degF]"),
+            Some((37.0, "Cel".to_string()))
+        );
+        assert_eq!(
+            lex.normalize_quantity(temp, 101.3, "F"),
+            Some((38.5, "Cel".to_string()))
+        );
+
+        let spo2 = lex.lookup_analyte(Some("2708-6"), "").unwrap();
+        assert_eq!(spo2.kind, AnalyteKind::Spo2);
+        assert_eq!(
+            lex.normalize_quantity(spo2, 98.0, "%"),
+            Some((98.0, "%".to_string()))
+        );
+        assert_eq!(
+            lex.normalize_quantity(spo2, 97.0, "%{O2}"),
+            Some((97.0, "%".to_string()))
+        );
+
+        let spo2_pulse = lex.lookup_analyte(Some("59408-5"), "").unwrap();
+        assert_eq!(spo2_pulse.kind, AnalyteKind::Spo2);
+
+        let carv = lex.lookup_drug(Some("20352"), "").unwrap();
+        assert_eq!(carv.generic_name, "carvedilol");
+        assert!(carv.hepatic_contraindicated);
     }
 }

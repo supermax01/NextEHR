@@ -6,6 +6,7 @@ use crate::lexicon::{
     AnalyteKind, BiologicalSex, ClinicalLexicon, calc_crcl_cockcroft_gault, calc_egfr_ckd_epi_2021,
 };
 use crate::trust::{ProvenanceRef, TrustTier};
+use base64::Engine;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,6 +84,12 @@ pub struct CompiledEncounter {
     pub period_start: Option<DateTime<Utc>>,
     pub status: String,
     pub provenance: ProvenanceRef,
+    #[serde(default)]
+    pub period_end: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub type_display: Option<String>,
+    #[serde(default)]
+    pub practitioner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +99,14 @@ pub struct CompiledDocument {
     pub text_preview: String,
     pub created_at: DateTime<Utc>,
     pub provenance: ProvenanceRef,
+    #[serde(default)]
+    pub body_text: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub encounter_id: Option<String>,
+    #[serde(default)]
+    pub doc_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,13 +720,45 @@ pub fn compile_chart(
                     .and_then(|s| s.as_str())
                     .unwrap_or("finished")
                     .to_string();
+                let period_start = env.effective_time.or_else(|| {
+                    raw.pointer("/period/start")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                        .map(|d| d.with_timezone(&Utc))
+                });
+                let period_end = raw
+                    .pointer("/period/end")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                    .map(|d| d.with_timezone(&Utc));
+                let type_display = raw
+                    .pointer("/type/0/text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        raw.pointer("/type/0/coding/0/display")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string);
+                let practitioner = raw
+                    .pointer("/participant/0/individual/display")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 encounters.push(CompiledEncounter {
                     id: env.resource_id.clone(),
                     class_display,
                     reason,
-                    period_start: env.effective_time,
+                    period_start,
                     status,
                     provenance: prov,
+                    period_end,
+                    type_display,
+                    practitioner,
                 });
             }
             "DocumentReference" => {
@@ -730,12 +777,42 @@ pub fn compile_chart(
                     .and_then(|s| s.as_str())
                     .unwrap_or("Clinical narrative attached")
                     .to_string();
+                let body_text = extract_document_body(raw);
+                let author = raw
+                    .pointer("/author/0/display")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let encounter_id = raw
+                    .pointer("/context/encounter/0/reference")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .map(|s| s.strip_prefix("Encounter/").unwrap_or(s))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let doc_type = raw
+                    .pointer("/type/text")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        raw.pointer("/type/coding/0/display")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string);
                 documents.push(CompiledDocument {
                     id: env.resource_id.clone(),
                     title,
                     text_preview: preview,
                     created_at: env.effective_time.unwrap_or(env.recorded_at),
                     provenance: prov,
+                    body_text,
+                    author,
+                    encounter_id,
+                    doc_type,
                 });
             }
             _ => {
@@ -990,8 +1067,16 @@ pub fn compile_chart(
             || low.contains("nursing mother")
     });
     let terminology_sha256 = lexicon.manifest().dataset_sha256;
-    encounters.sort_by(|a, b| a.period_start.cmp(&b.period_start).then(a.id.cmp(&b.id)));
-    documents.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    encounters.sort_by(|a, b| {
+        b.period_start
+            .cmp(&a.period_start)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    documents.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     allergies.sort_by(|a, b| {
         a.substance
             .cmp(&b.substance)
@@ -1297,6 +1382,59 @@ pub fn check_allergy_map_has_unknown(status: &AllergyStatus) -> bool {
     matches!(status, AllergyStatus::UnknownNoData)
 }
 
+fn extract_document_body(raw: &Value) -> Option<String> {
+    let contents = raw.get("content")?.as_array()?;
+    let mut found: Option<String> = None;
+
+    for item in contents {
+        let Some(att) = item.get("attachment") else {
+            continue;
+        };
+        if let Some(dt) = att.get("dataText").and_then(|v| v.as_str())
+            && !dt.trim().is_empty()
+        {
+            found = Some(dt.to_string());
+            break;
+        }
+    }
+
+    if found.is_none() {
+        for item in contents {
+            let Some(att) = item.get("attachment") else {
+                continue;
+            };
+            let ct_ok = match att.get("contentType").and_then(|v| v.as_str()) {
+                None => true,
+                Some(ct) => ct.trim().to_ascii_lowercase().starts_with("text/"),
+            };
+            if !ct_ok {
+                continue;
+            }
+            if let Some(data_b64) = att.get("data").and_then(|v| v.as_str())
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data_b64.trim())
+                && let Ok(s) = String::from_utf8(bytes)
+                && !s.trim().is_empty()
+            {
+                found = Some(s);
+                break;
+            }
+        }
+    }
+
+    let raw_body = found?;
+    let cleaned = raw_body.replace('\0', "").replace("\r\n", "\n");
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    if cleaned.chars().count() > 32_768 {
+        let mut truncated: String = cleaned.chars().take(32_767).collect();
+        truncated.push('…');
+        Some(truncated)
+    } else {
+        Some(cleaned)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1370,5 +1508,123 @@ mod tests {
             serde_json::to_string(&c_b).unwrap()
         );
         assert_eq!(c_a.safety_readset_sha256, c_b.safety_readset_sha256);
+    }
+
+    #[test]
+    fn extracts_base64_document_body_and_sorts_newest_first() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let p = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "1",
+            now,
+            None,
+            json!({"resourceType":"Patient","id":"p1","name":[{"text":"Jane Doe"}]}),
+        )
+        .unwrap();
+        let enc_older = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "1",
+            now - chrono::Duration::days(20),
+            Some(now - chrono::Duration::days(20)),
+            json!({
+                "resourceType": "Encounter",
+                "id": "enc-old",
+                "status": "finished",
+                "class": { "display": "Outpatient" },
+                "type": [{ "text": "Consult" }],
+                "period": {
+                    "start": (now - chrono::Duration::days(20)).to_rfc3339(),
+                    "end": (now - chrono::Duration::days(20) + chrono::Duration::minutes(30)).to_rfc3339()
+                },
+                "reasonCode": [{ "text": "Initial evaluation" }],
+                "participant": [{ "individual": { "display": "Dr. A" } }]
+            }),
+        )
+        .unwrap();
+        let enc_newer = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "1",
+            now - chrono::Duration::days(2),
+            Some(now - chrono::Duration::days(2)),
+            json!({
+                "resourceType": "Encounter",
+                "id": "enc-new",
+                "status": "finished",
+                "class": { "display": "Outpatient" },
+                "type": [{ "text": "Office visit" }],
+                "period": {
+                    "start": (now - chrono::Duration::days(2)).to_rfc3339(),
+                    "end": (now - chrono::Duration::days(2) + chrono::Duration::minutes(20)).to_rfc3339()
+                },
+                "reasonCode": [{ "text": "Follow-up" }],
+                "participant": [{ "individual": { "display": "Dr. B" } }]
+            }),
+        )
+        .unwrap();
+        let doc_b64 = StoredResourceEnvelope::new(
+            "p1",
+            "epic",
+            TrustTier::ClinicianVerifiedEhr,
+            "1",
+            now - chrono::Duration::days(2),
+            Some(now - chrono::Duration::days(2)),
+            json!({
+                "resourceType": "DocumentReference",
+                "id": "doc-b64",
+                "status": "current",
+                "description": "Progress Note",
+                "type": { "text": "Progress note" },
+                "author": [{ "display": "Dr. B" }],
+                "context": { "encounter": [{ "reference": "Encounter/enc-new" }] },
+                "content": [{
+                    "attachment": {
+                        "contentType": "text/plain",
+                        "title": "Progress Note",
+                        "data": "SGVsbG8gTm90ZQ=="
+                    }
+                }]
+            }),
+        )
+        .unwrap();
+
+        let snap = authorize_snapshot(
+            "p1",
+            ActorRole::Clinician {
+                clinician_id: "c1".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            vec![p, enc_older, enc_newer, doc_b64],
+            &lex,
+            now,
+        )
+        .unwrap();
+        let chart = compile_chart(&snap, &lex, now);
+
+        assert_eq!(chart.encounters.len(), 2);
+        assert_eq!(chart.encounters[0].id, "enc-new");
+        assert_eq!(chart.encounters[1].id, "enc-old");
+        assert_eq!(
+            chart.encounters[0].type_display.as_deref(),
+            Some("Office visit")
+        );
+        assert_eq!(chart.encounters[0].practitioner.as_deref(), Some("Dr. B"));
+        assert!(chart.encounters[0].period_end.is_some());
+
+        assert_eq!(chart.documents.len(), 1);
+        assert_eq!(chart.documents[0].body_text.as_deref(), Some("Hello Note"));
+        assert_eq!(chart.documents[0].author.as_deref(), Some("Dr. B"));
+        assert_eq!(chart.documents[0].encounter_id.as_deref(), Some("enc-new"));
+        assert_eq!(
+            chart.documents[0].doc_type.as_deref(),
+            Some("Progress note")
+        );
     }
 }

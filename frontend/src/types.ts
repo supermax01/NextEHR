@@ -8,6 +8,27 @@ export type SafetySeverity = "pass" | "info" | "warn" | "indeterminate" | "block
 
 export type AllergyStatus = "known_allergies" | "nkda_documented" | "unknown_no_data";
 
+export type AnalyteKind =
+  | "creatinine"
+  | "egfr"
+  | "hba1c"
+  | "potassium"
+  | "sodium"
+  | "platelets"
+  | "inr"
+  | "glucose"
+  | "weight"
+  | "systolic_bp"
+  | "diastolic_bp"
+  | "hiv_viral_load"
+  | "beta_hcg"
+  | "alt"
+  | "ast"
+  | "bilirubin"
+  | "heart_rate"
+  | "spo2"
+  | "temperature";
+
 export interface ProvenanceRef {
   resource_type: string;
   resource_id: string;
@@ -76,6 +97,7 @@ export interface SafetyBanner {
   patient_name: string;
   birth_date?: string | null;
   age_years?: number | null;
+  biological_sex?: "female" | "male" | null;
   code_status: string;
   allergy_status: AllergyStatus;
   allergies: CompiledAllergy[];
@@ -97,6 +119,30 @@ export interface CompiledPgxMarker {
   provenance: ProvenanceRef;
 }
 
+export interface CompiledEncounter {
+  id: string;
+  class_display: string;
+  reason: string;
+  period_start?: string | null;
+  status: string;
+  provenance: ProvenanceRef;
+  period_end?: string | null;
+  type_display?: string | null;
+  practitioner?: string | null;
+}
+
+export interface CompiledDocument {
+  id: string;
+  title: string;
+  text_preview: string;
+  created_at: string;
+  provenance: ProvenanceRef;
+  body_text?: string | null;
+  author?: string | null;
+  encounter_id?: string | null;
+  doc_type?: string | null;
+}
+
 export interface CompiledChart {
   patient_id: string;
   as_of: string;
@@ -107,6 +153,8 @@ export interface CompiledChart {
   stopped_medications: CompiledMedication[];
   conditions: CompiledCondition[];
   lab_trends: CompiledLabTrend[];
+  encounters: CompiledEncounter[];
+  documents: CompiledDocument[];
   contradiction_flags: { code: string; summary: string; references: string[] }[];
   unprocessed_quarantine: { resource_type: string; resource_id: string; detail: string }[];
   safety_readset_sha256: string;
@@ -174,6 +222,10 @@ export interface ClinicalProposal {
   signed_by_name?: string | null;
   override_rationale?: string | null;
   override_comment?: string | null;
+  rejected_by_clinician_id?: string | null;
+  rejected_by_name?: string | null;
+  rejected_at?: string | null;
+  rejection_reason?: string | null;
 }
 
 export interface RemoteFhirStatus {
@@ -342,4 +394,142 @@ export interface SafetySimulationResponse {
   terminology_sha256: string;
   completeness: "complete" | "partial_record_withheld";
   notices: { code: string; text: string }[];
+}
+
+export type CareGapPriority = "critical" | "watch" | "routine";
+
+export type CareGapAction =
+  | "simulate"
+  | "order_labs"
+  | "record_vitals"
+  | "document_allergy"
+  | "review_meds"
+  | "draft_note";
+
+export interface CareGapItem {
+  gap_id: string;
+  priority: CareGapPriority;
+  title: string;
+  rationale: string;
+  action_kind: CareGapAction;
+  action_label: string;
+  evidence_refs: string[];
+  last_observed_at?: string | null;
+}
+
+export interface CareGapCounts {
+  critical: number;
+  watch: number;
+  routine: number;
+}
+
+export interface CareGapsResponse {
+  patient_id: string;
+  as_of: string;
+  care_gaps: CareGapItem[];
+  counts: CareGapCounts;
+  overall_severity: SafetySeverity;
+  safety_readset_sha256: string;
+  completeness: "complete" | "partial_record_withheld";
+  read_only: boolean;
+}
+
+export interface VitalReading {
+  value: number;
+  unit: string;
+  effective_time: string;
+  verified: boolean;
+  citation: string;
+}
+
+export interface LatestVitals {
+  systolic_bp?: VitalReading | null;
+  diastolic_bp?: VitalReading | null;
+  heart_rate?: VitalReading | null;
+  spo2?: VitalReading | null;
+  temperature?: VitalReading | null;
+  weight?: VitalReading | null;
+}
+
+export interface WorklistRow {
+  patient_id: string;
+  display_name: string;
+  age_years?: number | null;
+  biological_sex?: "female" | "male" | null;
+  code_status: string;
+  allergy_status: AllergyStatus;
+  allergy_count: number;
+  overall_severity: SafetySeverity;
+  block_count: number;
+  pending_proposals: number;
+  pending_block_proposals: number;
+  care_gap_counts: CareGapCounts;
+  top_care_gaps: CareGapItem[];
+  verified_egfr?: number | null;
+  latest_vitals: LatestVitals;
+  last_encounter?: CompiledEncounter | null;
+  active_problem_count: number;
+  active_medication_count: number;
+  pgx_flags: string[];
+  completeness: "complete" | "partial_record_withheld";
+  safety_readset_sha256: string;
+}
+
+export interface WorklistResponse {
+  generated_at: string;
+  rows: WorklistRow[];
+}
+
+export interface RecordVitalsRequest {
+  systolic_bp?: number | null;
+  diastolic_bp?: number | null;
+  heart_rate?: number | null;
+  spo2?: number | null;
+  temperature?: number | null;
+  temperature_unit?: "C" | "F";
+  weight_kg?: number | null;
+  effective_time?: string | null;
+}
+
+export type RecordAllergyRequest =
+  | { nkda: true }
+  | {
+      nkda?: false;
+      substance: string;
+      rxnorm_code?: string | null;
+      reaction?: string | null;
+      criticality?: "low" | "high" | "unable-to-assess";
+    };
+
+export interface RecordConditionRequest {
+  display: string;
+  snomed_code?: string | null;
+  clinical_status?: "active" | "resolved" | "inactive";
+  onset_date?: string | null;
+}
+
+export interface ClinicalWriteResponse {
+  patient_id: string;
+  written_refs: string[];
+  audit_id: string;
+  chart: CompiledChart;
+  safety_report: SafetyReport;
+  care_gaps: CareGapItem[];
+  proposals: ClinicalProposal[];
+}
+
+export interface RejectProposalResponse {
+  proposal: ClinicalProposal;
+  chart: CompiledChart;
+  safety_report: SafetyReport;
+  care_gaps: CareGapItem[];
+  proposals: ClinicalProposal[];
+}
+
+export interface AssistantTurn {
+  id: string;
+  patient_id: string;
+  query: string;
+  workspace: WorkspaceResponse;
+  asked_at: string;
 }

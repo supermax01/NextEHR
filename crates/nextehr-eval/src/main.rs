@@ -31,7 +31,9 @@ use nextehr_server::api::{AppState, build_router};
 use nextehr_server::auth::{AuthorizePkceRequest, compute_pkce_s256, issue_pkce_auth_code};
 use nextehr_server::crypto::{EnvelopeCipher, VersionedLocalKeyProvider};
 use nextehr_server::fhir_http::{HttpFhirStore, VendorProfile};
-use nextehr_server::fixtures::{DEMO_MCP_TOKEN, MARCUS_ID, MARIA_ID, seed_synthetic_patients};
+use nextehr_server::fixtures::{
+    DAVID_ID, DEMO_MCP_TOKEN, MARCUS_ID, MARIA_ID, seed_synthetic_patients,
+};
 use nextehr_server::llm::{
     AnthropicProvider, DeterministicMockProvider, GeminiProvider, LlmProvider,
     OpenAiCompatibleProvider, enforce_data_class_guard,
@@ -83,7 +85,7 @@ impl EvalCounter {
 #[tokio::main]
 async fn main() {
     println!("==================================================================");
-    println!(" NextEHR v0.7 Clinical Safety, Privacy & Interop Eval Harness");
+    println!(" NextEHR v0.8 Clinical Safety, Privacy & Interop Eval Harness");
     println!("==================================================================\n");
 
     let lex = ClinicalLexicon::default();
@@ -103,10 +105,11 @@ async fn main() {
     let g12 = run_gate12_v05_pgx_acb_ccda_bulk_security_headers(&lex, now).await;
     let g13 = run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(&lex, now).await;
     let g14 = run_gate14_v07_cockpit_safety_simulator(&lex, now).await;
+    let g15 = run_gate15_v08_ehr_workflows(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
     let gates = [
-        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14,
+        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14, &g15,
     ];
     let mut all_ok = true;
     for g in &gates {
@@ -8338,7 +8341,7 @@ async fn run_gate14_v07_cockpit_safety_simulator(
         ),
     );
 
-    // 6. v0.7.0 alignment & two-phase gate intact for a staged simulated Block order
+    // 6. v0.8.0 alignment & two-phase gate intact for a staged simulated Block order
     let (s_health, health_v) = g14_http(&app, "GET", "/api/v1/health", None, None, None).await;
     let (s_stage, stage_v) = g14_http(
         &app,
@@ -8386,11 +8389,11 @@ async fn run_gate14_v07_cockpit_safety_simulator(
     )
     .await;
     c.check(
-        "v0.7.0 alignment & two-phase gate intact: staged simulated Block order is pending_review and 422 without override",
-        env!("CARGO_PKG_VERSION") == "0.7.0"
+        "v0.8.0 alignment & two-phase gate intact: staged simulated Block order is pending_review and 422 without override",
+        env!("CARGO_PKG_VERSION") == "0.8.0"
             && POLICY_ENGINE_VERSION == concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"))
             && s_health == StatusCode::OK
-            && health_v["version"] == "0.7.0"
+            && health_v["version"] == "0.8.0"
             && s_stage == StatusCode::OK
             && !staged_id.is_empty()
             && stage_v["status"] == "pending_review"
@@ -8409,6 +8412,1041 @@ async fn run_gate14_v07_cockpit_safety_simulator(
             stage_v["safety_report"]["overall_severity"],
             amox_v["safety_report"]["overall_severity"],
             s_sign
+        ),
+    );
+
+    c
+}
+
+async fn run_gate15_v08_ehr_workflows(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    use nextehr_safety::rules::POLICY_ENGINE_VERSION;
+
+    println!(
+        "\n[Gate 15] v0.8 EHR Workflows: Worklist, Care Gaps, Clinician Entry, Reject Lifecycle & Seeded Notes"
+    );
+    let mut c = EvalCounter::new("Gate 15: v0.8 EHR Workflows & Care Gaps");
+
+    let store = SqliteFhirStore::open_in_memory(b"gate15-store-key-32bytes-0000001").unwrap();
+    seed_synthetic_patients(&store, now).unwrap();
+    let app_state = AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    );
+    let app = build_router(app_state);
+
+    let (_, clin_login) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/auth/clinician/login",
+        None,
+        None,
+        Some(json!({ "clinician_id": "clinician-demo-1", "passcode": "4829" })),
+    )
+    .await;
+    let clin_jwt = clin_login["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (_, maria_login) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        None,
+        Some(json!({ "patient_id": MARIA_ID, "passcode": "1234" })),
+    )
+    .await;
+    let maria_jwt = maria_login["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (s_david_login, david_login) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        None,
+        Some(json!({ "patient_id": DAVID_ID, "passcode": "1234" })),
+    )
+    .await;
+    let david_jwt = david_login["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let marcus_rc = |s: &SqliteFhirStore| {
+        s.list_patients()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.patient_id == MARCUS_ID)
+            .map(|p| p.resource_count)
+    };
+    let marcus_rc0 = marcus_rc(&store);
+
+    // 1. Fail-closed authn/authz & 404 unknown patient, zero mutation
+    let marcus_vitals_uri = format!("/api/v1/clinician/patients/{}/vitals", MARCUS_ID);
+    let marcus_allergies_uri = format!("/api/v1/clinician/patients/{}/allergies", MARCUS_ID);
+    let marcus_conditions_uri = format!("/api/v1/clinician/patients/{}/conditions", MARCUS_ID);
+    let marcus_cg_uri = format!("/api/v1/clinician/patients/{}/care-gaps", MARCUS_ID);
+    let maria_cg_uri = format!("/api/v1/clinician/patients/{}/care-gaps", MARIA_ID);
+
+    let clinician_only_calls: [(&str, String, Option<Value>); 5] = [
+        ("GET", "/api/v1/clinician/worklist".to_string(), None),
+        (
+            "POST",
+            marcus_vitals_uri.clone(),
+            Some(json!({ "heart_rate": 70 })),
+        ),
+        (
+            "POST",
+            marcus_allergies_uri.clone(),
+            Some(json!({ "nkda": true })),
+        ),
+        (
+            "POST",
+            marcus_conditions_uri.clone(),
+            Some(json!({ "display": "Hyperlipidemia" })),
+        ),
+        (
+            "POST",
+            "/api/v1/clinician/proposals/prop-does-not-exist/reject".to_string(),
+            Some(json!({ "reason": "Not clinically indicated" })),
+        ),
+    ];
+
+    let mut all_401_ok = true;
+    for (method, uri, body) in &clinician_only_calls {
+        let (s_none, _) = g14_http(&app, method, uri, None, None, body.clone()).await;
+        let (s_pat, _) = g14_http(&app, method, uri, Some(&maria_jwt), None, body.clone()).await;
+        let (s_share, _) = g14_http(
+            &app,
+            method,
+            uri,
+            None,
+            Some(("x-share-session", "bogus")),
+            body.clone(),
+        )
+        .await;
+        if s_none != StatusCode::UNAUTHORIZED
+            || s_pat != StatusCode::UNAUTHORIZED
+            || s_share != StatusCode::UNAUTHORIZED
+        {
+            all_401_ok = false;
+        }
+    }
+
+    let (s_cg_none, _) = g14_http(&app, "GET", &marcus_cg_uri, None, None, None).await;
+    let (s_cg_share_bogus, _) = g14_http(
+        &app,
+        "GET",
+        &marcus_cg_uri,
+        None,
+        Some(("x-share-session", "bogus")),
+        None,
+    )
+    .await;
+    let (s_cg_wrong_pat, _) =
+        g14_http(&app, "GET", &marcus_cg_uri, Some(&maria_jwt), None, None).await;
+    let (s_cg_maria_pat, cg_maria_pat_v) =
+        g14_http(&app, "GET", &maria_cg_uri, Some(&maria_jwt), None, None).await;
+
+    let (s_vit_404, _) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/patients/patient-does-not-exist/vitals",
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "heart_rate": 70 })),
+    )
+    .await;
+    let (s_cg_404, _) = g14_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/patients/patient-does-not-exist/care-gaps",
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+
+    let marcus_rc1 = marcus_rc(&store);
+    let marcus_recorded_audits0 = store
+        .list_audit_events(MARCUS_ID)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.action.starts_with("CLINICIAN_") && e.action.ends_with("_RECORDED"))
+        .count();
+
+    c.check(
+        "v0.8 endpoints fail closed: 401 none/patient/share-only on worklist & all writes, care-gaps scoped, 404 unknown patient, zero mutation",
+        !clin_jwt.is_empty()
+            && !maria_jwt.is_empty()
+            && all_401_ok
+            && s_cg_none == StatusCode::UNAUTHORIZED
+            && s_cg_share_bogus == StatusCode::UNAUTHORIZED
+            && s_cg_wrong_pat == StatusCode::UNAUTHORIZED
+            && s_cg_maria_pat == StatusCode::OK
+            && cg_maria_pat_v["read_only"] == true
+            && s_vit_404 == StatusCode::NOT_FOUND
+            && s_cg_404 == StatusCode::NOT_FOUND
+            && marcus_rc0.is_some()
+            && marcus_rc1 == marcus_rc0
+            && marcus_recorded_audits0 == 0,
+        &format!(
+            "all_401_ok={}, cg_none={}, cg_bogus={}, cg_wrong_pat={}, cg_maria_pat={}/{}, vit_404={}, cg_404={}, rc0={:?}, rc1={:?}, audits0={}",
+            all_401_ok,
+            s_cg_none,
+            s_cg_share_bogus,
+            s_cg_wrong_pat,
+            s_cg_maria_pat,
+            cg_maria_pat_v["read_only"],
+            s_vit_404,
+            s_cg_404,
+            marcus_rc0,
+            marcus_rc1,
+            marcus_recorded_audits0
+        ),
+    );
+
+    // Capture Marcus pre-allergy care gaps BEFORE vitals/allergies mutations (or after vitals, before allergies)
+    let (s_marcus_cg_pre, marcus_cg_pre_v) =
+        g14_http(&app, "GET", &marcus_cg_uri, Some(&clin_jwt), None, None).await;
+    let pre_has_allergy_unknown = s_marcus_cg_pre == StatusCode::OK
+        && marcus_cg_pre_v["care_gaps"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|g| g["gap_id"] == "GAP-ALLERGY-UNKNOWN" && g["priority"] == "critical")
+        });
+
+    // 2. Vitals entry validation, °F -> °C conversion, HR/SpO2/Temp verified lanes & zero-PHI audit
+    let bad_vitals_payloads = [
+        json!({ "systolic_bp": 350, "diastolic_bp": 80 }),
+        json!({ "systolic_bp": 120, "diastolic_bp": 130 }),
+        json!({ "systolic_bp": 120 }),
+        json!({ "spo2": 101 }),
+        json!({ "heart_rate": 300 }),
+        json!({}),
+        json!({ "temperature": 98.6, "temperature_unit": "K" }),
+    ];
+    let mut bad_vitals_all_400 = true;
+    for bad in &bad_vitals_payloads {
+        let (st, _) = g14_http(
+            &app,
+            "POST",
+            &marcus_vitals_uri,
+            Some(&clin_jwt),
+            None,
+            Some(bad.clone()),
+        )
+        .await;
+        if st != StatusCode::BAD_REQUEST {
+            bad_vitals_all_400 = false;
+        }
+    }
+
+    let (s_vit_ok, vit_v) = g14_http(
+        &app,
+        "POST",
+        &marcus_vitals_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "systolic_bp": 132,
+            "diastolic_bp": 84,
+            "heart_rate": 76,
+            "spo2": 97,
+            "temperature": 98.6,
+            "temperature_unit": "F",
+            "weight_kg": 88.5
+        })),
+    )
+    .await;
+
+    let latest_verified_of = |chart_v: &Value, kind: &str| -> Option<(f64, String)> {
+        chart_v["lab_trends"]
+            .as_array()?
+            .iter()
+            .find(|t| t["kind"].as_str() == Some(kind))
+            .and_then(|t| {
+                let lv = &t["latest_verified"];
+                Some((lv["value"].as_f64()?, lv["unit"].as_str()?.to_string()))
+            })
+    };
+
+    let written_6 = vit_v["written_refs"]
+        .as_array()
+        .is_some_and(|a| a.len() == 6);
+    let hr_76 = latest_verified_of(&vit_v["chart"], "heart_rate")
+        .is_some_and(|(v, _)| (v - 76.0).abs() < 1e-6);
+    let spo2_97 =
+        latest_verified_of(&vit_v["chart"], "spo2").is_some_and(|(v, _)| (v - 97.0).abs() < 1e-6);
+    let temp_37_cel = latest_verified_of(&vit_v["chart"], "temperature")
+        .is_some_and(|(v, u)| (v - 37.0).abs() < 0.05 && u == "Cel");
+    let sbp_132 = latest_verified_of(&vit_v["chart"], "systolic_bp")
+        .is_some_and(|(v, _)| (v - 132.0).abs() < 1e-6);
+    let no_vitals_stale = vit_v["care_gaps"]
+        .as_array()
+        .is_some_and(|arr| !arr.iter().any(|g| g["gap_id"] == "GAP-VITALS-STALE"));
+
+    let vit_audits: Vec<_> = store
+        .list_audit_events(MARCUS_ID)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.action == "CLINICIAN_VITALS_RECORDED")
+        .collect();
+    let vit_audit_ok = vit_audits.len() == 1
+        && vit_audits[0].payload_sha256.len() == 64
+        && !vit_audits[0].resource_refs.is_empty()
+        && vit_audits[0]
+            .resource_refs
+            .iter()
+            .all(|r| r.starts_with("Patient/") || r.starts_with("Observation/"));
+
+    c.check(
+        "Vitals entry validates physiologic ranges, converts °F→°C and surfaces HR/SpO2/Temp lanes as verified",
+        bad_vitals_all_400
+            && s_vit_ok == StatusCode::OK
+            && written_6
+            && hr_76
+            && spo2_97
+            && temp_37_cel
+            && sbp_132
+            && no_vitals_stale
+            && vit_audit_ok,
+        &format!(
+            "bad_400={}, vit_ok={}, written_6={}, hr_76={}, spo2_97={}, temp_37_cel={}, sbp_132={}, no_stale={}, audit_ok={}",
+            bad_vitals_all_400,
+            s_vit_ok,
+            written_6,
+            hr_76,
+            spo2_97,
+            temp_37_cel,
+            sbp_132,
+            no_vitals_stale,
+            vit_audit_ok
+        ),
+    );
+
+    // 3. Allergy/NKDA & problem entry
+    let (s_al_bad1, _) = g14_http(
+        &app,
+        "POST",
+        &marcus_allergies_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "nkda": true, "substance": "Penicillin" })),
+    )
+    .await;
+    let (s_al_bad2, _) = g14_http(
+        &app,
+        "POST",
+        &marcus_allergies_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let (s_maria_nkda_409, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/allergies", MARIA_ID),
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "nkda": true })),
+    )
+    .await;
+    let (s_marcus_nkda_ok, marcus_nkda_v) = g14_http(
+        &app,
+        "POST",
+        &marcus_allergies_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "nkda": true })),
+    )
+    .await;
+    let nkda_cleared_gap = marcus_nkda_v["chart"]["safety_banner"]["allergy_status"]
+        == "nkda_documented"
+        && marcus_nkda_v["care_gaps"]
+            .as_array()
+            .is_some_and(|arr| !arr.iter().any(|g| g["gap_id"] == "GAP-ALLERGY-UNKNOWN"));
+    let (s_marcus_nkda_dup, _) = g14_http(
+        &app,
+        "POST",
+        &marcus_allergies_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "nkda": true })),
+    )
+    .await;
+
+    let (s_marcus_amox_al, marcus_amox_al_v) = g14_http(
+        &app,
+        "POST",
+        &marcus_allergies_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "substance": "Amoxicillin",
+            "reaction": "Hives",
+            "criticality": "high"
+        })),
+    )
+    .await;
+    let amox_coded_ok = marcus_amox_al_v["chart"]["safety_banner"]["allergy_status"]
+        == "known_allergies"
+        && marcus_amox_al_v["chart"]["safety_banner"]["allergies"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|a| a["rxnorm_code"] == "723" && a["is_uncoded"] == false)
+            });
+
+    let (s_cond_ok, cond_v) = g14_http(
+        &app,
+        "POST",
+        &marcus_conditions_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "display": "Hyperlipidemia",
+            "snomed_code": "55822004"
+        })),
+    )
+    .await;
+    let cond_present = cond_v["chart"]["conditions"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|cd| cd["display"] == "Hyperlipidemia" && cd["clinical_status"] == "active")
+    });
+    let (s_cond_dup, _) = g14_http(
+        &app,
+        "POST",
+        &marcus_conditions_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "display": "Hyperlipidemia",
+            "snomed_code": "55822004"
+        })),
+    )
+    .await;
+    let (s_cond_short, _) = g14_http(
+        &app,
+        "POST",
+        &marcus_conditions_uri,
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "display": "x" })),
+    )
+    .await;
+
+    let marcus_audits_after = store.list_audit_events(MARCUS_ID).unwrap_or_default();
+    let allergy_audit_cnt = marcus_audits_after
+        .iter()
+        .filter(|e| e.action == "CLINICIAN_ALLERGY_RECORDED")
+        .count();
+    let cond_audit_cnt = marcus_audits_after
+        .iter()
+        .filter(|e| e.action == "CLINICIAN_CONDITION_RECORDED")
+        .count();
+    let marcus_audit_json_low = serde_json::to_string(&marcus_audits_after)
+        .unwrap_or_default()
+        .to_lowercase();
+    let marcus_zero_phi = ["amoxicillin", "hives", "hyperlipidemia"]
+        .into_iter()
+        .all(|tok| !marcus_audit_json_low.contains(tok));
+
+    c.check(
+        "Allergy/NKDA & problem entry: validation, 409 contradictions, NKDA clears unknown-allergy gap, lexicon coding, zero-PHI audit",
+        pre_has_allergy_unknown
+            && s_al_bad1 == StatusCode::BAD_REQUEST
+            && s_al_bad2 == StatusCode::BAD_REQUEST
+            && s_maria_nkda_409 == StatusCode::CONFLICT
+            && s_marcus_nkda_ok == StatusCode::OK
+            && nkda_cleared_gap
+            && s_marcus_nkda_dup == StatusCode::CONFLICT
+            && s_marcus_amox_al == StatusCode::OK
+            && amox_coded_ok
+            && s_cond_ok == StatusCode::OK
+            && cond_present
+            && s_cond_dup == StatusCode::CONFLICT
+            && s_cond_short == StatusCode::BAD_REQUEST
+            && allergy_audit_cnt == 2
+            && cond_audit_cnt == 1
+            && marcus_zero_phi,
+        &format!(
+            "pre_gap={}, bad1={}, bad2={}, maria_409={}, nkda_ok={}/cleared={}, nkda_dup={}, amox_al={}/coded={}, cond_ok={}/present={}, cond_dup={}, cond_short={}, al_audits={}, cond_audits={}, zero_phi={}",
+            pre_has_allergy_unknown,
+            s_al_bad1,
+            s_al_bad2,
+            s_maria_nkda_409,
+            s_marcus_nkda_ok,
+            nkda_cleared_gap,
+            s_marcus_nkda_dup,
+            s_marcus_amox_al,
+            amox_coded_ok,
+            s_cond_ok,
+            cond_present,
+            s_cond_dup,
+            s_cond_short,
+            allergy_audit_cnt,
+            cond_audit_cnt,
+            marcus_zero_phi
+        ),
+    );
+
+    // 4. Reject lifecycle + write staleness 409 + zero-PHI audit
+    let (s_stage_amox, stage_amox_v) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/proposals",
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "patient_id": MARIA_ID,
+            "kind": {
+                "kind": "pended_draft_order",
+                "medication_name": "Amoxicillin 500 MG",
+                "rxnorm_code": "723",
+                "dose_mg": 500.0,
+                "daily_frequency": 3.0,
+                "sig": "Take 500 mg by mouth three times daily",
+                "fhir_status": "draft",
+                "transmitted_to_pharmacy": false
+            }
+        })),
+    )
+    .await;
+    let amox_prop_id = stage_amox_v["proposal_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let amox_prop_sha = stage_amox_v["payload_sha256"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (s_rej_short, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/proposals/{}/reject", amox_prop_id),
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "reason": "short" })),
+    )
+    .await;
+
+    let expected_reason = "Documented penicillin anaphylaxis; choose a non-beta-lactam.";
+    let (s_rej_ok, rej_v) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/proposals/{}/reject", amox_prop_id),
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "reason": expected_reason })),
+    )
+    .await;
+    let rej_fields_ok = rej_v["proposal"]["status"] == "rejected"
+        && rej_v["proposal"]["rejection_reason"] == expected_reason
+        && rej_v["proposal"]["rejected_by_clinician_id"] == "clinician-demo-1"
+        && rej_v["proposals"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|p| p["proposal_id"] == amox_prop_id && p["status"] == "rejected")
+        });
+
+    let (s_rej_again, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/proposals/{}/reject", amox_prop_id),
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "reason": expected_reason })),
+    )
+    .await;
+
+    let (s_sign_after_rej, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/proposals/{}/sign", amox_prop_id),
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "sign_off": {
+                "confirmed_payload_sha256": amox_prop_sha,
+                "ack_warnings_or_indeterminate": true,
+                "override_rationale": "previous_tolerance_documented",
+                "override_comment": "Override attempt after rejection should 409"
+            }
+        })),
+    )
+    .await;
+
+    let (s_rej_404, _) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/proposals/prop-unknown/reject",
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "reason": "Not clinically indicated for this patient." })),
+    )
+    .await;
+
+    // Staleness: stage Ceftriaxone on Maria, record vitals, verify readset mismatch & 409 on sign
+    let (s_stage_cef, stage_cef_v) = g14_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/proposals",
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "patient_id": MARIA_ID,
+            "kind": {
+                "kind": "pended_draft_order",
+                "medication_name": "Ceftriaxone 1000 MG",
+                "rxnorm_code": "2193",
+                "dose_mg": 1000.0,
+                "daily_frequency": 1.0,
+                "sig": "1 g IV once daily",
+                "fhir_status": "draft",
+                "transmitted_to_pharmacy": false
+            }
+        })),
+    )
+    .await;
+    let cef_prop_id = stage_cef_v["proposal_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let cef_prop_sha = stage_cef_v["payload_sha256"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (s_maria_vit, maria_vit_v) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/vitals", MARIA_ID),
+        Some(&clin_jwt),
+        None,
+        Some(json!({ "heart_rate": 82 })),
+    )
+    .await;
+    let new_maria_readset = maria_vit_v["chart"]["safety_readset_sha256"]
+        .as_str()
+        .unwrap_or_default();
+    let cef_is_stale = !new_maria_readset.is_empty()
+        && maria_vit_v["proposals"].as_array().is_some_and(|arr| {
+            arr.iter().any(|p| {
+                p["proposal_id"] == cef_prop_id
+                    && p["base_safety_readset_sha256"].as_str() != Some(new_maria_readset)
+            })
+        });
+
+    let (s_sign_stale, _) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/proposals/{}/sign", cef_prop_id),
+        Some(&clin_jwt),
+        None,
+        Some(json!({
+            "sign_off": {
+                "confirmed_payload_sha256": cef_prop_sha,
+                "ack_warnings_or_indeterminate": true,
+                "override_rationale": null,
+                "override_comment": null
+            }
+        })),
+    )
+    .await;
+
+    let maria_audits = store.list_audit_events(MARIA_ID).unwrap_or_default();
+    let rej_audits: Vec<_> = maria_audits
+        .iter()
+        .filter(|e| e.action == "CLINICAL_PROPOSAL_REJECTED")
+        .collect();
+    let rej_audit_ok = rej_audits.len() == 1
+        && rej_audits[0].actor_id == "clinician-demo-1"
+        && rej_audits[0].resource_refs == vec![format!("Proposal/{}", amox_prop_id)]
+        && rej_audits[0].payload_sha256.len() == 64;
+    let maria_audit_low = serde_json::to_string(&maria_audits)
+        .unwrap_or_default()
+        .to_lowercase();
+    let maria_rej_zero_phi =
+        !maria_audit_low.contains("anaphylaxis") && !maria_audit_low.contains("amoxicillin");
+    let chain_ok = store.verify_audit_chain().is_ok();
+
+    c.check(
+        "Reject lifecycle: pending→rejected with reason, 400 short reason, 404 unknown, 409 re-reject & sign-after-reject, write staleness 409, zero-PHI audit",
+        s_stage_amox == StatusCode::OK
+            && stage_amox_v["status"] == "pending_review"
+            && s_rej_short == StatusCode::BAD_REQUEST
+            && s_rej_ok == StatusCode::OK
+            && rej_fields_ok
+            && s_rej_again == StatusCode::CONFLICT
+            && s_sign_after_rej == StatusCode::CONFLICT
+            && s_rej_404 == StatusCode::NOT_FOUND
+            && s_stage_cef == StatusCode::OK
+            && s_maria_vit == StatusCode::OK
+            && cef_is_stale
+            && s_sign_stale == StatusCode::CONFLICT
+            && rej_audit_ok
+            && maria_rej_zero_phi
+            && chain_ok,
+        &format!(
+            "stage_amox={}, rej_short={}, rej_ok={}/fields={}, rej_again={}, sign_after_rej={}, rej_404={}, stage_cef={}, maria_vit={}, cef_stale={}, sign_stale={}, rej_audit_ok={}, zero_phi={}, chain_ok={}",
+            s_stage_amox,
+            s_rej_short,
+            s_rej_ok,
+            rej_fields_ok,
+            s_rej_again,
+            s_sign_after_rej,
+            s_rej_404,
+            s_stage_cef,
+            s_maria_vit,
+            cef_is_stale,
+            s_sign_stale,
+            rej_audit_ok,
+            maria_rej_zero_phi,
+            chain_ok
+        ),
+    );
+
+    // 5. David Chen seed + Maria docs/MCP boundary untouched
+    let (s_david_chart, david_chart_resp) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/chart", DAVID_ID),
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let dc = &david_chart_resp["chart"];
+    let ds = &david_chart_resp["safety_findings"];
+    let david_nkda = dc["safety_banner"]["allergy_status"] == "nkda_documented";
+    let david_pgx = dc["pgx_markers"].as_array().is_some_and(|arr| {
+        arr.iter().any(|m| {
+            m["gene"] == "CYP2C19" && m["phenotype"].as_str().is_some_and(|p| p.contains("Poor"))
+        })
+    });
+    let david_findings = ds["findings"].as_array().cloned().unwrap_or_default();
+    let david_pgx_block = david_findings
+        .iter()
+        .any(|f| f["rule_id"] == "PGX-CYP2C19-CLOPIDOGREL" && f["severity"] == "block");
+    let david_no_uncoded = !david_findings.iter().any(|f| {
+        f["rule_id"] == "LEXICON-UNCODED-DRUG" || f["rule_id"] == "DDI-UNKNOWN-ACTIVE-MED"
+    });
+    let david_vitals_ok = latest_verified_of(dc, "heart_rate")
+        .is_some_and(|(v, _)| (v - 72.0).abs() < 1e-6)
+        && latest_verified_of(dc, "spo2").is_some_and(|(v, _)| (v - 98.0).abs() < 1e-6)
+        && latest_verified_of(dc, "temperature").is_some_and(|(v, _)| (v - 36.7).abs() < 1e-6)
+        && latest_verified_of(dc, "systolic_bp").is_some_and(|(v, _)| (v - 126.0).abs() < 1e-6)
+        && latest_verified_of(dc, "weight").is_some_and(|(v, _)| (v - 82.0).abs() < 1e-6)
+        && dc["safety_banner"]["verified_egfr"]
+            .as_f64()
+            .is_some_and(|e| (e - 71.0).abs() < 1e-6);
+
+    let david_enc_ok = dc["encounters"].as_array().is_some_and(|encs| {
+        encs.len() == 2
+            && encs[0]["period_start"]
+                .as_str()
+                .zip(encs[1]["period_start"].as_str())
+                .and_then(|(a, b)| {
+                    Some(
+                        chrono::DateTime::parse_from_rfc3339(a).ok()?
+                            > chrono::DateTime::parse_from_rfc3339(b).ok()?,
+                    )
+                })
+                .unwrap_or(false)
+    });
+    let david_docs_ok = dc["documents"].as_array().is_some_and(|docs| {
+        docs.len() == 2
+            && docs[0]["created_at"]
+                .as_str()
+                .zip(docs[1]["created_at"].as_str())
+                .and_then(|(a, b)| {
+                    Some(
+                        chrono::DateTime::parse_from_rfc3339(a).ok()?
+                            > chrono::DateTime::parse_from_rfc3339(b).ok()?,
+                    )
+                })
+                .unwrap_or(false)
+            && docs.iter().all(|d| {
+                d["body_text"]
+                    .as_str()
+                    .is_some_and(|b| b.chars().count() > 400)
+            })
+            && docs[0]["encounter_id"].as_str() == Some("enc-david-hf-followup")
+    });
+
+    let (s_david_own_chart, david_own_chart_v) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/chart", DAVID_ID),
+        Some(&david_jwt),
+        None,
+        None,
+    )
+    .await;
+    let david_pat_ok = s_david_login == StatusCode::OK
+        && !david_jwt.is_empty()
+        && s_david_own_chart == StatusCode::OK
+        && david_own_chart_v["chart"]["documents"]
+            .as_array()
+            .is_some_and(|d| d.len() == 2);
+
+    let (s_maria_chart, maria_chart_v) = g14_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/chart", MARIA_ID),
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let maria_full_ok = s_maria_chart == StatusCode::OK
+        && maria_chart_v["chart"]["encounters"]
+            .as_array()
+            .is_some_and(|e| e.len() == 1)
+        && maria_chart_v["chart"]["documents"]
+            .as_array()
+            .is_some_and(|d| d.len() == 1);
+
+    let mcp_grant = store
+        .lookup_active_grant_by_token(DEMO_MCP_TOKEN, now)
+        .unwrap()
+        .unwrap();
+    let raw_maria_mcp = store.fetch_patient_envelopes(MARIA_ID).await.unwrap();
+    let snap_maria_mcp = authorize_snapshot(
+        MARIA_ID,
+        ActorRole::ExternalMcpAgent {
+            grant_id: mcp_grant.grant_id.clone(),
+            client_name: mcp_grant.client_name.clone(),
+        },
+        &PolicyMode::ConsentFilteredGrant(mcp_grant),
+        raw_maria_mcp,
+        lex,
+        now,
+    )
+    .unwrap();
+    let chart_maria_mcp = compile_chart(&snap_maria_mcp, lex, now);
+
+    c.check(
+        "David Chen seed: NKDA, CYP2C19 PGx Block on clopidogrel, carvedilol coded, verified vitals, 2 encounters & 2 signed notes newest-first; Maria docs untouched",
+        s_david_chart == StatusCode::OK
+            && david_nkda
+            && david_pgx
+            && david_pgx_block
+            && david_no_uncoded
+            && david_vitals_ok
+            && david_enc_ok
+            && david_docs_ok
+            && david_pat_ok
+            && maria_full_ok
+            && chart_maria_mcp.documents.is_empty(),
+        &format!(
+            "david_chart={}, nkda={}, pgx={}, pgx_block={}, no_uncoded={}, vitals={}, enc={}, docs={}, david_pat={}, maria_full={}, maria_mcp_docs={}",
+            s_david_chart,
+            david_nkda,
+            david_pgx,
+            david_pgx_block,
+            david_no_uncoded,
+            david_vitals_ok,
+            david_enc_ok,
+            david_docs_ok,
+            david_pat_ok,
+            maria_full_ok,
+            chart_maria_mcp.documents.len()
+        ),
+    );
+
+    // 6. Worklist & care gaps determinism, consistency, share/as_of read-only & 0.8.0 version alignment
+    let (s_wl1, mut wl1) = g14_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/worklist",
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    let (s_wl2, mut wl2) = g14_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/worklist",
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+    if let Some(obj) = wl1.as_object_mut() {
+        obj.remove("generated_at");
+    }
+    if let Some(obj) = wl2.as_object_mut() {
+        obj.remove("generated_at");
+    }
+    let wl_deterministic = s_wl1 == StatusCode::OK && s_wl2 == StatusCode::OK && wl1 == wl2;
+    let wl_rows = wl1["rows"].as_array().cloned().unwrap_or_default();
+    let mut wl_pids: Vec<String> = wl_rows
+        .iter()
+        .filter_map(|r| r["patient_id"].as_str().map(str::to_string))
+        .collect();
+    wl_pids.sort();
+    let mut expected_pids = vec![
+        MARIA_ID.to_string(),
+        MARCUS_ID.to_string(),
+        DAVID_ID.to_string(),
+    ];
+    expected_pids.sort();
+    let wl_shape_ok =
+        wl_rows.len() == 3 && wl_pids == expected_pids && wl_rows[0]["overall_severity"] == "block";
+
+    let mut top_gaps_match = !wl_rows.is_empty();
+    let mut maria_gaps_ok = false;
+    let mut david_gaps_ok = false;
+    for row in &wl_rows {
+        let pid = row["patient_id"].as_str().unwrap_or_default();
+        let top_ids: Vec<String> = row["top_care_gaps"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|g| g["gap_id"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (s_cg, cg_v) = g14_http(
+            &app,
+            "GET",
+            &format!("/api/v1/clinician/patients/{}/care-gaps", pid),
+            Some(&clin_jwt),
+            None,
+            None,
+        )
+        .await;
+        let full_gaps = cg_v["care_gaps"].as_array().cloned().unwrap_or_default();
+        let first_three: Vec<String> = full_gaps
+            .iter()
+            .take(3)
+            .filter_map(|g| g["gap_id"].as_str().map(str::to_string))
+            .collect();
+        if s_cg != StatusCode::OK || top_ids != first_three {
+            top_gaps_match = false;
+        }
+        if pid == MARIA_ID {
+            let has_sb = full_gaps.iter().any(|g| g["gap_id"] == "GAP-SAFETY-BLOCK");
+            let has_met_crit = full_gaps
+                .iter()
+                .any(|g| g["gap_id"] == "GAP-METFORMIN-EGFR" && g["priority"] == "critical");
+            let has_kraas = full_gaps.iter().any(|g| g["gap_id"] == "GAP-K-RAAS");
+            maria_gaps_ok = has_sb && has_met_crit && has_kraas;
+        }
+        if pid == DAVID_ID {
+            let david_ids: Vec<String> = full_gaps
+                .iter()
+                .filter_map(|g| g["gap_id"].as_str().map(str::to_string))
+                .collect();
+            david_gaps_ok = david_ids
+                == vec![
+                    "GAP-SAFETY-BLOCK".to_string(),
+                    "GAP-HFREF-PILLARS".to_string(),
+                ];
+        }
+    }
+
+    // Maria share session care-gaps => 200 with read_only == true
+    let (s_mk_share, mk_share_v) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/shares", MARIA_ID),
+        Some(&maria_jwt),
+        None,
+        Some(json!({ "passcode": "246810", "ttl_hours": 2 })),
+    )
+    .await;
+    let share_id = mk_share_v["share_id"].as_str().unwrap_or_default();
+    let (s_redeem, redeem_v) = g14_http(
+        &app,
+        "POST",
+        &format!("/api/v1/shares/{}/redeem", share_id),
+        None,
+        None,
+        Some(json!({ "passcode": "246810", "clinician_name": "Dr. Share" })),
+    )
+    .await;
+    let share_tok = redeem_v["session_token"].as_str().unwrap_or_default();
+    let (s_share_cg, share_cg_v) = g14_http(
+        &app,
+        "GET",
+        &maria_cg_uri,
+        None,
+        Some(("x-share-session", share_tok)),
+        None,
+    )
+    .await;
+    let share_cg_ok = s_mk_share == StatusCode::OK
+        && s_redeem == StatusCode::OK
+        && !share_tok.is_empty()
+        && s_share_cg == StatusCode::OK
+        && share_cg_v["read_only"] == true;
+
+    let as_of_s = (now - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (s_as_of_cg, as_of_cg_v) = g14_http(
+        &app,
+        "GET",
+        &format!("{}?as_of={}", maria_cg_uri, as_of_s),
+        Some(&clin_jwt),
+        None,
+        None,
+    )
+    .await;
+
+    let wl_audit_total: usize = [MARIA_ID, MARCUS_ID, DAVID_ID]
+        .into_iter()
+        .map(|pid| {
+            store
+                .list_audit_events(pid)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e.action == "CLINICIAN_WORKLIST_READ")
+                .count()
+        })
+        .sum();
+
+    let (s_health, health_v) = g14_http(&app, "GET", "/api/v1/health", None, None, None).await;
+    let version_ok = env!("CARGO_PKG_VERSION") == "0.8.0"
+        && s_health == StatusCode::OK
+        && health_v["version"] == "0.8.0"
+        && POLICY_ENGINE_VERSION == "nextehr-safety-v0.8.0";
+
+    c.check(
+        "Worklist & care gaps are deterministic, consistent and version-aligned (0.8.0)",
+        wl_deterministic
+            && wl_shape_ok
+            && top_gaps_match
+            && maria_gaps_ok
+            && david_gaps_ok
+            && share_cg_ok
+            && s_as_of_cg == StatusCode::OK
+            && as_of_cg_v["read_only"] == true
+            && wl_audit_total >= 3
+            && version_ok,
+        &format!(
+            "wl_det={}, wl_shape={}, top_match={}, maria_gaps={}, david_gaps={}, share_cg={}, as_of_cg={}/{}, wl_audits={}, ver_ok={}",
+            wl_deterministic,
+            wl_shape_ok,
+            top_gaps_match,
+            maria_gaps_ok,
+            david_gaps_ok,
+            share_cg_ok,
+            s_as_of_cg,
+            as_of_cg_v["read_only"],
+            wl_audit_total,
+            version_ok
         ),
     );
 
