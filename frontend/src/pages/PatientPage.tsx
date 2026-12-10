@@ -12,6 +12,7 @@ import {
   PatientAppointmentsPanel,
 } from "../components/ClinicalSuiteV10";
 import { ConsentMatrix } from "../components/ConsentMatrix";
+import { PatientConversationHub } from "../components/ConversationStudio";
 import {
   AuditEventRecord,
   CompiledChart,
@@ -24,10 +25,19 @@ import {
 import { LogOut, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import "../styles/workspace.css";
 
-type VaultTab = "companion" | "appointments" | "avs" | "messages" | "notes" | "vault" | "mcp";
+type VaultTab =
+  | "companion"
+  | "visits_prep"
+  | "appointments"
+  | "avs"
+  | "messages"
+  | "notes"
+  | "vault"
+  | "mcp";
 
 const VAULT_TABS: { id: VaultTab; label: string }[] = [
   { id: "companion", label: "Health companion" },
+  { id: "visits_prep", label: "Visit prep & summaries" },
   { id: "appointments", label: "Appointments" },
   { id: "avs", label: "After-visit & vaccines" },
   { id: "messages", label: "Message care team" },
@@ -748,6 +758,20 @@ export function PatientPage() {
                 onCiteClick={inspectCite}
               />
             )}
+          </div>
+        )}
+
+        {tab === "visits_prep" && (
+          <div>
+            <PatientConversationHub
+              patientId={patientId}
+              patientJwt={patientJwt}
+              onAskCompanion={(p) => {
+                setQuestion(p);
+                setTab("companion");
+              }}
+              onMessageCareTeam={() => setTab("messages")}
+            />
           </div>
         )}
 

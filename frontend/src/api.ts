@@ -3,6 +3,7 @@ import {
   AdminShredResponse,
   AmbientExtraction,
   AmendmentRequestRecord,
+  AnalyzeConversationRequest,
   AppointmentListQuery,
   AppointmentRecord,
   AppointmentStatus,
@@ -21,6 +22,8 @@ import {
   CommitOutcome,
   CompiledChart,
   ConsentGrant,
+  ConversationAnalysisResult,
+  ConversationContextResponse,
   CoverageRecord,
   CreateAmendmentRequest,
   CreateAppointmentRequest,
@@ -56,10 +59,15 @@ import {
   PatientMessagesResponse,
   PatientRegistrationRequest,
   PatientRegistrationResponse,
+  PatientVisitAgendaResponse,
+  PatientVisitAgendaUpdateRequest,
+  PatientVisitSummariesResponse,
   PilotDashboardSummary,
   PilotRotateKekRequest,
   PilotRotateKekResponse,
   ProposalKind,
+  PublishPvsRequest,
+  PublishPvsResponse,
   RbacMatrixResponse,
   RecordAllergyRequest,
   RecordConditionRequest,
@@ -72,6 +80,8 @@ import {
   SafetyReport,
   SafetySimulationRequest,
   SafetySimulationResponse,
+  SaveConversationRequest,
+  SaveConversationResponse,
   SecurityPosture,
   SendPatientMessageRequest,
   SendPatientMessageResponse,
@@ -241,6 +251,18 @@ function resolveJwtAndStepUp(
   }
   // Default order matches spec §5.1: (stepUpToken, adminJwt)
   return { stepUpToken: tokenA, jwt: tokenB };
+}
+
+function resolveFacilityAndJwt(
+  facilityId: string | undefined,
+  jwt: string | undefined
+): { facilityId?: string; jwt?: string } {
+  const facLooksJwt = typeof facilityId === "string" && facilityId.split(".").length === 3;
+  const jwtLooksJwt = typeof jwt === "string" && jwt.split(".").length === 3;
+  if (facLooksJwt && !jwtLooksJwt) {
+    return { facilityId: jwt, jwt: facilityId };
+  }
+  return { facilityId, jwt };
 }
 
 function stepUpChallengeImpl(
@@ -2016,6 +2038,168 @@ export const api = {
       {
         headers: staffHeaders(staffJwt, resolved.facilityId),
         signal: resolved.signal,
+      }
+    );
+  },
+
+  // ===========================================================================
+  // NextEHR v1.1.0 Patient-Clinician Conversation Studio Endpoints
+  // ===========================================================================
+
+  getPatientVisitAgenda: (
+    patientId: string,
+    jwt: string,
+    signal?: AbortSignal
+  ) =>
+    jsonReq<PatientVisitAgendaResponse>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/visit-agenda`,
+      {
+        headers: authHeaders(jwt),
+        signal,
+      }
+    ),
+
+  savePatientVisitAgenda: (
+    patientId: string,
+    payload: PatientVisitAgendaUpdateRequest,
+    jwt: string
+  ) => {
+    const sanitized: PatientVisitAgendaUpdateRequest = {
+      ...payload,
+      items: payload.items
+        ? payload.items.map((item) => ({
+            ...item,
+            addressed_by_utterance_ids: item.addressed_by_utterance_ids ?? [],
+          }))
+        : payload.items,
+    };
+    return jsonReq<PatientVisitAgendaResponse>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/visit-agenda`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(jwt),
+        },
+        body: JSON.stringify(sanitized),
+      }
+    );
+  },
+
+  listPatientVisitSummaries: (
+    patientId: string,
+    includeSensitive: boolean,
+    jwt: string,
+    signal?: AbortSignal
+  ) =>
+    jsonReq<PatientVisitSummariesResponse>(
+      `/api/v1/patient/${encodeURIComponent(patientId)}/visit-summaries?include_sensitive=${
+        includeSensitive ? "true" : "false"
+      }`,
+      {
+        headers: authHeaders(jwt),
+        signal,
+      }
+    ),
+
+  getConversationContext: (
+    patientId: string,
+    facilityId: string | undefined,
+    jwt: string,
+    signal?: AbortSignal
+  ) => {
+    const resolved = resolveFacilityAndJwt(facilityId, jwt);
+    return jsonReq<ConversationContextResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/conversation/context`,
+      {
+        headers: staffHeaders(resolved.jwt, resolved.facilityId),
+        signal,
+      }
+    );
+  },
+
+  analyzeConversation: (
+    patientId: string,
+    payload: AnalyzeConversationRequest,
+    facilityId: string | undefined,
+    jwt: string,
+    signal?: AbortSignal
+  ) => {
+    const resolved = resolveFacilityAndJwt(facilityId, jwt);
+    const sanitized = {
+      ...payload,
+      utterances: payload.utterances ?? [],
+      allow_sensitive_in_pvs: payload.allow_sensitive_in_pvs ?? false,
+      explicit_unredact_utterance_ids: payload.explicit_unredact_utterance_ids ?? [],
+    };
+    return jsonReq<ConversationAnalysisResult>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/conversations/analyze`,
+      {
+        method: "POST",
+        headers: staffHeaders(resolved.jwt, resolved.facilityId, {
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify(sanitized),
+        signal,
+      }
+    );
+  },
+
+  saveConversation: (
+    patientId: string,
+    payload: SaveConversationRequest,
+    facilityId: string | undefined,
+    jwt: string
+  ) => {
+    const resolved = resolveFacilityAndJwt(facilityId, jwt);
+    const sanitized = {
+      ...payload,
+      consent: {
+        ...payload.consent,
+        mode: payload.consent.mode ?? "verbal_confirmed",
+        patient_or_proxy_name: payload.consent.patient_or_proxy_name ?? "",
+      },
+      utterances: payload.utterances ?? [],
+      explicit_unredact_utterance_ids: payload.explicit_unredact_utterance_ids ?? [],
+    };
+    return jsonReq<SaveConversationResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/conversations`,
+      {
+        method: "POST",
+        headers: staffHeaders(resolved.jwt, resolved.facilityId, {
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify(sanitized),
+      }
+    );
+  },
+
+  publishConversationPvs: (
+    patientId: string,
+    conversationId: string,
+    payload: PublishPvsRequest,
+    facilityId: string | undefined,
+    jwt: string
+  ) => {
+    const resolved = resolveFacilityAndJwt(facilityId, jwt);
+    const sanitized = {
+      ...payload,
+      confirmed_teach_back_ids: payload.confirmed_teach_back_ids ?? [],
+      confirm_all_teach_back: payload.confirm_all_teach_back ?? false,
+      require_teach_back_confirm: payload.require_teach_back_confirm ?? false,
+      allow_sensitive_disclosure: payload.allow_sensitive_disclosure ?? false,
+      confirm_sensitive_share: payload.confirm_sensitive_share ?? false,
+    };
+    return jsonReq<PublishPvsResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(
+        patientId
+      )}/conversations/${encodeURIComponent(conversationId)}/publish-pvs`,
+      {
+        method: "POST",
+        headers: staffHeaders(resolved.jwt, resolved.facilityId, {
+          "Content-Type": "application/json",
+        }),
+        body: JSON.stringify(sanitized),
       }
     );
   },

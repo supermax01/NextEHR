@@ -48,6 +48,7 @@ import {
   type V10ActorContext,
 } from "../components/ClinicalSuiteV10";
 import { SafetySimulator } from "../components/SafetySimulator";
+import { ClinicianConversationStudio } from "../components/ConversationStudio";
 import {
   AmbientExtraction,
   AssistantTurn,
@@ -119,6 +120,7 @@ type CanvasView =
   | "inbasket"
   | "cohort"
   | "overview"
+  | "conversation"
   | "trends"
   | "medications"
   | "notes"
@@ -168,6 +170,12 @@ const VIEW_META: Record<
     eyebrow: "Clinical overview & USCDI intake",
     title: "At a glance",
     Icon: LayoutDashboard,
+  },
+  conversation: {
+    label: "Conversation",
+    eyebrow: "Patient-clinician conversation studio",
+    title: "Conversation, Linked Evidence & Visit Summary",
+    Icon: AudioLines,
   },
   trends: {
     label: "Labs & trends",
@@ -225,6 +233,7 @@ const VIEW_CHORD_HINTS: Partial<Record<CanvasView, string>> = {
   inbasket: "G then I",
   cohort: "G then R",
   overview: "G then O",
+  conversation: "G then V",
   trends: "G then T",
   medications: "G then M",
   notes: "G then N",
@@ -239,6 +248,7 @@ const CHORD_KEY_TO_VIEW: Record<string, CanvasView | undefined> = {
   i: "inbasket",
   r: "cohort",
   o: "overview",
+  v: "conversation",
   t: "trends",
   m: "medications",
   n: "notes",
@@ -433,6 +443,7 @@ function requiredPermissionForView(v: CanvasView): Permission | null {
     case "worklist":
     case "inbasket":
     case "overview":
+    case "conversation":
     case "trends":
     case "medications":
     case "notes":
@@ -732,6 +743,7 @@ export function ClinicianPage() {
   const chartViewIds: CanvasView[] = useMemo(
     () => [
       "overview",
+      ...(!isShare ? (["conversation"] as CanvasView[]) : []),
       "trends",
       "medications",
       "notes",
@@ -2361,6 +2373,126 @@ export function ClinicianPage() {
     }
   }
 
+  async function handleStageConversationOrder(
+    order: PendedDraftOrderKind,
+    sourceReadsetSha256?: string
+  ): Promise<void> {
+    if (readOnlyMode || !clinicianJwt) {
+      throw new Error("Live clinician session required to stage orders.");
+    }
+    const targetPid = patientId;
+    setChartErr(null);
+    try {
+      const activeEncId = chart?.encounters[0]?.id;
+      const prop = await api.createProposal(
+        targetPid,
+        {
+          ...order,
+          kind: "pended_draft_order",
+          fhir_status: order.fhir_status || "draft",
+          transmitted_to_pharmacy: false,
+        },
+        clinicianJwt,
+        activeEncId,
+        activeFacilityId
+      );
+      if (targetPid === patientIdRef.current) {
+        setProposals((prev) => mergeProposals([prop], prev));
+        setPaneTab("orders");
+        setOrdersFilter("pending");
+        const readsetTag = sourceReadsetSha256
+          ? ` · readset ${sourceReadsetSha256.slice(0, 8)}`
+          : "";
+        showWriteBanner(
+          `Staged from Conversation Studio to Orders safety gate · ${order.medication_name}${readsetTag}`
+        );
+        if (
+          !chart ||
+          prop.base_safety_readset_sha256 !== chart.safety_readset_sha256 ||
+          (sourceReadsetSha256 && sourceReadsetSha256 !== prop.base_safety_readset_sha256)
+        ) {
+          loadChart(
+            targetPid,
+            activeShareSession,
+            activeAsOf,
+            clinicianJwt,
+            undefined,
+            activeFacilityId
+          ).catch(() => null);
+        }
+      }
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+      }
+      throw err;
+    }
+  }
+
+  async function handleStageConversationNote(
+    note: { title: string; note_text: string; assessment_summary: string },
+    sourceReadsetSha256?: string
+  ): Promise<void> {
+    if (readOnlyMode || !clinicianJwt) {
+      throw new Error("Live clinician session required to stage encounter notes.");
+    }
+    const targetPid = patientId;
+    setChartErr(null);
+    try {
+      const unnotedEnc = chart?.encounters.find(
+        (e) => !chart.documents.some((d) => d.encounter_id === e.id)
+      );
+      const activeEncId = unnotedEnc?.id ?? chart?.encounters[0]?.id;
+      const prop = await api.createProposal(
+        targetPid,
+        {
+          kind: "draft_note",
+          title: note.title,
+          note_text: note.note_text,
+          assessment_summary: note.assessment_summary,
+        },
+        clinicianJwt,
+        activeEncId,
+        activeFacilityId
+      );
+      if (targetPid === patientIdRef.current) {
+        setProposals((prev) => mergeProposals([prop], prev));
+        setPaneTab("orders");
+        setOrdersFilter("pending");
+        refreshCareGapsQuietly(targetPid);
+        const readsetTag = sourceReadsetSha256
+          ? ` · readset ${sourceReadsetSha256.slice(0, 8)}`
+          : "";
+        showWriteBanner(`Linked-evidence SOAP draft staged in Orders for signature${readsetTag}`);
+        if (
+          !chart ||
+          prop.base_safety_readset_sha256 !== chart.safety_readset_sha256 ||
+          (sourceReadsetSha256 && sourceReadsetSha256 !== prop.base_safety_readset_sha256)
+        ) {
+          loadChart(
+            targetPid,
+            activeShareSession,
+            activeAsOf,
+            clinicianJwt,
+            undefined,
+            activeFacilityId
+          ).catch(() => null);
+        }
+      }
+      if (worklist !== null || view === "worklist") {
+        refreshWorklist();
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+      }
+      throw err;
+    }
+  }
+
   function goLive() {
     setAsOfInput("");
     setActiveAsOf(undefined);
@@ -2635,8 +2767,8 @@ export function ClinicianPage() {
             id: "act-ambient",
             group: "Actions",
             label: "Ambient note & read-back",
-            keywords: "transcript ambient voice soap",
-            run: () => setShowAmbient(true),
+            keywords: "transcript ambient voice soap conversation studio visit summary",
+            run: () => setView("conversation"),
           }
         );
       } else if (replayMode) {
@@ -3408,9 +3540,9 @@ export function ClinicianPage() {
                 type="button"
                 className="ws-action"
                 disabled={replayMode || !canViewClinicalChart}
-                title="Ambient note & read-back"
+                title="Ambient note & read-back (Conversation Studio)"
                 aria-label="Ambient note & read-back"
-                onClick={() => setShowAmbient(true)}
+                onClick={() => setView("conversation")}
               >
                 <AudioLines size={15} aria-hidden="true" />
                 <span className="ws-nav-label">Ambient note &amp; read-back</span>
@@ -3559,6 +3691,7 @@ export function ClinicianPage() {
               activeView === "worklist" ||
               activeView === "inbasket" ||
               activeView === "cohort" ||
+              activeView === "conversation" ||
               activeView === "billing" ||
               activeView === "notes" ||
               activeView === "orders_cpoe" ||
@@ -3795,6 +3928,32 @@ export function ClinicianPage() {
               <>
                 {activeView === "billing" && !isShare && actor && (
                   <SuperbillAndX12View actor={actor} patientId={patientId} chart={chart} />
+                )}
+
+                {activeView === "conversation" && (
+                  <ClinicianConversationStudio
+                    patientId={patientId}
+                    patientName={
+                      chart.safety_banner.patient_name ||
+                      patients.find((p) => p.patient_id === patientId)?.display_name ||
+                      patientId
+                    }
+                    facilityId={activeFacilityId}
+                    clinicianJwt={isShare ? undefined : clinicianJwt}
+                    clinicianId={
+                      loginId || demoInfo?.clinicians[0]?.clinician_id || "clinician-demo-1"
+                    }
+                    readOnly={isShare}
+                    replayMode={replayMode}
+                    canSignNote={hasPerm("sign_encounter_note")}
+                    canPrescribe={hasPerm("prescribe_meds") || hasPerm("place_orders")}
+                    onCiteSelect={(ref) => {
+                      void inspectProvenance(ref);
+                      setPaneTab("evidence");
+                    }}
+                    onStageOrder={handleStageConversationOrder}
+                    onStageNote={handleStageConversationNote}
+                  />
                 )}
 
                 {activeView === "overview" && (
@@ -4587,10 +4746,10 @@ export function ClinicianPage() {
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={replayMode}
+                  disabled={replayMode || !canViewClinicalChart}
                   onClick={() => {
                     setShowDevDrawer(false);
-                    setShowAmbient(true);
+                    setView("conversation");
                   }}
                 >
                   <AudioLines size={14} /> Ambient note &amp; read-back

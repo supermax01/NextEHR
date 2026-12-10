@@ -11,6 +11,7 @@ use nextehr_core::compiler::{CompiledChart, compile_chart, compute_safety_readse
 use nextehr_core::consent::{
     ActorRole, ConsentGrant, PolicyMode, authorize_snapshot, infer_effective_sensitivities,
 };
+use nextehr_core::conversation::{EncounterConversationRecord, PatientVisitAgenda};
 use nextehr_core::ehr_v10::{
     ADMIN_SHRED_REASON_CODES, AMENDMENT_GENESIS_HASH, AMENDMENT_HMAC_DOMAIN, AMENDMENT_STATUSES,
     APPOINTMENT_MAX_DURATION_MINUTES, APPOINTMENT_MIN_DURATION_MINUTES, AppointmentRecord,
@@ -1294,6 +1295,30 @@ CREATE INDEX IF NOT EXISTS idx_superbills_patient
     ON superbills (patient_id, created_at, superbill_id);
 ";
 
+const SQLITE_MIGRATION_V004_CONVERSATION_STUDIO: &str = "
+CREATE TABLE IF NOT EXISTS patient_visit_agendas (
+    patient_id TEXT PRIMARY KEY,
+    facility_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    encrypted_payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS encounter_conversations (
+    conversation_id TEXT PRIMARY KEY,
+    patient_id TEXT NOT NULL,
+    facility_id TEXT NOT NULL,
+    clinician_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    pvs_published INTEGER NOT NULL DEFAULT 0,
+    pvs_published_at TEXT,
+    encrypted_payload TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_encounter_conversations_patient_updated
+    ON encounter_conversations (patient_id, updated_at);
+";
+
 pub const SQLITE_MIGRATIONS: &[(&str, &str, &str)] = &[
     (
         "v001_initial_vault",
@@ -1309,6 +1334,11 @@ pub const SQLITE_MIGRATIONS: &[(&str, &str, &str)] = &[
         "v003_v10_standard_ehr",
         "Multi-facility ABAC, derived general-sensitivity search index, scheduling, coverage, immutable HMAC amendments, superbills, and KEK canary",
         SQLITE_MIGRATION_V003_V10_STANDARD_EHR,
+    ),
+    (
+        "v004_conversation_studio",
+        "Encrypted pre-visit patient agendas and live safety-checked encounter conversations with PVS publication metadata",
+        SQLITE_MIGRATION_V004_CONVERSATION_STUDIO,
     ),
 ];
 
@@ -4202,6 +4232,8 @@ pub(crate) mod core_ops {
         "coverages",
         "chart_amendments",
         "superbills",
+        "patient_visit_agendas",
+        "encounter_conversations",
         "patient_facility_links",
         "user_accounts",
         "auth_failures",
@@ -4243,6 +4275,8 @@ pub(crate) mod core_ops {
                     OR EXISTS(SELECT 1 FROM inbasket_items WHERE patient_id = ?1)
                     OR EXISTS(SELECT 1 FROM appointments WHERE patient_id = ?1)
                     OR EXISTS(SELECT 1 FROM coverages WHERE patient_id = ?1)
+                    OR EXISTS(SELECT 1 FROM patient_visit_agendas WHERE patient_id = ?1)
+                    OR EXISTS(SELECT 1 FROM encounter_conversations WHERE patient_id = ?1)
                 )",
                 params![patient_id],
                 |r| r.get(0),
@@ -4367,6 +4401,14 @@ pub(crate) mod core_ops {
                 params![patient_id],
             )?;
             tx.execute(
+                "DELETE FROM patient_visit_agendas WHERE patient_id = ?1",
+                params![patient_id],
+            )?;
+            tx.execute(
+                "DELETE FROM encounter_conversations WHERE patient_id = ?1",
+                params![patient_id],
+            )?;
+            tx.execute(
                 "DELETE FROM patient_facility_links WHERE patient_id = ?1",
                 params![patient_id],
             )?;
@@ -4479,6 +4521,8 @@ pub(crate) mod core_ops {
               + (SELECT COUNT(*) FROM coverages WHERE patient_id = ?1)
               + (SELECT COUNT(*) FROM chart_amendments WHERE patient_id = ?1)
               + (SELECT COUNT(*) FROM superbills WHERE patient_id = ?1)
+              + (SELECT COUNT(*) FROM patient_visit_agendas WHERE patient_id = ?1)
+              + (SELECT COUNT(*) FROM encounter_conversations WHERE patient_id = ?1)
               + (SELECT COUNT(*) FROM patient_facility_links WHERE patient_id = ?1)
               + (SELECT COUNT(*) FROM user_accounts WHERE user_id = ?1 AND role = 'patient')
               + (SELECT COUNT(*) FROM auth_failures WHERE target_key LIKE ?2 OR target_key LIKE ?3)
@@ -4500,6 +4544,8 @@ pub(crate) mod core_ops {
               + (SELECT COUNT(*)::BIGINT FROM coverages WHERE patient_id = ?1)
               + (SELECT COUNT(*)::BIGINT FROM chart_amendments WHERE patient_id = ?1)
               + (SELECT COUNT(*)::BIGINT FROM superbills WHERE patient_id = ?1)
+              + (SELECT COUNT(*)::BIGINT FROM patient_visit_agendas WHERE patient_id = ?1)
+              + (SELECT COUNT(*)::BIGINT FROM encounter_conversations WHERE patient_id = ?1)
               + (SELECT COUNT(*)::BIGINT FROM patient_facility_links WHERE patient_id = ?1)
               + (SELECT COUNT(*)::BIGINT FROM user_accounts WHERE user_id = ?1 AND role = 'patient')
               + (SELECT COUNT(*)::BIGINT FROM auth_failures WHERE target_key LIKE ?2 OR target_key LIKE ?3)
@@ -9845,6 +9891,393 @@ pub(crate) mod core_ops {
             X12Error::Validation(m) => StoreError::InvalidInput(m),
         })
     }
+
+    // ========================================================================
+    // Conversation Studio (`v004_conversation_studio`) — Encrypted Agendas & Encounters
+    // ========================================================================
+
+    fn visit_agenda_aad(patient_id: &str, facility_id: &str) -> String {
+        format!(
+            "nextehr:v1:patient_visit_agendas:{}:{}",
+            patient_id, facility_id
+        )
+    }
+
+    fn encounter_conversation_aad(
+        patient_id: &str,
+        conversation_id: &str,
+        facility_id: &str,
+        clinician_id: &str,
+        pvs_published: bool,
+    ) -> String {
+        format!(
+            "nextehr:v1:encounter_conversations:{}:{}:{}:{}:{}",
+            patient_id,
+            conversation_id,
+            facility_id,
+            clinician_id,
+            i64::from(pvs_published)
+        )
+    }
+
+    pub(crate) fn upsert_patient_visit_agenda(
+        store: &dyn SqlStoreCore,
+        agenda: &PatientVisitAgenda,
+        facility_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PatientVisitAgenda, StoreError> {
+        let patient_id = agenda.patient_id.trim();
+        if patient_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "patient_id is required for patient visit agenda".to_string(),
+            ));
+        }
+        reject_nul("agenda.patient_id", patient_id)?;
+        reject_nul("facility_id", facility_id)?;
+
+        with_retry(|| {
+            let kp = current_kp(store)?;
+            let conn = store.open_db_conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.advisory_lock(LockNs::Patient, patient_id)?;
+            assert_patient_active_locked(&tx, patient_id)?;
+
+            let pat_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fhir_resources WHERE patient_id = ?1 AND resource_type = 'Patient')",
+                params![patient_id],
+                |r| r.get(0),
+            )?;
+            if !pat_exists {
+                return Err(DbErr::Store(StoreError::PatientNotFound(
+                    patient_id.to_string(),
+                )));
+            }
+
+            let resolved_facility = if !facility_id.trim().is_empty() {
+                facility_id.trim().to_string()
+            } else {
+                tx.query_row(
+                    "SELECT facility_id FROM patient_facility_links WHERE patient_id = ?1 ORDER BY facility_id ASC LIMIT 1",
+                    params![patient_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| "fac-main".to_string())
+            };
+
+            let dek = fetch_patient_dek(&tx, kp.as_ref(), patient_id)?
+                .ok_or_else(|| DbErr::Store(StoreError::PatientNotFound(patient_id.to_string())))?;
+            let mut saved = agenda.clone();
+            saved.patient_id = patient_id.to_string();
+            if saved.agenda_id.trim().is_empty() {
+                saved.agenda_id = format!("agenda-{}", patient_id);
+            }
+            saved.updated_at = now;
+
+            let aad = visit_agenda_aad(patient_id, &resolved_facility);
+            let plain_s = serde_json::to_string(&saved).map_err(be)?;
+            let enc_s = EnvelopeCipher::encrypt_resource_json(&dek, &aad, &plain_s)
+                .map_err(DbErr::backend)?;
+
+            tx.execute(
+                "INSERT INTO patient_visit_agendas (
+                    patient_id, facility_id, updated_at, encrypted_payload
+                 ) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (patient_id) DO UPDATE SET
+                    facility_id = excluded.facility_id,
+                    updated_at = excluded.updated_at,
+                    encrypted_payload = excluded.encrypted_payload",
+                params![patient_id, resolved_facility, fmt_utc_micros(now), enc_s,],
+            )?;
+
+            tx.commit()?;
+            Ok(saved)
+        })
+    }
+
+    pub(crate) fn get_patient_visit_agenda(
+        store: &dyn SqlStoreCore,
+        patient_id: &str,
+    ) -> Result<Option<PatientVisitAgenda>, StoreError> {
+        if is_patient_shredded(store, patient_id)? {
+            return Err(StoreError::VaultShredded(patient_id.to_string()));
+        }
+        let kp = current_kp(store)?;
+        let conn = store.open_db_conn()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT facility_id, encrypted_payload
+                 FROM patient_visit_agendas
+                 WHERE patient_id = ?1",
+                params![patient_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(be)?;
+        let Some((fac_id, enc_s)) = row else {
+            return Ok(None);
+        };
+        let dek = fetch_patient_dek(&conn, kp.as_ref(), patient_id)
+            .map_err(be)?
+            .ok_or_else(|| {
+                StoreError::Backend("Missing patient DEK for patient_visit_agendas".into())
+            })?;
+        let aad = visit_agenda_aad(patient_id, &fac_id);
+        let plain_s = EnvelopeCipher::decrypt_resource_json(&dek, &aad, &enc_s)
+            .map_err(StoreError::Backend)?;
+        let agenda: PatientVisitAgenda = serde_json::from_str(&plain_s).map_err(be)?;
+        Ok(Some(agenda))
+    }
+
+    pub(crate) fn save_encounter_conversation(
+        store: &dyn SqlStoreCore,
+        record: &EncounterConversationRecord,
+        now: DateTime<Utc>,
+    ) -> Result<EncounterConversationRecord, StoreError> {
+        let patient_id = record.patient_id.trim();
+        let conversation_id = record.conversation_id.trim();
+        let clinician_id = record.clinician_id.trim();
+        if patient_id.is_empty() || conversation_id.is_empty() || clinician_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "patient_id, conversation_id, and clinician_id are required".to_string(),
+            ));
+        }
+        reject_nul("record.patient_id", patient_id)?;
+        reject_nul("record.conversation_id", conversation_id)?;
+        reject_nul("record.clinician_id", clinician_id)?;
+        reject_nul("record.facility_id", &record.facility_id)?;
+
+        with_retry(|| {
+            let kp = current_kp(store)?;
+            let conn = store.open_db_conn()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.advisory_lock(LockNs::Patient, patient_id)?;
+            assert_patient_active_locked(&tx, patient_id)?;
+
+            let pat_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fhir_resources WHERE patient_id = ?1 AND resource_type = 'Patient')",
+                params![patient_id],
+                |r| r.get(0),
+            )?;
+            if !pat_exists {
+                return Err(DbErr::Store(StoreError::PatientNotFound(
+                    patient_id.to_string(),
+                )));
+            }
+
+            if let Some(existing_pid) = tx
+                .query_row(
+                    "SELECT patient_id FROM encounter_conversations WHERE conversation_id = ?1",
+                    params![conversation_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                && existing_pid != patient_id
+            {
+                return Err(DbErr::Store(StoreError::InvalidInput(
+                    "conversation_id already belongs to another patient".to_string(),
+                )));
+            }
+
+            let resolved_facility = if !record.facility_id.trim().is_empty() {
+                record.facility_id.trim().to_string()
+            } else {
+                tx.query_row(
+                    "SELECT facility_id FROM patient_facility_links WHERE patient_id = ?1 ORDER BY facility_id ASC LIMIT 1",
+                    params![patient_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| "fac-main".to_string())
+            };
+
+            let dek = fetch_patient_dek(&tx, kp.as_ref(), patient_id)?
+                .ok_or_else(|| DbErr::Store(StoreError::PatientNotFound(patient_id.to_string())))?;
+            let mut saved = record.clone();
+            saved.patient_id = patient_id.to_string();
+            saved.conversation_id = conversation_id.to_string();
+            saved.clinician_id = clinician_id.to_string();
+            saved.facility_id = resolved_facility;
+            saved.updated_at = now;
+
+            let pvs_pub_i64 = i64::from(saved.pvs_published);
+            let pvs_published_at: Option<String> = if saved.pvs_published {
+                saved
+                    .pvs
+                    .as_ref()
+                    .and_then(|p| p.published_at)
+                    .map(fmt_utc_micros)
+                    .or_else(|| Some(fmt_utc_micros(now)))
+            } else {
+                None
+            };
+
+            let aad = encounter_conversation_aad(
+                &saved.patient_id,
+                &saved.conversation_id,
+                &saved.facility_id,
+                &saved.clinician_id,
+                saved.pvs_published,
+            );
+            let plain_s = serde_json::to_string(&saved).map_err(be)?;
+            let enc_s = EnvelopeCipher::encrypt_resource_json(&dek, &aad, &plain_s)
+                .map_err(DbErr::backend)?;
+
+            tx.execute(
+                "INSERT INTO encounter_conversations (
+                    conversation_id, patient_id, facility_id, clinician_id,
+                    created_at, updated_at, pvs_published, pvs_published_at, encrypted_payload
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (conversation_id) DO UPDATE SET
+                    facility_id = excluded.facility_id,
+                    clinician_id = excluded.clinician_id,
+                    updated_at = excluded.updated_at,
+                    pvs_published = excluded.pvs_published,
+                    pvs_published_at = excluded.pvs_published_at,
+                    encrypted_payload = excluded.encrypted_payload",
+                params![
+                    saved.conversation_id,
+                    saved.patient_id,
+                    saved.facility_id,
+                    saved.clinician_id,
+                    fmt_utc_micros(saved.created_at),
+                    fmt_utc_micros(saved.updated_at),
+                    pvs_pub_i64,
+                    pvs_published_at,
+                    enc_s,
+                ],
+            )?;
+
+            tx.commit()?;
+            Ok(saved)
+        })
+    }
+
+    pub(crate) fn list_encounter_conversations(
+        store: &dyn SqlStoreCore,
+        patient_id: &str,
+    ) -> Result<Vec<EncounterConversationRecord>, StoreError> {
+        if is_patient_shredded(store, patient_id)? {
+            return Err(StoreError::VaultShredded(patient_id.to_string()));
+        }
+        let kp = current_kp(store)?;
+        let conn = store.open_db_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT conversation_id, facility_id, clinician_id, pvs_published, encrypted_payload
+                 FROM encounter_conversations
+                 WHERE patient_id = ?1
+                 ORDER BY updated_at DESC, conversation_id DESC",
+            )
+            .map_err(be)?;
+        let rows = stmt
+            .query_map(params![patient_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(be)?;
+
+        let mut raw_rows = Vec::new();
+        for row in rows {
+            raw_rows.push(row.map_err(be)?);
+        }
+        if raw_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let dek = fetch_patient_dek(&conn, kp.as_ref(), patient_id)
+            .map_err(be)?
+            .ok_or_else(|| {
+                StoreError::Backend("Missing patient DEK for encounter_conversations".into())
+            })?;
+
+        let mut records = Vec::with_capacity(raw_rows.len());
+        for (conv_id, fac_id, clin_id, pvs_pub, enc_s) in raw_rows {
+            let aad = encounter_conversation_aad(patient_id, &conv_id, &fac_id, &clin_id, pvs_pub);
+            let plain_s = EnvelopeCipher::decrypt_resource_json(&dek, &aad, &enc_s)
+                .map_err(StoreError::Backend)?;
+            let rec: EncounterConversationRecord = serde_json::from_str(&plain_s).map_err(be)?;
+            records.push(rec);
+        }
+
+        records.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.conversation_id.cmp(&a.conversation_id))
+        });
+        Ok(records)
+    }
+
+    pub(crate) fn get_encounter_conversation(
+        store: &dyn SqlStoreCore,
+        patient_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<EncounterConversationRecord>, StoreError> {
+        if is_patient_shredded(store, patient_id)? {
+            return Err(StoreError::VaultShredded(patient_id.to_string()));
+        }
+        let kp = current_kp(store)?;
+        let conn = store.open_db_conn()?;
+        let row: Option<(String, String, bool, String)> = conn
+            .query_row(
+                "SELECT facility_id, clinician_id, pvs_published, encrypted_payload
+                 FROM encounter_conversations
+                 WHERE patient_id = ?1 AND conversation_id = ?2",
+                params![patient_id, conversation_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(be)?;
+        let Some((fac_id, clin_id, pvs_pub, enc_s)) = row else {
+            return Ok(None);
+        };
+        let dek = fetch_patient_dek(&conn, kp.as_ref(), patient_id)
+            .map_err(be)?
+            .ok_or_else(|| {
+                StoreError::Backend("Missing patient DEK for encounter_conversations".into())
+            })?;
+        let aad =
+            encounter_conversation_aad(patient_id, conversation_id, &fac_id, &clin_id, pvs_pub);
+        let plain_s = EnvelopeCipher::decrypt_resource_json(&dek, &aad, &enc_s)
+            .map_err(StoreError::Backend)?;
+        let rec: EncounterConversationRecord = serde_json::from_str(&plain_s).map_err(be)?;
+        Ok(Some(rec))
+    }
+}
+
+/// Dual-engine storage contract for Conversation Studio (`v004_conversation_studio`)
+/// implemented on both `SqliteBackend`, `PostgresFhirStore`, and `EhrStore`.
+pub trait FhirConversationStore: Send + Sync {
+    fn upsert_patient_visit_agenda(
+        &self,
+        agenda: &PatientVisitAgenda,
+        facility_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PatientVisitAgenda, StoreError>;
+    fn get_patient_visit_agenda(
+        &self,
+        patient_id: &str,
+    ) -> Result<Option<PatientVisitAgenda>, StoreError>;
+    fn save_encounter_conversation(
+        &self,
+        record: &EncounterConversationRecord,
+        now: DateTime<Utc>,
+    ) -> Result<EncounterConversationRecord, StoreError>;
+    fn list_encounter_conversations(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<EncounterConversationRecord>, StoreError>;
+    fn get_encounter_conversation(
+        &self,
+        patient_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<EncounterConversationRecord>, StoreError>;
 }
 
 // ============================================================================
@@ -10889,6 +11322,185 @@ impl VaultStore for SqliteBackend {
     }
 }
 
+impl SqliteBackend {
+    pub fn upsert_patient_visit_agenda(
+        &self,
+        agenda: &PatientVisitAgenda,
+        facility_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PatientVisitAgenda, StoreError> {
+        core_ops::upsert_patient_visit_agenda(self, agenda, facility_id, now)
+    }
+
+    pub fn get_patient_visit_agenda(
+        &self,
+        patient_id: &str,
+    ) -> Result<Option<PatientVisitAgenda>, StoreError> {
+        core_ops::get_patient_visit_agenda(self, patient_id)
+    }
+
+    pub fn save_encounter_conversation(
+        &self,
+        record: &EncounterConversationRecord,
+        now: DateTime<Utc>,
+    ) -> Result<EncounterConversationRecord, StoreError> {
+        core_ops::save_encounter_conversation(self, record, now)
+    }
+
+    pub fn list_encounter_conversations(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<EncounterConversationRecord>, StoreError> {
+        core_ops::list_encounter_conversations(self, patient_id)
+    }
+
+    pub fn get_encounter_conversation(
+        &self,
+        patient_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<EncounterConversationRecord>, StoreError> {
+        core_ops::get_encounter_conversation(self, patient_id, conversation_id)
+    }
+}
+
+impl FhirConversationStore for SqliteBackend {
+    fn upsert_patient_visit_agenda(
+        &self,
+        agenda: &PatientVisitAgenda,
+        facility_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PatientVisitAgenda, StoreError> {
+        core_ops::upsert_patient_visit_agenda(self, agenda, facility_id, now)
+    }
+
+    fn get_patient_visit_agenda(
+        &self,
+        patient_id: &str,
+    ) -> Result<Option<PatientVisitAgenda>, StoreError> {
+        core_ops::get_patient_visit_agenda(self, patient_id)
+    }
+
+    fn save_encounter_conversation(
+        &self,
+        record: &EncounterConversationRecord,
+        now: DateTime<Utc>,
+    ) -> Result<EncounterConversationRecord, StoreError> {
+        core_ops::save_encounter_conversation(self, record, now)
+    }
+
+    fn list_encounter_conversations(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<EncounterConversationRecord>, StoreError> {
+        core_ops::list_encounter_conversations(self, patient_id)
+    }
+
+    fn get_encounter_conversation(
+        &self,
+        patient_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<EncounterConversationRecord>, StoreError> {
+        core_ops::get_encounter_conversation(self, patient_id, conversation_id)
+    }
+}
+
+impl EhrStore {
+    pub fn upsert_patient_visit_agenda(
+        &self,
+        agenda: &PatientVisitAgenda,
+        facility_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PatientVisitAgenda, StoreError> {
+        match self {
+            EhrStore::Sqlite(s) => s.upsert_patient_visit_agenda(agenda, facility_id, now),
+            EhrStore::Postgres(p) => p.upsert_patient_visit_agenda(agenda, facility_id, now),
+        }
+    }
+
+    pub fn get_patient_visit_agenda(
+        &self,
+        patient_id: &str,
+    ) -> Result<Option<PatientVisitAgenda>, StoreError> {
+        match self {
+            EhrStore::Sqlite(s) => s.get_patient_visit_agenda(patient_id),
+            EhrStore::Postgres(p) => p.get_patient_visit_agenda(patient_id),
+        }
+    }
+
+    pub fn save_encounter_conversation(
+        &self,
+        record: &EncounterConversationRecord,
+        now: DateTime<Utc>,
+    ) -> Result<EncounterConversationRecord, StoreError> {
+        match self {
+            EhrStore::Sqlite(s) => s.save_encounter_conversation(record, now),
+            EhrStore::Postgres(p) => p.save_encounter_conversation(record, now),
+        }
+    }
+
+    pub fn list_encounter_conversations(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<EncounterConversationRecord>, StoreError> {
+        match self {
+            EhrStore::Sqlite(s) => s.list_encounter_conversations(patient_id),
+            EhrStore::Postgres(p) => p.list_encounter_conversations(patient_id),
+        }
+    }
+
+    pub fn get_encounter_conversation(
+        &self,
+        patient_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<EncounterConversationRecord>, StoreError> {
+        match self {
+            EhrStore::Sqlite(s) => s.get_encounter_conversation(patient_id, conversation_id),
+            EhrStore::Postgres(p) => p.get_encounter_conversation(patient_id, conversation_id),
+        }
+    }
+}
+
+impl FhirConversationStore for EhrStore {
+    fn upsert_patient_visit_agenda(
+        &self,
+        agenda: &PatientVisitAgenda,
+        facility_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PatientVisitAgenda, StoreError> {
+        EhrStore::upsert_patient_visit_agenda(self, agenda, facility_id, now)
+    }
+
+    fn get_patient_visit_agenda(
+        &self,
+        patient_id: &str,
+    ) -> Result<Option<PatientVisitAgenda>, StoreError> {
+        EhrStore::get_patient_visit_agenda(self, patient_id)
+    }
+
+    fn save_encounter_conversation(
+        &self,
+        record: &EncounterConversationRecord,
+        now: DateTime<Utc>,
+    ) -> Result<EncounterConversationRecord, StoreError> {
+        EhrStore::save_encounter_conversation(self, record, now)
+    }
+
+    fn list_encounter_conversations(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<EncounterConversationRecord>, StoreError> {
+        EhrStore::list_encounter_conversations(self, patient_id)
+    }
+
+    fn get_encounter_conversation(
+        &self,
+        patient_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<EncounterConversationRecord>, StoreError> {
+        EhrStore::get_encounter_conversation(self, patient_id, conversation_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10905,7 +11517,7 @@ mod tests {
 
         let status = store.get_db_engine_status().unwrap();
         assert_eq!(status.engine, "sqlite");
-        assert_eq!(status.migrations.len(), 3);
+        assert_eq!(status.migrations.len(), 4);
         assert_eq!(status.active_kek_id, "local-kek-v1");
 
         // 2. Register Elena Morales with coverage, smoking status & portal PIN; verify zero plaintext!

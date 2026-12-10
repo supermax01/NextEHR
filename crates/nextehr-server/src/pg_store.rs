@@ -8,8 +8,8 @@
 use crate::crypto::KeyProvider;
 use crate::store::db::{DbConn, DbErr, LockNs, Row, SqlKind, SqlValue, to_pg_placeholders};
 use crate::store::{
-    AuditEventRecord, AuditHeadAnchor, AuthenticatedAccount, InBasketItem, InBasketStatus,
-    MedicationLifecycleError, MedicationStatusUpdateOutcome, PatientListEntry,
+    AuditEventRecord, AuditHeadAnchor, AuthenticatedAccount, FhirConversationStore, InBasketItem,
+    InBasketStatus, MedicationLifecycleError, MedicationStatusUpdateOutcome, PatientListEntry,
     PilotDashboardSummary, PilotFeedbackRecord, PkceAuthCodeRecord, ShareLinkRecord, ShareSession,
     SmartLaunchStateRecord, SqlStoreCore, StepUpChallengeRecord, core_ops,
 };
@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use nextehr_core::compiler::CompiledChart;
 use nextehr_core::consent::ConsentGrant;
+use nextehr_core::conversation::{EncounterConversationRecord, PatientVisitAgenda};
 use nextehr_core::ehr_v10::{
     AppointmentRecord, AppointmentStatus, ChartAmendmentView, CohortQueryRequest,
     CohortQueryResponse, CompiledDemographicsExt, CoverageRecord, CreateAppointmentRequest,
@@ -466,6 +467,30 @@ DELETE FROM user_accounts
    AND user_id IN (SELECT patient_id FROM patient_keys WHERE shredded_at IS NOT NULL);
 "#;
 
+pub const PG_MIGRATION_V004_CONVERSATION_STUDIO: &str = r#"
+CREATE TABLE IF NOT EXISTS patient_visit_agendas (
+    patient_id TEXT COLLATE "C" PRIMARY KEY,
+    facility_id TEXT COLLATE "C" NOT NULL,
+    updated_at TEXT COLLATE "C" NOT NULL,
+    encrypted_payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS encounter_conversations (
+    conversation_id TEXT COLLATE "C" PRIMARY KEY,
+    patient_id TEXT COLLATE "C" NOT NULL,
+    facility_id TEXT COLLATE "C" NOT NULL,
+    clinician_id TEXT COLLATE "C" NOT NULL,
+    created_at TEXT COLLATE "C" NOT NULL,
+    updated_at TEXT COLLATE "C" NOT NULL,
+    pvs_published BIGINT NOT NULL DEFAULT 0,
+    pvs_published_at TEXT COLLATE "C",
+    encrypted_payload TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_encounter_conversations_patient_updated
+    ON encounter_conversations (patient_id, updated_at);
+"#;
+
 pub const PG_MIGRATIONS: &[(&str, &str, &str)] = &[
     (
         "v001_initial_vault",
@@ -481,6 +506,11 @@ pub const PG_MIGRATIONS: &[(&str, &str, &str)] = &[
         "v003_v10_standard_ehr",
         "Multi-facility ABAC, derived general-sensitivity search index, scheduling, coverage, immutable HMAC amendments, superbills, and KEK canary",
         PG_MIGRATION_V003_V10_STANDARD_EHR,
+    ),
+    (
+        "v004_conversation_studio",
+        "Encrypted pre-visit patient agendas and live safety-checked encounter conversations with PVS publication metadata",
+        PG_MIGRATION_V004_CONVERSATION_STUDIO,
     ),
 ];
 
@@ -2431,6 +2461,88 @@ impl VaultStore for PostgresFhirStore {
     }
 }
 
+impl PostgresFhirStore {
+    pub fn upsert_patient_visit_agenda(
+        &self,
+        agenda: &PatientVisitAgenda,
+        facility_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PatientVisitAgenda, StoreError> {
+        core_ops::upsert_patient_visit_agenda(self, agenda, facility_id, now)
+    }
+
+    pub fn get_patient_visit_agenda(
+        &self,
+        patient_id: &str,
+    ) -> Result<Option<PatientVisitAgenda>, StoreError> {
+        core_ops::get_patient_visit_agenda(self, patient_id)
+    }
+
+    pub fn save_encounter_conversation(
+        &self,
+        record: &EncounterConversationRecord,
+        now: DateTime<Utc>,
+    ) -> Result<EncounterConversationRecord, StoreError> {
+        core_ops::save_encounter_conversation(self, record, now)
+    }
+
+    pub fn list_encounter_conversations(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<EncounterConversationRecord>, StoreError> {
+        core_ops::list_encounter_conversations(self, patient_id)
+    }
+
+    pub fn get_encounter_conversation(
+        &self,
+        patient_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<EncounterConversationRecord>, StoreError> {
+        core_ops::get_encounter_conversation(self, patient_id, conversation_id)
+    }
+}
+
+impl FhirConversationStore for PostgresFhirStore {
+    fn upsert_patient_visit_agenda(
+        &self,
+        agenda: &PatientVisitAgenda,
+        facility_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PatientVisitAgenda, StoreError> {
+        core_ops::upsert_patient_visit_agenda(self, agenda, facility_id, now)
+    }
+
+    fn get_patient_visit_agenda(
+        &self,
+        patient_id: &str,
+    ) -> Result<Option<PatientVisitAgenda>, StoreError> {
+        core_ops::get_patient_visit_agenda(self, patient_id)
+    }
+
+    fn save_encounter_conversation(
+        &self,
+        record: &EncounterConversationRecord,
+        now: DateTime<Utc>,
+    ) -> Result<EncounterConversationRecord, StoreError> {
+        core_ops::save_encounter_conversation(self, record, now)
+    }
+
+    fn list_encounter_conversations(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<EncounterConversationRecord>, StoreError> {
+        core_ops::list_encounter_conversations(self, patient_id)
+    }
+
+    fn get_encounter_conversation(
+        &self,
+        patient_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<EncounterConversationRecord>, StoreError> {
+        core_ops::get_encounter_conversation(self, patient_id, conversation_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2587,8 +2699,8 @@ mod tests {
             .map_err(|e| format!("get_db_engine_status: {}", e))?;
         ensure_ok(status.engine == "postgres", "expected postgres engine")?;
         ensure_ok(
-            status.migrations.len() == 3,
-            "expected 3 applied migrations",
+            status.migrations.len() == 4,
+            "expected 4 applied migrations",
         )?;
 
         // Seed Gate 1-16 synthetic patients + v1.0 demo fixtures idempotently

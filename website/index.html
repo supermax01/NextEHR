@@ -1,644 +1,750 @@
 <!doctype html>
-<html lang="en" data-type="software" data-radius="soft" data-ground="sand" data-buttons="tonal" data-motion>
+<html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>NextEHR: Open-source EHR and Rust clinical safety kernel</title>
-<meta name="description" content="Apache-2.0 research prototype: a React 19 clinical workspace on a deterministic Rust safety kernel, tested on synthetic data across SQLite and PostgreSQL 16.">
-<meta property="og:type" content="website">
-<meta property="og:title" content="NextEHR: Open-source EHR and Rust clinical safety kernel">
-<meta property="og:description" content="Apache-2.0 research prototype: a React 19 clinical workspace on a deterministic Rust safety kernel, tested on synthetic data across SQLite and PostgreSQL 16.">
-<meta property="og:image" content="assets/og.png">
-<meta name="twitter:card" content="summary_large_image">
-<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
-<meta name="theme-color" content="#f8f5ef">
-<meta name="site-kind" content="software">
-<meta name="page-type" content="software">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400..500&display=swap">
-<link rel="stylesheet" href="assets/system.css">
-<link rel="stylesheet" href="assets/ui/cards.css">
-<link rel="stylesheet" href="assets/motion/motion.css">
-<link rel="stylesheet" href="assets/backgrounds/backgrounds.css">
-<link rel="stylesheet" href="assets/layout/layout.css">
-<link rel="stylesheet" href="assets/icons/icon.css">
-<style>
-:root {
-  --p-bg: #f8f5ef; --p-surface: #ede7dc; --p-ink: #1f1b18; --p-muted: #4d4640;
-  --p-accent: #b8381f; --p-accent-ink: #ffffff; --p-action: #b8381f; --p-action-ink: #ffffff;
-  --p-inv-bg: #1f1b18; --p-inv-surface: #2c2724; --p-inv-ink: #f8f5ef; --p-inv-muted: #9e9a95;
-  --p-inv-accent: #f8f5ef; --p-inv-accent-ink: #1f1b18; --p-inv-action: #f8f5ef; --p-inv-action-ink: #1f1b18;
-  --font-display: "Host Grotesk", system-ui, sans-serif;
-  --font-text: "Host Grotesk", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --display-weight: 500;
-  --display-tracking: -0.035em;
-  --display-tracking-xl: -0.04em;
-}
-</style>
-<link rel="stylesheet" href="assets/ui/base.css">
-<link rel="stylesheet" href="assets/ui/window/fragment.css">
-<link rel="stylesheet" href="assets/ui/terminal-run/fragment.css">
-<link rel="stylesheet" href="assets/ui/checklist/fragment.css">
-<link rel="stylesheet" href="assets/diagrams/diagram.css">
-<link rel="stylesheet" href="assets/moments/marquee-row/moment.css">
-<link rel="stylesheet" href="site.css">
-<script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
-<script src="assets/backgrounds/backgrounds.js"></script>
-<script>document.documentElement.classList.add('mo-js');setTimeout(()=>document.documentElement.classList.add('mo-safe'),2500)</script>
-<link rel="modulepreload" href="assets/moments/moments.js">
-<link rel="modulepreload" href="assets/moments/lib.js">
-<link rel="modulepreload" href="assets/moments/marquee-row/moment.js">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>NextEHR: A health record for the exam room</title>
+  <meta name="description" content="An open-source health record built around the conversation between a patient and a clinician: prepared before the visit, checked for prescription safety in the room, and sent home in plain language.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="NextEHR">
+  <meta property="og:title" content="NextEHR: A health record for the exam room">
+  <meta property="og:description" content="An open-source health record built around the conversation between a patient and a clinician: prepared before the visit, checked for prescription safety in the room, and sent home in plain language.">
+  <meta property="og:image" content="assets/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#FCFBF9">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,300..500;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
 </head>
-<body class="bg-topglow">
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
 
-<header class="nav">
-  <div class="wrap nav__bar">
-    <a class="skip-link" href="#top">Skip to content</a>
-    <a class="nav__logo" href="#top">NextEHR</a>
-    <nav class="nav__links" aria-label="Main">
-      <div class="nav__item">
-        <a class="nav__link" href="#cockpit">Cockpit <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
-        <div class="nav__menu">
-          <div class="wrap grid">
-            <div class="menu-col span-3">
-              <p class="t-label">Clinical Kernel</p>
-              <a href="#cockpit">Safety simulator<span>Four-valued order checks</span></a>
-              <a href="#workspaces">Four workspaces<span>Clinician, vault, and pilot</span></a>
-              <a href="#architecture">Safety checkpoints<span>Snapshot to write gate</span></a>
+  <header class="site-nav" id="top">
+    <div class="container nav-inner">
+      <a class="site-wordmark" href="#top">
+        <span class="wordmark-square" aria-hidden="true"></span>NextEHR
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#story">Story</a>
+        <a href="#conversation">Conversation</a>
+        <a href="#product">Product</a>
+        <a href="#vision">Vision</a>
+        <a href="#roadmap">Roadmap</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn--primary btn--nav" href="https://github.com/supermax01/NextEHR">Get the source</a>
+        <button class="nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="nav-drawer" aria-label="Open navigation menu">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M3 6.5h14M3 13.5h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-drawer" id="nav-drawer" data-nav-drawer hidden>
+      <nav class="nav-drawer-links" aria-label="Mobile">
+        <a href="#story">Story</a>
+        <a href="#conversation">Conversation</a>
+        <a href="#product">Product</a>
+        <a href="#vision">Vision</a>
+        <a href="#roadmap">Roadmap</a>
+        <a class="btn btn--primary nav-drawer-cta" href="https://github.com/supermax01/NextEHR">Get the source</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Screen 1: Hero -->
+    <section class="hero-section" aria-labelledby="hero-heading">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <p class="hero-label">A health record for the exam room</p>
+          <h1 id="hero-heading">The <em>conversation</em> is the chart.</h1>
+          <p class="hero-sub">NextEHR is a health record built around the most important minutes in medicine: a patient and a clinician, talking. It prepares the visit, catches a dangerous prescription before anyone signs it, and sends patients home with a plan they can follow, so the doctor can look up from the screen.</p>
+          <div class="btn-row">
+            <a class="btn btn--primary" href="#conversation">Walk through a visit</a>
+            <a class="btn btn--secondary" href="#roadmap">Read the roadmap</a>
+          </div>
+          <p class="hero-quiet mono-label">OPEN SOURCE · APACHE-2.0 · SHOWN WITH SYNTHETIC PATIENTS</p>
+        </div>
+
+        <div class="hero-stage">
+          <div class="app-frame exam-card" aria-label="Synthetic exam-room transcript preview">
+            <div class="frame-header">
+              <span class="frame-title">Exam room · Maria Elena Garcia</span>
+              <span class="mono-badge">SYNTHETIC PATIENT</span>
             </div>
-            <div class="menu-col span-3">
-              <p class="t-label">Evaluation</p>
-              <a href="#comparison">Design comparison<span>Access and commit models</span></a>
-              <a href="#quickstart">Local quickstart<span>SQLite or PostgreSQL 16</span></a>
-              <a href="#faq">Scope and limits<span>Prototype and Apache-2.0</span></a>
+
+            <div class="frame-status">
+              <span class="status-pill"><span class="status-dot" aria-hidden="true">●</span> Recording · patient consent given</span>
             </div>
-            <a class="menu-card span-3 start-10" href="#quickstart">
-              <div class="panel">
-                <div class="stage stage--fade-br">
-                  <div class="at-corner" style="--ax: 20px; --ay: 18px" data-ui-still>
-                    <div class="ui ui-panel ui-checks" data-ui="checklist" data-ui-still>
-                      <div class="ui-checks__head">
-                        <div class="ui-title">nextehr-eval</div>
-                        <span class="ui-spacer"></span>
-                        <div class="ui-meta" data-checks-count>17 of 17</div>
+
+            <div class="transcript-stack">
+              <div class="utterance" data-hero-turn>
+                <div class="utterance-meta mono-label">
+                  <span class="utterance-time">04:12</span>
+                  <span class="utterance-speaker">MARIA</span>
+                </div>
+                <p class="utterance-text">“The Tylenol isn’t touching it anymore. Is there something stronger I can take?”</p>
+              </div>
+
+              <div class="utterance" data-hero-turn>
+                <div class="utterance-meta mono-label">
+                  <span class="utterance-time">04:19</span>
+                  <span class="utterance-speaker">CLINICIAN</span>
+                </div>
+                <p class="utterance-text">“Let’s try ibuprofen, 400 milligrams, three times a day.”</p>
+              </div>
+
+              <div class="safety-card" data-hero-safety>
+                <p class="safety-kicker mono-label">PAUSE · BEFORE ORDERING</p>
+                <p class="safety-title">Ibuprofen with low kidney function and warfarin</p>
+                <p class="safety-body">High risk of kidney injury and serious bleeding. Maria’s latest eGFR is 28, and she takes warfarin.</p>
+                <div class="chip-row">
+                  <span class="source-chip mono-label">eGFR 28 · LAB RESULT</span>
+                  <span class="source-chip mono-label">WARFARIN · ACTIVE MED</span>
+                  <span class="source-chip mono-label">04:19 · TRANSCRIPT</span>
+                </div>
+                <p class="safety-footer"><em>Nothing has been ordered. The decision is yours.</em></p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 2: The story and the idea -->
+    <section class="site-section" id="story" aria-labelledby="story-heading">
+      <div class="container">
+        <p class="sec-index">01 &ensp;The story · Why medicine needs a new record</p>
+        <h2 class="story-heading" id="story-heading">The screen took the best seat in the exam room.</h2>
+
+        <div class="story-grid">
+          <div class="story-essay">
+            <p>Walk into almost any exam room and notice which way the clinician is facing. Usually it’s toward a screen.</p>
+            <p>The modern medical record was built to bill, audit, and defend, and it does those jobs well. But it turned the visit into data entry. Clinicians type while patients talk. Patients get cut off before they finish their first sentence, then save the question that scares them for the moment a hand reaches the doorknob. They go home and forget most of what they heard.</p>
+            <p>The newest fix is a chatbot laid over the same old database: fluent, confident, and unable to show where a single sentence came from. In medicine, a sentence without a source is a liability.</p>
+            <p>We started NextEHR somewhere else. The most important thing that happens in healthcare is a conversation between two people. So we made that conversation the center of the record: prepared before the visit, protected during it, remembered after it.</p>
+            <p class="essay-sig">— NextEHR</p>
+          </div>
+
+          <aside class="story-figures" aria-label="Published clinical communication studies">
+            <div class="research-figure">
+              <p class="figure-number">11 seconds</p>
+              <p class="figure-desc">When clinicians ask patients what brought them in, they interrupt after a median of 11 seconds.</p>
+              <a class="figure-cite mono-label" href="https://pubmed.ncbi.nlm.nih.gov/30006825/" target="_blank" rel="noopener noreferrer">SINGH OSPINA ET AL. · J GEN INTERN MED · 2019</a>
+            </div>
+
+            <div class="research-figure">
+              <p class="figure-number">40–80%</p>
+              <p class="figure-desc">Of the medical information patients hear is forgotten almost immediately.</p>
+              <a class="figure-cite mono-label" href="https://pmc.ncbi.nlm.nih.gov/articles/PMC539473/" target="_blank" rel="noopener noreferrer">KESSELS · J R SOC MED · 2003</a>
+            </div>
+          </aside>
+        </div>
+
+        <div class="idea-band">
+          <p class="sec-sub-label">The idea</p>
+          <h3 class="idea-heading">Put the conversation at the center of the record.</h3>
+          <div class="idea-grid">
+            <div class="idea-col">
+              <p><strong>Prepare it.</strong> The patient’s own questions arrive before the patient does.</p>
+            </div>
+            <div class="idea-col">
+              <p><strong>Protect it.</strong> Safety checks and privacy rules work in the room, while the visit is happening.</p>
+            </div>
+            <div class="idea-col">
+              <p><strong>Prove it.</strong> Every line of the note points to what was said and what’s in the chart. Only the clinician signs.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 3: The exam-room walkthrough -->
+    <section class="site-section section-white" id="conversation" aria-labelledby="conversation-heading">
+      <div class="container container--wide">
+        <div class="sec-header">
+          <p class="sec-index">02 &ensp;The conversation</p>
+          <h2 id="conversation-heading">Follow one visit, from the night before to the drive home.</h2>
+          <p class="sec-lead">Meet Maria Elena Garcia. Her knee hurts, she takes warfarin, she once had anaphylaxis from penicillin, and her kidney function is low (eGFR 28). Here is what NextEHR does at each step.</p>
+          <p class="mono-label sec-mono-note">SYNTHETIC PATIENT · NOT A REAL PERSON</p>
+        </div>
+
+        <div class="visit-tabs-wrap">
+          <div class="visit-tablist" role="tablist" aria-label="Stages of Maria Elena Garcia's visit">
+            <button class="visit-tab" type="button" role="tab" id="tab-before" aria-selected="true" aria-controls="panel-before" tabindex="0">Before the visit: Patient Agenda</button>
+            <button class="visit-tab" type="button" role="tab" id="tab-during" aria-selected="false" aria-controls="panel-during" tabindex="-1">During the visit: Live Safety &amp; Linked Evidence</button>
+            <button class="visit-tab" type="button" role="tab" id="tab-after" aria-selected="false" aria-controls="panel-after" tabindex="-1">After the visit: Plain-Language Summary &amp; Teach-Back</button>
+          </div>
+        </div>
+
+        <!-- Tab 1: Before the visit -->
+        <div class="walkthrough-panel" id="panel-before" role="tabpanel" aria-labelledby="tab-before">
+          <div class="walkthrough-grid">
+            <div class="walkthrough-copy">
+              <h3>Her questions arrive before she does.</h3>
+              <p>Two days before her appointment, Maria answers two prompts in her own Health Vault: what matters most today, and what changed since last time. Her clinician opens the chart to her words, next to the allergy, medication and lab result that will shape the visit.</p>
+            </div>
+
+            <div class="walkthrough-stage">
+              <div class="app-frame">
+                <div class="frame-header">
+                  <span class="frame-title">Visit Agenda · from Maria’s Health Vault</span>
+                  <span class="mono-badge">SHARED 2 DAYS BEFORE VISIT</span>
+                </div>
+
+                <div class="frame-body">
+                  <div class="agenda-group">
+                    <p class="agenda-prompt">What matters most to me today?</p>
+                    <ul class="agenda-quotes">
+                      <li>“My right knee. It hurts going down stairs, and I’ve had to stop my morning walks.”</li>
+                      <li>“Can I take something stronger than Tylenol?”</li>
+                    </ul>
+                  </div>
+
+                  <div class="agenda-group">
+                    <p class="agenda-prompt">What changed since my last visit?</p>
+                    <ul class="agenda-quotes">
+                      <li>“My knee started swelling about three weeks ago.”</li>
+                    </ul>
+                  </div>
+
+                  <div class="context-strip">
+                    <p class="context-strip-title">Before you walk in</p>
+                    <div class="chip-row">
+                      <span class="source-chip mono-label">ALLERGY · PENICILLIN — ANAPHYLAXIS</span>
+                      <span class="source-chip mono-label">MEDICATION · WARFARIN</span>
+                      <span class="source-chip mono-label">LAB · eGFR 28 mL/min/1.73 m²</span>
+                    </div>
+                  </div>
+
+                  <p class="clinician-note"><em>Maria wants two things from today. Answer both before she leaves.</em></p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: During the visit -->
+        <div class="walkthrough-panel" id="panel-during" role="tabpanel" aria-labelledby="tab-during" hidden>
+          <div class="walkthrough-grid">
+            <div class="walkthrough-copy">
+              <h3>Eyes on the patient. A second check on the prescription.</h3>
+              <p>With Maria’s consent, NextEHR captures the conversation and labels who is speaking, so her clinician can face her instead of a keyboard. When ibuprofen comes up, it flags the danger in the room, before anything is ordered, and drafts a note in which every sentence links to the words it came from.</p>
+            </div>
+
+            <div class="walkthrough-stage">
+              <div class="app-frame during-frame">
+                <div class="frame-header">
+                  <span class="frame-title">Visit in progress</span>
+                  <span class="status-pill"><span class="status-dot" aria-hidden="true">●</span> Recording · consent given at check-in</span>
+                </div>
+
+                <div class="during-grid">
+                  <div class="during-transcript-col">
+                    <div class="utterance utterance--interactive utterance--agenda" data-utterance-id="agenda" tabindex="0">
+                      <div class="utterance-meta mono-label">
+                        <span class="utterance-time">AGENDA</span>
+                        <span class="utterance-speaker">MARIA · PRE-VISIT</span>
                       </div>
-                      <div class="ui-checks__bar"><i data-checks-bar style="--k:1"></i></div>
-                      <ul class="ui-checks__list">
-                        <li class="ui-check is-done"><span class="ui-check__box"><svg viewBox="0 0 16 16"><path d="m4.5 8.2 2.3 2.3 4.7-5"/></svg></span><span class="ui-check__label">SQLite WAL + AES-256-GCM</span></li>
-                        <li class="ui-check is-done"><span class="ui-check__box"><svg viewBox="0 0 16 16"><path d="m4.5 8.2 2.3 2.3 4.7-5"/></svg></span><span class="ui-check__label">PostgreSQL 16 engine parity</span></li>
-                        <li class="ui-check is-done"><span class="ui-check__box"><svg viewBox="0 0 16 16"><path d="m4.5 8.2 2.3 2.3 4.7-5"/></svg></span><span class="ui-check__label">127 safety &amp; consent checks</span></li>
+                      <p class="utterance-text">“My knee started swelling about three weeks ago.”</p>
+                    </div>
+
+                    <div class="utterance utterance--interactive" data-utterance-id="03:51" tabindex="0">
+                      <div class="utterance-meta mono-label">
+                        <span class="utterance-time">03:51</span>
+                        <span class="utterance-speaker">MARIA</span>
+                      </div>
+                      <p class="utterance-text">“It hurts most going down the stairs. I’ve stopped my morning walks.”</p>
+                    </div>
+
+                    <div class="utterance utterance--interactive" data-utterance-id="04:12" tabindex="0">
+                      <div class="utterance-meta mono-label">
+                        <span class="utterance-time">04:12</span>
+                        <span class="utterance-speaker">MARIA</span>
+                      </div>
+                      <p class="utterance-text">“The Tylenol isn’t touching it anymore. Is there something stronger I can take?”</p>
+                    </div>
+
+                    <div class="utterance utterance--interactive" data-utterance-id="04:19" tabindex="0">
+                      <div class="utterance-meta mono-label">
+                        <span class="utterance-time">04:19</span>
+                        <span class="utterance-speaker">CLINICIAN</span>
+                      </div>
+                      <p class="utterance-text">“Let’s try ibuprofen, 400 milligrams, three times a day.”</p>
+                    </div>
+
+                    <div class="safety-card">
+                      <p class="safety-kicker mono-label">PAUSE · BEFORE ORDERING</p>
+                      <p class="safety-title">Ibuprofen with low kidney function and warfarin</p>
+                      <p class="safety-body">High risk of kidney injury and serious bleeding. Maria’s latest eGFR is 28, and she takes warfarin.</p>
+                      <div class="chip-row">
+                        <span class="source-chip mono-label">eGFR 28 · LAB RESULT</span>
+                        <span class="source-chip mono-label">WARFARIN · ACTIVE MED</span>
+                        <span class="source-chip mono-label">04:19 · TRANSCRIPT</span>
+                      </div>
+                      <div class="safety-actions">
+                        <button class="btn btn--secondary btn--sm" type="button" data-toggle-sources aria-expanded="false" aria-controls="during-source-tray">View sources</button>
+                        <button class="btn btn--secondary btn--sm" type="button" data-toggle-reason aria-expanded="false" aria-controls="during-reason-box">Record a reason</button>
+                      </div>
+                      <div class="safety-tray" id="during-source-tray" data-source-tray hidden>
+                        <ul class="tray-list">
+                          <li><span class="mono-label">eGFR 28 · LAB RESULT</span> Basic metabolic panel from Maria’s chart (stage 4 chronic kidney disease).</li>
+                          <li><span class="mono-label">WARFARIN · ACTIVE MED</span> Warfarin sodium 5 mg once daily on active medication list.</li>
+                          <li><span class="mono-label">04:19 · TRANSCRIPT</span> Spoken ibuprofen proposal intercepted before any order is staged.</li>
+                        </ul>
+                      </div>
+                      <div class="safety-tray" id="during-reason-box" data-reason-box hidden>
+                        <p class="tray-rationale">Recorded clinical rationale: Prescribing NSAID avoided; alternative knee therapy discussed</p>
+                      </div>
+                      <p class="safety-footer"><em>Nothing has been ordered. The decision is yours.</em></p>
+                    </div>
+
+                    <div class="utterance utterance--interactive" data-utterance-id="04:41" tabindex="0">
+                      <div class="utterance-meta mono-label">
+                        <span class="utterance-time">04:41</span>
+                        <span class="utterance-speaker">CLINICIAN</span>
+                      </div>
+                      <p class="utterance-text">“Actually, with your kidneys and your warfarin, ibuprofen isn’t safe for you. Let’s talk about other options.”</p>
+                    </div>
+                  </div>
+
+                  <div class="during-side-col">
+                    <div class="subpanel">
+                      <p class="subpanel-title">Checks running for Maria</p>
+                      <ul class="checks-list">
+                        <li><span class="mono-label check-tag">ALLERGY</span> <span>Penicillin (anaphylaxis): watching for amoxicillin and related antibiotics</span></li>
+                        <li><span class="mono-label check-tag">KIDNEY</span> <span>eGFR 28: checking every new medication against it</span></li>
+                        <li><span class="mono-label check-tag">BLOOD THINNER</span> <span>Warfarin: checking bleeding risk and any plan to stop it</span></li>
+                        <li><span class="mono-label check-tag">SYMPTOMS</span> <span>Listening for red flags that need urgent care</span></li>
+                        <li><span class="mono-label check-tag">PRIVACY</span> <span>Substance-use and genetic topics held back from general sharing</span></li>
                       </ul>
+                    </div>
+
+                    <div class="subpanel subpanel--note">
+                      <p class="subpanel-title">Draft note · not signed</p>
+                      <div class="soap-block">
+                        <div class="soap-row">
+                          <span class="soap-key">S:</span>
+                          <div class="soap-claims">
+                            <button type="button" class="note-claim" data-link-utterance="03:51">Right knee pain, worse on stairs; has stopped morning walks. <span class="cite-tag mono-label">[03:51]</span></button>
+                            <button type="button" class="note-claim" data-link-utterance="agenda">Swelling began about 3 weeks ago. <span class="cite-tag mono-label">[AGENDA]</span></button>
+                            <button type="button" class="note-claim" data-link-utterance="04:12">Acetaminophen no longer controls pain. <span class="cite-tag mono-label">[04:12]</span></button>
+                          </div>
+                        </div>
+                        <div class="soap-row">
+                          <span class="soap-key">A/P:</span>
+                          <div class="soap-claims">
+                            <button type="button" class="note-claim" data-link-utterance="04:41">NSAIDs avoided: eGFR 28, on warfarin. <span class="cite-tag mono-label">[04:41 · eGFR LAB · MED LIST]</span></button>
+                          </div>
+                        </div>
+                      </div>
+                      <p class="note-hint"><em>Every sentence links to its source. Click any line to see where it came from.</em></p>
+                      <div class="note-sign-bar">
+                        <button class="btn btn--primary btn--sm" type="button" data-demo-action="sign-note">Sign note</button>
+                        <span class="mono-label">CLINICIAN SIGNATURE REQUIRED</span>
+                      </div>
+                      <p class="demo-feedback" data-demo-feedback aria-live="polite" hidden></p>
                     </div>
                   </div>
                 </div>
               </div>
-              <span class="t-card">17 evaluation suites</span>
-              <span class="t-small muted">127 checks across SQLite and PG16</span>
-            </a>
-          </div>
-        </div>
-      </div>
-      <div class="nav__item"><a class="nav__link" href="#workspaces">Workspaces</a></div>
-      <div class="nav__item"><a class="nav__link" href="#architecture">Architecture</a></div>
-      <div class="nav__item"><a class="nav__link" href="#comparison">Comparison</a></div>
-      <div class="nav__item"><a class="nav__link" href="#faq">Questions</a></div>
-    </nav>
-    <div class="nav__actions">
-      <a class="btn btn--primary" href="#quickstart">Run NextEHR locally</a>
-    </div>
-    <button class="nav__toggle" type="button" aria-expanded="false" aria-label="Menu">
-      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-    </button>
-  </div>
-</header>
-
-<main id="top">
-  <!-- Screen 1: Hero (hero--collage) -->
-  <section class="hero hero--collage" data-enter aria-labelledby="hero-h">
-    <div class="wrap">
-      <div class="hero-text grid hero__grid">
-        <div class="hero__text span-5">
-          <h1 id="hero-h">Open-source EHR for clinical software teams</h1>
-          <p class="hero__lead">NextEHR runs a React 19 clinical workspace on a deterministic Rust safety kernel. It passes 17 evaluation suites and 127 checks across SQLite and PostgreSQL 16.</p>
-          <div class="btn-row">
-            <a class="btn btn--primary" href="#quickstart">Run NextEHR locally<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
-            <a class="btn btn--secondary" href="#cockpit">Inspect the cockpit</a>
-          </div>
-          <p class="hero__proof">Apache-2.0 research prototype v1.0.0 tested on synthetic patient records. Not ONC-certified, not a cleared medical device in any jurisdiction, and not for live clinical care or real PHI.</p>
-        </div>
-        <div class="hero__art span-6 start-7" data-fx="grain-gradient" data-ui-pause-host role="img" aria-label="NextEHR OAuth 2.1 consent segmentation and two-phase order queue window with four-step verification gate">
-          <div class="ly-piece ly-piece--main d-win ui ui-win" aria-hidden="true">
-            <div class="d-win__bar">
-              <span class="d-win__dots"><i></i><i></i><i></i></span>
-              <span>NextEHR · OAuth 2.1 Order Queue</span>
             </div>
-            <div class="d-win__body">
-              <div class="d-side">
-                <span><i></i>Snapshot</span>
-                <span class="is-on"><i></i>Order Queue</span>
-                <span><i></i>OAuth 2.1 MCP</span>
-                <span><i></i>Audit Chain</span>
-                <span class="d-side__label">Facilities</span>
-                <span><i></i>fac-main</span>
-                <span><i></i>fac-north</span>
-              </div>
-              <div class="d-main">
-                <div class="d-main__head">
-                  <h4>Unsigned proposals &amp; MCP grants</h4>
+          </div>
+        </div>
+
+        <!-- Tab 3: After the visit -->
+        <div class="walkthrough-panel" id="panel-after" role="tabpanel" aria-labelledby="tab-after" hidden>
+          <div class="walkthrough-grid">
+            <div class="walkthrough-copy">
+              <h3>A plan she can repeat back.</h3>
+              <p>NextEHR drafts a visit summary at about a 7th-grade reading level that answers her questions and spells out every medication decision. Her clinician reviews it, Maria confirms she understood it, and it goes into her own Health Vault.</p>
+            </div>
+
+            <div class="walkthrough-stage">
+              <div class="app-frame">
+                <div class="frame-header">
+                  <span class="frame-title">Your visit summary</span>
+                  <span class="mono-badge">READING LEVEL · ABOUT 7TH GRADE</span>
                 </div>
-                <div class="d-seg-row">
-                  <span class="d-seg d-seg--withheld">Part 2 withheld</span>
-                  <span class="d-seg d-seg--withheld">PGx withheld</span>
-                  <span class="d-seg">PKCE S256</span>
-                </div>
-                <div class="d-rows">
-                  <div class="d-row">
-                    <div><b>Amoxicillin 500 mg TID</b><small>RxNorm 723 · ALLERGY-CLASS</small></div>
-                    <span class="d-chip d-chip--crit">✕ Block</span>
+
+                <div class="frame-body">
+                  <div class="pvs-section">
+                    <p class="pvs-heading">Your questions, answered</p>
+                    <p class="pvs-qa"><em>Can I take something stronger than Tylenol?</em> Not ibuprofen (Advil, Motrin) or naproxen (Aleve). With your kidneys and your warfarin, they can cause serious bleeding and kidney damage. Keep using Tylenol as directed while we look at other treatments for your knee.</p>
                   </div>
-                  <div class="d-row">
-                    <div><b>Clopidogrel 75 mg</b><small>RxNorm 32968 · QUARANTINED</small></div>
-                    <span class="d-chip d-chip--indet">? Indeterminate</span>
+
+                  <div class="pvs-section">
+                    <p class="pvs-heading">Your medication plan</p>
+                    <div class="med-plan">
+                      <div class="med-row">
+                        <span class="med-action">Start</span>
+                        <span class="med-detail">Nothing new today</span>
+                      </div>
+                      <div class="med-row">
+                        <span class="med-action">Stop</span>
+                        <span class="med-detail">Nothing</span>
+                      </div>
+                      <div class="med-row">
+                        <span class="med-action">Hold</span>
+                        <span class="med-detail">Nothing</span>
+                      </div>
+                      <div class="med-row med-row--avoid">
+                        <span class="med-action med-action--avoid">Avoid</span>
+                        <ul class="med-avoid-list">
+                          <li>Ibuprofen (Advil, Motrin) and naproxen (Aleve): bleeding and kidney harm</li>
+                          <li>Penicillin antibiotics, including amoxicillin: you had a severe allergic reaction</li>
+                        </ul>
+                      </div>
+                      <div class="med-row">
+                        <span class="med-action">Keep</span>
+                        <span class="med-detail">Warfarin, same dose · Tylenol (acetaminophen), as directed</span>
+                      </div>
+                    </div>
                   </div>
-                  <div class="d-row">
-                    <div><b>Ceftriaxone 1000 mg daily</b><small>RxNorm 2193 · CROSS-REACT</small></div>
-                    <span class="d-chip d-chip--warn">! Warn</span>
+
+                  <div class="urgent-care-box">
+                    <p class="urgent-care-title">When to get urgent care</p>
+                    <p class="urgent-care-lead">Call 911 or go to the emergency room if you:</p>
+                    <ul class="urgent-care-list">
+                      <li>have black, tarry or bloody stool</li>
+                      <li>vomit blood or something that looks like coffee grounds</li>
+                      <li>fall and hit your head</li>
+                      <li>have a knee that turns hot, red and very swollen, with a fever</li>
+                    </ul>
                   </div>
-                  <div class="d-row">
-                    <div><b>Amlodipine 5 mg daily</b><small>RxNorm 17767 · DRUG-PASS</small></div>
-                    <span class="d-chip">✓ Pass</span>
+
+                  <div class="teachback-box">
+                    <p class="pvs-heading">Check your understanding: <em>Which pain medicines should you avoid, and why?</em></p>
+                    <p class="teachback-quote">Maria: “No Advil or Aleve. They can make me bleed with my warfarin, and they’re hard on my kidneys.”</p>
+                    <p class="teachback-verdict"><span aria-hidden="true">✓</span> Matches the plan</p>
                   </div>
-                  <div class="d-row">
-                    <div><b>Grant /mcp/patient · CIMD</b><small>Read &amp; simulate · 0 writes</small></div>
-                    <span class="d-chip">✓ Scoped</span>
+
+                  <div class="summary-actions">
+                    <button class="btn btn--primary btn--sm" type="button" data-demo-action="publish-pvs">Publish to Health Vault</button>
+                    <p class="demo-feedback" data-demo-feedback aria-live="polite" hidden></p>
                   </div>
                 </div>
               </div>
             </div>
           </div>
-          <div class="ly-piece ly-piece--note d-card" aria-hidden="true" data-ly-steps="700">
-            <div class="d-card__row">
-              <h5>Two-phase clinician gate</h5>
-              <span class="d-chip" data-step data-step-at="4">Locked</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screens 4-5: Four workspaces -->
+    <section class="site-section" id="product" aria-labelledby="product-heading">
+      <div class="container">
+        <div class="sec-header">
+          <p class="sec-index">03 &ensp;The product</p>
+          <h2 id="product-heading">Four workspaces, one patient at the center.</h2>
+          <p class="sec-lead">One for the conversation, one for the chart, one for the clinical math, and one that belongs to the patient.</p>
+        </div>
+
+        <div class="workspace-grid">
+          <article class="workspace-card">
+            <div class="workspace-copy">
+              <p class="workspace-name">Conversation Studio</p>
+              <h3>Where the visit becomes the note.</h3>
+              <p>Capture the visit with the patient’s consent, see who said what, and get a draft note in which every sentence links to the moment it was spoken. Edit anything, check any line in one click, and sign only when it’s right.</p>
             </div>
-            <div class="d-note__line" data-step><i>✓</i><span><b>AuthorizedSnapshot</b> withholds Part 2</span></div>
-            <div class="d-note__line" data-step><i>✓</i><span><b>22 LOINC</b> analytes normalized in UCUM</span></div>
-            <div class="d-note__line" data-step><i class="warn">!</i><span><b>safety_readset_sha256</b> verified on sign</span></div>
-          </div>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- Screen 2: #cockpit (Live Interactive Safety Simulator app-frame) -->
-  <section class="section" id="cockpit" aria-labelledby="cockpit-h">
-    <div class="wrap">
-      <div class="grid section-split-head">
-        <div class="span-5">
-          <h2 id="cockpit-h">Simulate clinical orders in the cockpit</h2>
-        </div>
-        <div class="span-6 start-7 stack-4">
-          <p class="t-lead muted">Select a candidate order for synthetic patient Maria Elena Garcia to see the recorded 4-valued <code class="mono">nextehr-safety</code> verdict, rule identifiers, cited chart records, and <code class="mono">safety_readset_sha256</code> commit lock.</p>
-          <div><a class="link" href="#architecture">Read the architecture</a></div>
-        </div>
-      </div>
-
-      <div class="ui ui-app app fill" data-visual role="region" aria-label="NextEHR clinical safety order simulator for synthetic patient Maria Elena Garcia">
-        <div class="app__chrome">
-          <div class="app__chrome-left">
-            <span class="ui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="app__chrome-title">NextEHR · Clinician Cockpit</span>
-          </div>
-          <span class="app__chrome-badge">Synthetic patient fixture · Recorded output of nextehr-safety v1.0.0; nothing is sent or stored.</span>
-        </div>
-
-        <div class="app__pane app__pane--list">
-          <div class="sim-chart">
-            <div class="sim-chart__patient">Maria Elena Garcia (Synthetic) · DOB 1958-04-12 · Weight 58.0 kg <span class="sim-cite-inline"><span>[</span>cite:Observation/obs-wt-1#v1<span>]</span></span> · Full Code · Facility fac-main · 42 CFR Part 2 Notice</div>
-            <div class="sim-chart__extra">eGFR 28 mL/min/1.73m² (KDIGO G4; problem list still records Condition/cond-ckd3b) <span class="sim-cite-inline"><span>[</span>cite:Observation/obs-egfr-2#v1<span>]</span></span> · CrCl 25 mL/min · SCr 1.92 mg/dL <span class="sim-cite-inline"><span>[</span>cite:Observation/obs-scr-2#v1<span>]</span></span> · INR 2.4 <span class="sim-cite-inline"><span>[</span>cite:Observation/obs-inr-1#v1<span>]</span></span> · HbA1c 7.4% · K+ 5.2 mmol/L</div>
-            <div class="sim-chart__extra">Allergies: Penicillin (Confirmed · High criticality · Anaphylaxis / airway edema) <span class="sim-cite-inline"><span>[</span>cite:AllergyIntolerance/allergy-pcn#v1<span>]</span></span> · Sulfonamides - hives (Self-reported · Uncoded) <span class="sim-cite-inline"><span>[</span>cite:AllergyIntolerance/allergy-sulfa-text#v1<span>]</span></span></div>
-          </div>
-          <div class="sim-orders-head" id="sim-orders-label">Candidate orders (4-valued lattice)</div>
-          <div class="sim-orders" role="radiogroup" aria-labelledby="sim-orders-label">
-            <button type="button" class="sim-order is-active" role="radio" data-sim-order="amoxicillin" aria-checked="true" tabindex="0">
-              <span>
-                <span class="sim-order__name">Amoxicillin 500 mg TID</span>
-                <span class="sim-order__code">RxNorm 723</span>
-              </span>
-              <span class="sim-pill" data-verdict="block"><span aria-hidden="true">✕</span> Block</span>
-            </button>
-            <button type="button" class="sim-order" role="radio" data-sim-order="ibuprofen" aria-checked="false" tabindex="-1">
-              <span>
-                <span class="sim-order__name">Ibuprofen 600 mg TID</span>
-                <span class="sim-order__code">RxNorm 5640</span>
-              </span>
-              <span class="sim-pill" data-verdict="block"><span aria-hidden="true">✕</span> Block</span>
-            </button>
-            <button type="button" class="sim-order" role="radio" data-sim-order="clopidogrel" aria-checked="false" tabindex="-1">
-              <span>
-                <span class="sim-order__name">Clopidogrel 75 mg</span>
-                <span class="sim-order__code">RxNorm 32968</span>
-              </span>
-              <span class="sim-pill" data-verdict="indeterminate"><span aria-hidden="true">?</span> Indeterminate</span>
-            </button>
-            <button type="button" class="sim-order" role="radio" data-sim-order="ceftriaxone" aria-checked="false" tabindex="-1">
-              <span>
-                <span class="sim-order__name">Ceftriaxone 1000 mg daily</span>
-                <span class="sim-order__code">RxNorm 2193</span>
-              </span>
-              <span class="sim-pill" data-verdict="warn"><span aria-hidden="true">!</span> Warn</span>
-            </button>
-            <button type="button" class="sim-order" role="radio" data-sim-order="amlodipine" aria-checked="false" tabindex="-1">
-              <span>
-                <span class="sim-order__name">Amlodipine 5 mg daily</span>
-                <span class="sim-order__code">RxNorm 17767</span>
-              </span>
-              <span class="sim-pill" data-verdict="pass"><span aria-hidden="true">✓</span> Pass</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="app__pane app__pane--open" data-sim-panel aria-live="polite">
-          <div class="sim-inspector">
-            <div class="sim-inspector__body">
-              <div class="sim-inspector__head">
-                <div>
-                  <div class="sim-inspector__order" data-sim-order-label>Amoxicillin 500 mg TID</div>
-                  <div class="sim-inspector__code" data-sim-order-code>RxNorm 723</div>
-                </div>
-                <span class="sim-verdict" data-sim-verdict-badge data-verdict="block">
-                  <span data-sim-verdict-glyph aria-hidden="true">✕</span>
-                  <span data-sim-verdict-text>Block</span>
-                </span>
-              </div>
-
-              <div class="sim-field">
-                <div class="sim-field__label">Rule identifier</div>
-                <div class="sim-field__rule" data-sim-rule>ALLERGY-DIRECT-CLASS</div>
-              </div>
-
-              <div class="sim-field">
-                <div class="sim-field__label">Kernel finding</div>
-                <div class="sim-field__text" data-sim-finding>Confirmed high-criticality penicillin allergy (anaphylaxis / airway edema) contraindicates amoxicillin.</div>
-              </div>
-
-              <div class="sim-field">
-                <div class="sim-field__label">Envelope provenance citations</div>
-                <div class="sim-cites" data-sim-citations>
-                  <button type="button" class="sim-cite is-selected" data-cite="cite:AllergyIntolerance/allergy-pcn#v1"><span>[</span>cite:AllergyIntolerance/allergy-pcn#v1<span>]</span></button>
-                </div>
-                <div class="sim-cite-detail" data-sim-cite-detail>AllergyIntolerance/allergy-pcn#v1 · ClinicianVerified · Confirmed penicillin allergy (anaphylaxis / airway edema)</div>
-              </div>
-
-              <div class="sim-field">
-                <div class="sim-field__label">Two-phase commit gate</div>
-                <div class="sim-field__text" data-sim-commit>Blocked. Overriding a Block in live_phi mode requires a clinician-role JWT, written clinical justification, a matching safety_readset_sha256 digest, and a single-use step-up PIN challenge.</div>
-              </div>
+            <div class="workspace-shot">
+              <img
+                src="assets/screens/clinician-conversation-1280.webp"
+                srcset="assets/screens/clinician-conversation-768.webp 768w, assets/screens/clinician-conversation-1280.webp 1280w"
+                sizes="(max-width: 899px) 92vw, 580px"
+                width="1280"
+                height="800"
+                loading="lazy"
+                decoding="async"
+                alt="Conversation Studio workspace showing diarized encounter transcript, live medication safety check, and linked-evidence clinical note">
             </div>
+          </article>
 
-            <div class="sim-digest">
-              <code data-sim-digest>safety_readset_sha256: 9f4c8e2a17b04d31c6e8502f4a91d71b3e08c4f2a6b91e70d3c58a14f209e6b1</code>
+          <article class="workspace-card">
+            <div class="workspace-copy">
+              <p class="workspace-name">Clinical Cockpit</p>
+              <h3>The whole patient on one calm screen.</h3>
+              <p>Health cards for each organ system, lab and medication timelines, inbox triage and scheduling replace forty tabs of billing forms. Every number opens to the result, order or note it came from.</p>
             </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- Screens 3-4: #workspaces (2x2 real UI captures) -->
-  <section class="section g2 g2m" id="workspaces" aria-labelledby="workspaces-h">
-    <div class="wrap">
-      <div class="group">
-        <div class="section-head">
-          <h2 id="workspaces-h">Four EHR workspaces on one encrypted store. <span class="muted">Clinicians, patients, and operators share one kernel.</span></h2>
-        </div>
-        <div class="grid">
-          <a class="card card--row card--open span-6" href="#cockpit">
-            <h3>Track clinical trends and active blocks</h3>
-            <p>The clinician cockpit displays renal, coagulation, metabolic, and electrolyte sparklines alongside active metformin renal blocks, a 42 CFR Part 2 notice, and cited care gaps.</p>
-            <div class="panel">
-              <img class="frame__img" src="assets/screens/clinician-cockpit-1280.webp" srcset="assets/screens/clinician-cockpit-768.webp 768w, assets/screens/clinician-cockpit-1280.webp 1280w" sizes="(max-width: 639px) 92vw, 1280px" width="1280" height="800" alt="NextEHR Clinician Cockpit for synthetic patient Maria Elena Garcia showing eGFR 28, active metformin renal block, cited care gaps, and the right-hand Assistant and Orders pane" data-source="client" data-subject="NextEHR Clinician Cockpit" loading="lazy" decoding="async">
+            <div class="workspace-shot">
+              <img
+                src="assets/screens/clinician-cockpit-1280.webp"
+                srcset="assets/screens/clinician-cockpit-768.webp 768w, assets/screens/clinician-cockpit-1280.webp 1280w"
+                sizes="(max-width: 899px) 92vw, 580px"
+                width="1280"
+                height="800"
+                loading="lazy"
+                decoding="async"
+                alt="Clinical Cockpit workspace showing Maria Elena Garcia's organ-system cards, lab trends, and active medications">
             </div>
-          </a>
-          <a class="card card--row card--open span-6" href="#cockpit">
-            <h3>Compute clinical risk scores from verified inputs</h3>
-            <p><code class="mono">CHA₂DS₂-VA</code>, <code class="mono">HAS-BLED</code>, <code class="mono">KDIGO</code> staging with problem-list discordance, and <code class="mono">CrCl</code>-vs-<code class="mono">eGFR</code> divergence exclude self-reported labs under the asymmetric <code class="mono">TrustTier</code> union.</p>
-            <div class="panel">
-              <img class="frame__img" src="assets/screens/clinician-intelligence-1280.webp" srcset="assets/screens/clinician-intelligence-768.webp 768w, assets/screens/clinician-intelligence-1280.webp 1280w" sizes="(max-width: 639px) 92vw, 1280px" width="1280" height="800" alt="NextEHR clinical calculators view displaying CHA2DS2-VASc, 2024 ESC CHA2DS2-VA, and HAS-BLED scores computed exclusively from clinician-verified inputs" data-source="client" data-subject="NextEHR clinical calculators" loading="lazy" decoding="async">
+          </article>
+
+          <article class="workspace-card">
+            <div class="workspace-copy">
+              <p class="workspace-name">Clinical Intelligence</p>
+              <h3>Risk scores you can check by hand.</h3>
+              <p>Stroke risk, bleeding risk, kidney staging and heart-failure therapy are calculated from verified chart values, with every input shown. The safety checks that run in the exam room are written rules a clinician can read, not guesses from a model.</p>
             </div>
-          </a>
+            <div class="workspace-shot">
+              <img
+                src="assets/screens/clinician-intelligence-1280.webp"
+                srcset="assets/screens/clinician-intelligence-768.webp 768w, assets/screens/clinician-intelligence-1280.webp 1280w"
+                sizes="(max-width: 899px) 92vw, 580px"
+                width="1280"
+                height="800"
+                loading="lazy"
+                decoding="async"
+                alt="Clinical Intelligence workspace showing stroke risk, bleeding risk, kidney staging inputs, and readable prescription safety rules">
+            </div>
+          </article>
+
+          <article class="workspace-card">
+            <div class="workspace-copy">
+              <p class="workspace-name">Personal Health Vault</p>
+              <h3>The patient’s history, in the patient’s hands.</h3>
+              <p>Patients import and export their records as FHIR, C-CDA and International Patient Summary files, share them with a doctor through a passcode-protected link, and decide category by category what stays private. They choose which AI tools can read their records, revoke that access in one click, and can permanently delete the whole vault.</p>
+            </div>
+            <div class="workspace-shot">
+              <img
+                src="assets/screens/patient-vault-1280.webp"
+                srcset="assets/screens/patient-vault-768.webp 768w, assets/screens/patient-vault-1280.webp 1280w"
+                sizes="(max-width: 899px) 92vw, 580px"
+                width="1280"
+                height="800"
+                loading="lazy"
+                decoding="async"
+                alt="Personal Health Vault showing patient record export options, privacy sharing controls, and AI permission toggles">
+            </div>
+          </article>
         </div>
       </div>
+    </section>
 
-      <div class="grid">
-        <a class="card card--row card--open span-6" href="#architecture">
-          <h3>Revoke OAuth 2.1 grants and shred vault keys</h3>
-          <p>Patients view their records, segment sensitive categories across OAuth 2.1 MCP clients, revoke <code class="mono">/mcp/patient</code> grants, or test per-patient AES-256-GCM key crypto-shredding.</p>
-          <div class="panel">
-            <img class="frame__img" src="assets/screens/patient-vault-1280.webp" srcset="assets/screens/patient-vault-768.webp 768w, assets/screens/patient-vault-1280.webp 1280w" sizes="(max-width: 639px) 92vw, 1280px" width="1280" height="800" alt="NextEHR Personal Health Vault for Maria Elena Garcia showing non-diagnostic emergency notice, longitudinal SCr, eGFR, INR, and potassium SVG trend lines, and OAuth 2.1 MCP controls" data-source="client" data-subject="NextEHR Personal Health Vault" loading="lazy" decoding="async">
-          </div>
-        </a>
-        <a class="card card--row card--open span-6" href="#quickstart">
-          <h3>Audit SQLite and PostgreSQL 16 key rings</h3>
-          <p>Operators check PostgreSQL 16 and SQLite schema migrations, ONC HTI-1 DSI governance manifests, HMAC-SHA256 pseudonymized audit chains, and <code class="mono">MultiVersionKeyRing</code> KEK rotation.</p>
-          <div class="panel">
-            <img class="frame__img" src="assets/screens/pilot-console-1280.webp" srcset="assets/screens/pilot-console-768.webp 768w, assets/screens/pilot-console-1280.webp 1280w" sizes="(max-width: 639px) 92vw, 1280px" width="1280" height="800" alt="NextEHR Pilot and Validator Console displaying PostgreSQL 16.15 active engine, 78-drug terminology manifest SHA-256, active KEK local-kek-v1, and applied v001 to v003 schema migrations" data-source="client" data-subject="NextEHR Pilot and Validator Console" loading="lazy" decoding="async">
-          </div>
-        </a>
-      </div>
-    </div>
-  </section>
+    <!-- Screen 6: Trust and safety (the one dark section) -->
+    <section class="site-section section-dark" id="trust" aria-labelledby="trust-heading">
+      <div class="container">
+        <div class="sec-header sec-header--narrow">
+          <p class="sec-index sec-index--dark">04 &ensp;Trust &amp; safety</p>
+          <h2 id="trust-heading">Safety rules you can read. Privacy keys the patient holds.</h2>
+          <p class="sec-lead sec-lead--dark">Medicine can’t run on “probably.” NextEHR keeps two jobs apart: AI helps listen and draft, while a separate rules engine checks every prescription the same way every time. Sensitive topics are fenced off before anything is shared, and nothing enters the record until a clinician signs it.</p>
+        </div>
 
-  <!-- Screen 5: #architecture (bg-band + timeline diagram + 6 stack chips) -->
-  <section class="section bg-band" id="architecture" aria-labelledby="architecture-h">
-    <div class="wrap">
-      <div class="section-head">
-        <h2 id="architecture-h">Four architecture checkpoints between an AI agent and the EHR</h2>
-        <p>External <code class="mono">/mcp/clinician</code> and <code class="mono">/mcp/patient</code> clients have read and simulation tools only, while in-app assistant drafts stay unsigned proposals. <code class="mono">nextehr-core</code> filters records into a type-enforced <code class="mono">AuthorizedSnapshot</code> and normalizes 22 LOINC analytes in UCUM; <code class="mono">nextehr-safety</code> scores 78 drugs and 7 multi-ingredient combinations before the clinician write gate checks <code class="mono">safety_readset_sha256</code>.</p>
-      </div>
+        <ol class="trust-pipeline" aria-label="Exam-room safety and privacy pipeline">
+          <li class="pipeline-step">
+            <p class="pipeline-num mono-label">STEP 1</p>
+            <h3 class="pipeline-title">Patient &amp; Clinician Speak</h3>
+            <p class="pipeline-desc">Captured only with the patient’s consent, with each speaker labeled.</p>
+          </li>
+          <li class="pipeline-step">
+            <p class="pipeline-num mono-label">STEP 2</p>
+            <h3 class="pipeline-title">Privacy Boundary</h3>
+            <p class="pipeline-desc">Substance-use treatment (42 CFR Part 2) and genetic discussions are held back from general sharing automatically.</p>
+          </li>
+          <li class="pipeline-step">
+            <p class="pipeline-num mono-label">STEP 3</p>
+            <h3 class="pipeline-title">Deterministic Safety Check</h3>
+            <p class="pipeline-desc">Written rules check allergies, kidney function, blood thinners, look-alike drug names and red-flag symptoms. Same chart, same answer, every time.</p>
+          </li>
+          <li class="pipeline-step">
+            <p class="pipeline-num mono-label">STEP 4</p>
+            <h3 class="pipeline-title">Clinician Signs</h3>
+            <p class="pipeline-desc">Nothing is ordered, filed or sent until a clinician signs it.</p>
+          </li>
+        </ol>
 
-      <div class="panel arch-diagram">
-        <div class="dg ui ui-dg" data-diagram data-dg-still>
-          <script type="application/json">
-            {
-              "types": ["software", "tech"],
-              "layout": "timeline",
-              "size": "band",
-              "fit": false,
-              "ground": "dots",
-              "motion": { "cycle": 3.2 },
-              "alt": "Untrusted AI and MCP requests pass through four checkpoints: AuthorizedSnapshot consent filtering, the nextehr-core chart compiler, the 4-valued nextehr-safety lattice, and the two-phase clinician write gate.",
-              "steps": [
-                { "label": "Untrusted AI / MCP", "sub": "Read & simulate", "icon": "ui:bot" },
-                { "label": "AuthorizedSnapshot", "sub": "Part 2 + PGx filter", "icon": "ui:shield" },
-                { "label": "Chart Compiler", "sub": "UCUM + 7 combos", "icon": "rust" },
-                { "label": "4-Valued Lattice", "sub": "78 drugs · 22 LOINC", "icon": "ui:scale" },
-                { "label": "Two-Phase Write Gate", "sub": "SHA-256 + Step-up PIN", "icon": "ui:lock" }
-              ]
-            }
-          </script>
-        </div>
-      </div>
-
-      <div class="grid arch-stack" aria-label="Runtime stack">
-        <div class="arch-cell span-2">
-          <span class="ic-tile"><img class="ic ic-ink" src="assets/icons/rust.svg" alt="" width="24" height="24" loading="lazy" decoding="async"></span>
-          <span class="arch-cell__name">Rust 2024</span>
-        </div>
-        <div class="arch-cell span-2">
-          <span class="ic-tile"><img class="ic" src="assets/icons/postgres.svg" alt="" width="24" height="24" loading="lazy" decoding="async"></span>
-          <span class="arch-cell__name">PostgreSQL 16</span>
-        </div>
-        <div class="arch-cell span-2">
-          <span class="ic-tile ic-tile--wide"><img class="ic ic-wide" src="assets/icons/sqlite.svg" alt="" width="48" height="22" loading="lazy" decoding="async"></span>
-          <span class="arch-cell__name">SQLite</span>
-        </div>
-        <div class="arch-cell span-2">
-          <span class="ic-tile"><img class="ic" src="assets/icons/react.svg" alt="" width="24" height="24" loading="lazy" decoding="async"></span>
-          <span class="arch-cell__name">React 19</span>
-        </div>
-        <div class="arch-cell span-2">
-          <span class="ic-tile"><img class="ic" src="assets/icons/typescript.svg" alt="" width="24" height="24" loading="lazy" decoding="async"></span>
-          <span class="arch-cell__name">TypeScript 5.7</span>
-        </div>
-        <div class="arch-cell span-2">
-          <span class="ic-tile"><img class="ic ic-land" src="assets/icons/docker.svg" alt="" width="26" height="19" loading="lazy" decoding="async"></span>
-          <span class="arch-cell__name">Docker Compose</span>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- Screen 6: #comparison (6-row comparison table + marquee-row moment) -->
-  <section class="section" id="comparison" aria-labelledby="comparison-h">
-    <div class="wrap">
-      <div class="section-head">
-        <h2 id="comparison-h">Architecture comparison across clinical safety boundaries</h2>
-      </div>
-
-      <div class="cmp-table" role="table" aria-labelledby="comparison-h">
-        <div class="grid cmp-row" role="row">
-          <div class="cmp-th span-2" role="columnheader">Boundary</div>
-          <div class="cmp-th span-3" role="columnheader">Role-flag monolithic EHRs</div>
-          <div class="cmp-th span-3" role="columnheader">Prompt-only FHIR wrappers</div>
-          <div class="cmp-th cmp-th--next span-4" role="columnheader">NextEHR v1.0.0</div>
-        </div>
-        <div class="grid cmp-row" role="row">
-          <div class="cmp-dim span-2" role="rowheader">Access boundary</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Role-flag monolithic EHRs">Use broad staff flags across clinical tables</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Prompt-only FHIR wrappers">Rely on prompt instructions in model context</div>
-          <div class="cmp-cell cmp-cell--next span-4" role="cell" data-col="NextEHR v1.0.0">Enforces <code class="mono">AuthorizedSnapshot</code> segmentation in Rust</div>
-        </div>
-        <div class="grid cmp-row" role="row">
-          <div class="cmp-dim span-2" role="rowheader">Medication safety</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Role-flag monolithic EHRs">Run external rule silos over broad formularies</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Prompt-only FHIR wrappers">Produce probabilistic text summaries</div>
-          <div class="cmp-cell cmp-cell--next span-4" role="cell" data-col="NextEHR v1.0.0">Scores 78 coded drugs in a 4-valued lattice and returns <code class="mono">Indeterminate</code> outside the pack</div>
-        </div>
-        <div class="grid cmp-row" role="row">
-          <div class="cmp-dim span-2" role="rowheader">Data trust</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Role-flag monolithic EHRs">Separate portal tables from chart views</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Prompt-only FHIR wrappers">Mix portal and lab JSON in one context</div>
-          <div class="cmp-cell cmp-cell--next span-4" role="cell" data-col="NextEHR v1.0.0">Applies an asymmetric <code class="mono">TrustTier</code> union where unverified data raises alerts only</div>
-        </div>
-        <div class="grid cmp-row" role="row">
-          <div class="cmp-dim span-2" role="rowheader">Order commits</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Role-flag monolithic EHRs">Allow single-step click-through alerts</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Prompt-only FHIR wrappers">Call write APIs directly from agent tools</div>
-          <div class="cmp-cell cmp-cell--next span-4" role="cell" data-col="NextEHR v1.0.0">Requires a clinician-role JWT, matching <code class="mono">safety_readset_sha256</code> (<code class="mono">409</code> on drift), and step-up PIN on <code class="mono">Block</code> overrides</div>
-        </div>
-        <div class="grid cmp-row" role="row">
-          <div class="cmp-dim span-2" role="rowheader">Agent protocol</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Role-flag monolithic EHRs">Expose custom vendor APIs</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Prompt-only FHIR wrappers">Share static bearer keys across tools</div>
-          <div class="cmp-cell cmp-cell--next span-4" role="cell" data-col="NextEHR v1.0.0">Uses OAuth 2.1 with PKCE <code class="mono">S256</code>, CIMD (<code class="mono">2026-07-28</code>), and read-only MCP endpoints</div>
-        </div>
-        <div class="grid cmp-row" role="row">
-          <div class="cmp-dim span-2" role="rowheader">Storage and audit</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Role-flag monolithic EHRs">Use database-level encryption at rest</div>
-          <div class="cmp-cell span-3" role="cell" data-col="Prompt-only FHIR wrappers">Log payloads to standard telemetry sinks</div>
-          <div class="cmp-cell cmp-cell--next span-4" role="cell" data-col="NextEHR v1.0.0">Wraps per-patient AES-256-GCM DEKs and chains HMAC-SHA256 audit rows without raw PHI</div>
-        </div>
-      </div>
-
-      <div class="cmp-marquee ui ui-mq">
-        <div data-moment="marquee-row" data-moment-opts='{"speed": 34}'>
-          <ul class="mo-mq__track" role="img" aria-label="Supported clinical interoperability standards" data-edge-free>
-            <li>FHIR R4</li>
-            <li>US Core 6.1</li>
-            <li>HL7 C-CDA R2.1 XML</li>
-            <li>HL7 IPS ISO 27269</li>
-            <li>SMART App Launch v2.2.0</li>
-            <li>SMART Backend $export ES256</li>
-            <li>OAuth 2.1 PKCE S256</li>
-            <li>MCP CIMD RFC 8707 / 9207</li>
-            <li>ANSI X12 837P 005010X222A1</li>
-            <li>LOINC</li>
-            <li>UCUM</li>
-            <li>RxNorm + SNOMED CT</li>
+        <div class="catch-strip" data-ui>
+          <p class="catch-strip-title">Examples the safety check is built to catch</p>
+          <ul class="catch-list mono-label">
+            <li><span class="catch-drug">AMOXICILLIN</span> · PATIENT WITH PENICILLIN ANAPHYLAXIS</li>
+            <li><span class="catch-drug">IBUPROFEN</span> · eGFR 28 ON WARFARIN</li>
+            <li><span class="catch-drug">hydrALAZINE ↔ hydrOXYzine</span> · SOUND-ALIKE, LOOK-ALIKE</li>
+            <li><span class="catch-drug">STOPPING A BLOOD THINNER</span> · RISKY DISCONTINUATION</li>
+            <li><span class="catch-drug">RED-FLAG SYMPTOM</span> · RAISED FOR URGENT REVIEW</li>
           </ul>
         </div>
-      </div>
-    </div>
-  </section>
 
-  <!-- Screen 7: #quickstart (split-text-left + terminal-run) -->
-  <section class="section" id="quickstart" aria-labelledby="quickstart-h">
-    <div class="wrap">
-      <div class="grid grid--top fill">
-        <div class="span-5 stack-5">
-          <h2 id="quickstart-h">Run NextEHR on SQLite or PostgreSQL 16</h2>
-          <p class="t-lead">Clone the repository and run <code class="mono">cargo run -p nextehr-server</code> for embedded SQLite WAL (requires Rust 1.85+ Edition 2024), or run <code class="mono">docker compose up -d</code> for PostgreSQL 16 and the React 19 Vite frontend. Startup applies migrations <code class="mono">v001</code> to <code class="mono">v003</code> and seeds synthetic patients, two ABAC clinic facilities, and 4 staff roles across 14 permissions.</p>
-          <pre class="qs-pre"><code data-copy-source>git clone https://github.com/supermax01/NextEHR.git
+        <div class="trust-pillars">
+          <div class="trust-pillar">
+            <h3>AI never prescribes or signs.</h3>
+            <p>It can listen, draft and flag. An order or a note exists only with a clinician’s signature.</p>
+          </div>
+          <div class="trust-pillar">
+            <h3>Every note line proves its source.</h3>
+            <p>Click any sentence to see the exact words spoken and the chart record behind it. Nothing reaches the record without a source you can check.</p>
+          </div>
+          <div class="trust-pillar">
+            <h3>Patients hold the privacy keys.</h3>
+            <p>Patients decide what sensitive history is shared, which AI tools can read their vault, and when the vault is deleted for good.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 7: Vision and roadmap -->
+    <section class="site-section" id="vision" aria-labelledby="vision-heading">
+      <div class="container">
+        <div class="sec-header sec-header--narrow">
+          <p class="sec-index">05 &ensp;Vision &amp; roadmap</p>
+          <h2 id="vision-heading">From an open prototype to records patients own.</h2>
+          <p class="sec-lead">We think the next medical record will be judged by what happens in the exam room: whether the patient was heard, whether a dangerous prescription was stopped before it was written, and whether the patient went home understanding the plan. We’re building that record in the open, and we’ll earn each step toward real clinical use with evidence, independent review and certification, in that order.</p>
+        </div>
+
+        <div class="roadmap-timeline" id="roadmap">
+          <article class="roadmap-stage roadmap-stage--today">
+            <div class="timeline-rail" aria-hidden="true">
+              <span class="timeline-dot timeline-dot--filled"></span>
+              <span class="timeline-line timeline-line--solid"></span>
+            </div>
+            <h3>Today · Open Clinical OS</h3>
+            <p class="roadmap-sub"><em>A working open-source health record you can run and inspect.</em></p>
+            <ul class="roadmap-list">
+              <li>Conversation Studio with notes linked to their evidence</li>
+              <li>Clinical Cockpit with verified risk calculators</li>
+              <li>Personal Health Vault with FHIR, C-CDA and IPS import and export</li>
+              <li>Deterministic safety checks for allergies, kidney function, blood thinners and look-alike drugs</li>
+              <li>Apache-2.0, tested on synthetic patient records</li>
+            </ul>
+            <p class="roadmap-disclaimer mono-label">NOT YET ONC-CERTIFIED OR CLEARED AS A MEDICAL DEVICE</p>
+          </article>
+
+          <article class="roadmap-stage roadmap-stage--next">
+            <div class="timeline-rail" aria-hidden="true">
+              <span class="timeline-dot timeline-dot--hollow"></span>
+              <span class="timeline-line timeline-line--solid"></span>
+            </div>
+            <h3>Next · Clinical Pilots &amp; Live Voice</h3>
+            <p class="roadmap-sub"><em>Taking the exam-room workflow into clinical pilots.</em></p>
+            <ul class="roadmap-list">
+              <li>Real-time speech-recognition adapters built for clinical vocabulary</li>
+              <li>Specialty encounter templates</li>
+              <li>Visit summaries in the patient’s own language</li>
+              <li>Live data exchange with hospital systems</li>
+            </ul>
+          </article>
+
+          <article class="roadmap-stage roadmap-stage--horizon">
+            <div class="timeline-rail" aria-hidden="true">
+              <span class="timeline-dot timeline-dot--dashed"></span>
+              <span class="timeline-line timeline-line--dashed"></span>
+            </div>
+            <h3>Horizon · Certified Care Infrastructure</h3>
+            <p class="roadmap-sub"><em>A certified record that patients carry with them.</em></p>
+            <ul class="roadmap-list">
+              <li>Independent HIPAA hardening and readiness to sign BAAs</li>
+              <li>The ONC certification pathway</li>
+              <li>Safety rules governed by clinicians</li>
+              <li>Open, lifelong records owned by patients</li>
+            </ul>
+          </article>
+        </div>
+
+        <p class="roadmap-cta">
+          <a class="text-link" href="https://github.com/supermax01/NextEHR">Track progress on GitHub <span aria-hidden="true">→</span></a>
+        </p>
+      </div>
+    </section>
+
+    <!-- Screen 8: Open questions and exploring NextEHR -->
+    <section class="site-section section-questions" id="questions" aria-labelledby="questions-heading">
+      <div class="container">
+        <div class="sec-header">
+          <p class="sec-index">06 &ensp;Open questions</p>
+          <h2 id="questions-heading">Questions we’d ask, too.</h2>
+        </div>
+
+        <dl class="faq-list">
+          <div class="faq-item">
+            <dt>Can a clinic use NextEHR with real patients today?</dt>
+            <dd>Not yet. NextEHR is an open-source prototype. It is not ONC-certified, it has not been cleared by the FDA or any other regulator as a medical device, and every demonstration uses synthetic patient records. Clinical pilots, independent security review and certification come next on our roadmap, in that order.</dd>
+          </div>
+
+          <div class="faq-item">
+            <dt>What does the AI do, and what is it never allowed to do?</dt>
+            <dd>AI helps turn the conversation into a transcript and drafts the note and the patient summary. It never prescribes, never signs and never sends anything on its own. Prescription safety checks don’t come from a model at all: they are written rules that give the same answer for the same chart every time.</dd>
+          </div>
+
+          <div class="faq-item">
+            <dt>Who can see what a patient says in the exam room?</dt>
+            <dd>The visit is recorded only after the patient explicitly consents. Discussions of substance-use treatment, protected under 42 CFR Part 2, and genetic information are automatically held back from general sharing. In the Health Vault, patients choose what stays private, which AI tools may read their records, and when to delete everything.</dd>
+          </div>
+
+          <div class="faq-item">
+            <dt>Does it work with records from other hospitals and apps?</dt>
+            <dd>Patients can import and export their records as FHIR, C-CDA and International Patient Summary files, and share them through passcode-protected links. Live data exchange with hospital systems is the next step on our roadmap.</dd>
+          </div>
+
+          <div class="faq-item">
+            <dt>How can I inspect it, or run it myself?</dt>
+            <dd>NextEHR is open source under the Apache-2.0 license on GitHub. The repository includes 18 evaluation suites with 143 checks that run against synthetic patients, so you can see exactly what the safety rules are tested against. You can run it on your own computer and walk through Maria’s visit yourself.</dd>
+          </div>
+        </dl>
+
+        <div class="explore-band" id="explore">
+          <p class="sec-sub-label">Explore NextEHR</p>
+          <h3 class="explore-heading">Read the code. Run Maria’s visit. Report what’s wrong.</h3>
+
+          <div class="explore-grid">
+            <article class="explore-card">
+              <h4>Read the source</h4>
+              <p>Every rule, screen and test is on GitHub under Apache-2.0.</p>
+              <div class="explore-card-actions">
+                <a class="btn btn--secondary" href="https://github.com/supermax01/NextEHR">Open the repository</a>
+              </div>
+            </article>
+
+            <article class="explore-card explore-card--run">
+              <h4>Run it locally</h4>
+              <p>Start NextEHR on your own machine with synthetic patients and walk through Maria’s visit from start to finish.</p>
+              <pre class="code-block"><code data-copy-source>git clone https://github.com/supermax01/NextEHR.git
 cd NextEHR
-cargo test --workspace --locked
-cargo run -p nextehr-eval
 cargo run -p nextehr-server</code></pre>
-          <div class="btn-row">
-            <button class="btn btn--secondary" type="button" data-copy-commands>Copy commands</button>
-            <a class="link" href="https://github.com/supermax01/NextEHR">Inspect source on GitHub</a>
-          </div>
-          <p class="t-small muted qs-status" role="status" aria-live="polite" data-copy-status></p>
-        </div>
-
-        <div class="frame frame--split frame--lit ui ui-term-stage span-6 start-7">
-          <div class="ui ui-panel ui-term" data-ui="terminal-run" data-ui-still>
-            <div class="ui-term__head">
-              <span class="ui-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="ui-term__title">NextEHR</span>
-              <span class="ui-meta">zsh</span>
-              <span class="ui-spacer"></span>
-              <span class="ui-chip ui-chip--plain ui-term__branch"><svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="3.5" r="1.5"/><circle cx="5" cy="12.5" r="1.5"/><circle cx="11" cy="5.5" r="1.5"/><path d="M5 5v6M11 7c0 2.6-6 1.8-6 4"/></svg>v1.0.0</span>
-            </div>
-            <div class="ui-term__screen" data-term-screen>
-              <div class="ui-term__track" data-term-track>
-                <div class="ui-term__ln ui-term__cmd"><span class="ui-term__cwd">~/NextEHR</span><span class="ui-term__sig">$</span><span class="ui-term__typed" data-term-cmd>cargo run -p nextehr-eval</span></div>
-                <div class="ui-term__ln ui-term__meter" data-term-out data-term-meter><span class="ui-term__bar" style="--p:1"><i></i></span><span class="ui-term__count" data-term-count>17 of 17 suites</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">safety_lattice_78_drugs</span><span class="ui-term__n">34 checks</span><span class="ui-term__t">118ms</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">authorized_snapshot_part2</span><span class="ui-term__n">29 checks</span><span class="ui-term__t">94ms</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">two_phase_readset_sha256</span><span class="ui-term__n">31 checks</span><span class="ui-term__t">142ms</span></div>
-                <div class="ui-term__ln ui-term__log" data-term-out data-term-step><svg class="ui-term__tick" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.4 2.8 2.8 6.2-6.4"/></svg><span class="ui-term__path">sqlite_pg16_aes_gcm_audit</span><span class="ui-term__n">33 checks</span><span class="ui-term__t">206ms</span></div>
-                <div class="ui-term__ln ui-term__gap" data-term-out aria-hidden="true"></div>
-                <div class="ui-term__ln ui-term__sum" data-term-out><span class="ui-term__key">Eval suites</span><span class="ui-term__val">17 passed</span><span class="ui-term__dim">(17)</span></div>
-                <div class="ui-term__ln ui-term__sum" data-term-out><span class="ui-term__key">Checks</span><span class="ui-term__val">127 passed</span><span class="ui-term__dim">(78 unit)</span></div>
-                <div class="ui-term__ln ui-term__done" data-term-out data-term-done><span class="ui-term__ok"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 8.3 2.4 2.4 4.6-5"/></svg></span><b>Done</b><span class="ui-term__dim">SQLite + PG16</span></div>
-                <div class="ui-term__ln ui-term__cmd" data-term-next><span class="ui-term__cwd">~/NextEHR</span><span class="ui-term__sig">$</span><span class="ui-term__typed"></span><i class="ui-term__caret" aria-hidden="true"></i></div>
+              <div class="explore-card-actions">
+                <button class="btn btn--primary btn--sm" type="button" data-copy-commands>Copy commands</button>
+                <a class="text-link" href="https://github.com/supermax01/NextEHR#readme">Read the quickstart <span aria-hidden="true">→</span></a>
               </div>
-            </div>
+              <p class="copy-status mono-label" data-copy-status aria-live="polite"></p>
+            </article>
+
+            <article class="explore-card">
+              <h4>Tell us where it’s wrong</h4>
+              <p>Clinicians, if a safety check is missing or mistaken, we want to know. Builders, issues and pull requests are open.</p>
+              <div class="explore-card-actions">
+                <a class="btn btn--secondary" href="https://github.com/supermax01/NextEHR/issues">Open an issue</a>
+              </div>
+            </article>
           </div>
         </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Screen 9: Footer (porcelain, not dark) -->
+  <footer class="site-footer">
+    <div class="container">
+      <h2 class="footer-statement">Medicine starts with two people talking. Everything we build should serve that.</h2>
+
+      <nav class="footer-links" aria-label="Footer">
+        <a href="#story">Story</a>
+        <a href="#conversation">Conversation</a>
+        <a href="#product">Product</a>
+        <a href="#vision">Vision</a>
+        <a href="#roadmap">Roadmap</a>
+        <a href="https://github.com/supermax01/NextEHR">GitHub</a>
+        <a href="https://github.com/supermax01/NextEHR/blob/main/LICENSE">License</a>
+      </nav>
+
+      <div class="footer-legal">
+        <p class="footer-note">NextEHR is open-source software released under the Apache-2.0 license. It is a prototype: not ONC-certified, not cleared as a medical device, and not intended for live patient care. Every patient shown, including Maria Elena Garcia, is synthetic.</p>
+        <p class="footer-copy">© 2026 NextEHR contributors</p>
       </div>
     </div>
-  </section>
-
-  <!-- Screen 8: #faq (Open 5-question FAQ, zero accordion) -->
-  <section class="section" id="faq" aria-labelledby="faq-h">
-    <div class="wrap">
-      <div class="grid grid--top">
-        <div class="span-5 stack-5">
-          <h2 id="faq-h">Questions on clinical scope, privacy, and Apache-2.0</h2>
-          <p class="t-lead muted">NextEHR v1.0.0 is licensed under Apache-2.0 (<a href="https://github.com/supermax01/NextEHR">github.com/supermax01/NextEHR</a>) and ships synthetic patient fixtures only.</p>
-          <a class="ic-file" href="https://github.com/supermax01/NextEHR">
-            <img class="ic ic-ink" src="assets/icons/github.svg" alt="" width="36" height="36" loading="lazy" decoding="async">
-            <span class="ic-file__main">
-              <span class="ic-file__name">supermax01/NextEHR</span>
-              <span class="ic-file__meta">Apache-2.0 · Release v1.0.0 · Node 22+ &amp; Rust 1.85+</span>
-            </span>
-          </a>
-          <div><a class="link" href="https://github.com/supermax01/NextEHR/blob/main/SECURITY.md">Read SECURITY.md on GitHub</a></div>
-        </div>
-
-        <div class="faq span-6 start-7">
-          <div class="faq__item">
-            <h3>Is NextEHR certified for live patient care?</h3>
-            <p>No. NextEHR v1.0.0 is an Apache-2.0 open-source research and architecture prototype tested on synthetic data. It is not ONC-certified, not a cleared or certified medical device in any jurisdiction, and not for live clinical care or production PHI.</p>
-          </div>
-          <div class="faq__item">
-            <h3>Can an AI agent sign a clinical order or prescription?</h3>
-            <p>No. <code class="mono">/mcp/clinician</code> and <code class="mono">/mcp/patient</code> expose read and simulation tools only, and in-app assistant drafts cannot self-sign. Committing an order requires a clinician-role JWT and matching <code class="mono">safety_readset_sha256</code>; overriding a <code class="mono">Block</code> in <code class="mono">live_phi</code> mode also requires written justification and a single-use step-up PIN.</p>
-          </div>
-          <div class="faq__item">
-            <h3>How are Part 2 SUD and genetic records segmented?</h3>
-            <p>Default-deny segmentation withholds 42 CFR Part 2 substance-use records and other sensitive categories — behavioral health, HIV/STI, reproductive health, pharmacogenomics (<code class="mono">GDIS</code>), and clinical notes — from external MCP grants and share links unless the patient opts in. RxNorm and LOINC lexicon rules flag untagged buprenorphine, <code class="mono">CYP2C19</code>, or <code class="mono">HLA-B*57:01</code> entries.</p>
-          </div>
-          <div class="faq__item">
-            <h3>What happens on SQLite or outside the 78-drug lexicon?</h3>
-            <p>Leaving <code class="mono">NEXTEHR_DATABASE_URL</code> unset runs embedded SQLite with the same AES-256-GCM patient envelopes that pass all 78 unit tests and 17 evaluation suites (127 checks) alongside PostgreSQL 16. Any medication outside the 78-drug lexicon returns <code class="mono">LEXICON-UNCODED-DRUG</code> (<code class="mono">Indeterminate</code>) for manual review.</p>
-          </div>
-          <div class="faq__item">
-            <h3>Which technical specifications does v1.0.0 implement?</h3>
-            <p>NextEHR v1.0.0 implements subsets of FHIR R4 (US Core 6.1), XXE-guarded C-CDA R2.1 XML, HL7 IPS (ISO 27269 profiles for US Core, India ABDM, and HL7 Europe EPS), SMART App Launch v2.2.0, ES256 Backend <code class="mono">$export</code>, DSI manifests modeled on 45 CFR 170.315(b)(11), and ANSI X12 837P (<code class="mono">005010X222A1</code>).</p>
-          </div>
-        </div>
-      </div>
-    </div>
-  </section>
-</main>
-
-<!-- Screen 9: Closing & Directory (footer.closing.footer--statement + close--word) -->
-<footer class="footer closing footer--statement g2m" id="contact" aria-labelledby="close-h">
-  <div class="wrap">
-    <div class="closing__cta close--word">
-      <div class="section-head--split">
-        <div>
-          <h2 id="close-h">Clone and test the clinical safety kernel</h2>
-          <p class="t-lead">Apache-2.0 release v1.0.0 in Rust Edition 2024, React 19, TypeScript 5.7, PostgreSQL 16, and SQLite.</p>
-        </div>
-        <a class="btn btn--primary" href="#quickstart">Run NextEHR locally<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
-      </div>
-      <p class="close__word" aria-hidden="true">NextEHR</p>
-    </div>
-
-    <div class="closing__links">
-      <div class="grid">
-        <div class="span-4 stack-4">
-          <p class="footer__lede">Open-source EHR and deterministic Rust clinical safety kernel.</p>
-        </div>
-        <div class="span-2 footer__col">
-          <h3>Cockpit</h3>
-          <ul>
-            <li><a href="#cockpit">Safety simulator</a></li>
-            <li><a href="#workspaces">Four workspaces</a></li>
-          </ul>
-        </div>
-        <div class="span-2 footer__col">
-          <h3>Architecture</h3>
-          <ul>
-            <li><a href="#architecture">Safety checkpoints</a></li>
-            <li><a href="#comparison">Design comparison</a></li>
-          </ul>
-        </div>
-        <div class="span-2 footer__col">
-          <h3>Developers</h3>
-          <ul>
-            <li><a href="#quickstart">Local quickstart</a></li>
-            <li><a href="#faq">Questions</a></li>
-          </ul>
-        </div>
-        <div class="span-2 footer__col">
-          <h3>Repository</h3>
-          <ul>
-            <li><a href="https://github.com/supermax01/NextEHR/releases/tag/v1.0.0">GitHub v1.0.0</a></li>
-            <li><a href="https://github.com/supermax01/NextEHR/blob/main/LICENSE">Apache-2.0 License</a></li>
-            <li><a href="https://github.com/supermax01/NextEHR/blob/main/SECURITY.md">Security policy</a></li>
-          </ul>
-        </div>
-      </div>
-
-      <div class="footer__legal">
-        <span>&copy; 2026 NextEHR Contributors &middot; Licensed under Apache-2.0 &middot; Research prototype (not for live clinical care)</span>
-        <span>Product names and logos are trademarks of their owners.</span>
-      </div>
-    </div>
-  </div>
-</footer>
-
-<script type="module" src="assets/system.js"></script>
-<script type="module" src="assets/motion/motion.js"></script>
-<script type="module" src="assets/layout/layout.js"></script>
-<script type="module" src="assets/diagrams/mount.js"></script>
-<script type="module" src="site.js"></script>
+  </footer>
 </body>
 </html>

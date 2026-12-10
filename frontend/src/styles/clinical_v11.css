@@ -1,0 +1,1699 @@
+@layer base, legacy, shell, clinical, workspace;
+
+/*
+ * NextEHR v1.1.0 — Patient-Clinician Conversation Studio Styles (clinical_v11.css)
+ * Scoped cleanly under .cs-* (Clinician Conversation Studio) and .pvh-* (PatientConversationHub)
+ * inside @layer clinical. Zero violet hues; built strictly from NextEHR Clinical OS tokens
+ * (--canvas, --surface-warm, --surface-subtle, --hairline, --ink, --accent, --crit-*,
+ * --watch-*, --ok-*, --info-*).
+ */
+@layer clinical {
+  /* ---------------------------------------------------------------------
+   * 0. Studio Root, Cards, Headers, Script Bar & Emergency Red-Flag Banner
+   * ------------------------------------------------------------------- */
+  .cs-studio {
+    container-type: inline-size;
+    container-name: ehr-canvas;
+    display: grid;
+    gap: 16px;
+    align-content: start;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-studio *,
+  .pvh-root *,
+  .pvh-grid * {
+    box-sizing: border-box;
+  }
+
+  .cs-stack {
+    display: grid;
+    gap: 14px;
+    align-content: start;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-stack-sm {
+    display: grid;
+    gap: 8px;
+    align-content: start;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-card {
+    background: var(--canvas);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    padding: 16px 18px;
+    margin: 0;
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-subcard {
+    background: var(--surface-warm);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    padding: 12px 14px;
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    min-width: 0;
+  }
+
+  .cs-head-titles {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+
+  .cs-title {
+    margin: 0;
+    font: 500 18px/24px var(--font-serif);
+    letter-spacing: -0.005em;
+    color: var(--ink);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .cs-subtitle {
+    margin: 0;
+    font: 500 15.5px/22px var(--font-serif);
+    color: var(--ink);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .cs-desc {
+    margin: 0;
+    font: 400 13px/19px var(--font-sans);
+    color: var(--ink-secondary);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .cs-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .cs-script-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 10px 14px;
+    background: var(--surface-warm);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-script-pills {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .cs-emergency-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 16px;
+    border-radius: var(--r-card);
+    background: var(--crit-bg);
+    border: 1px solid var(--crit-border);
+    border-left: 3px solid var(--crit-dot);
+    color: var(--crit-fg);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-emergency-body {
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .cs-emergency-title {
+    margin: 0;
+    font: 600 13.5px/19px var(--font-sans);
+    color: var(--crit-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-emergency-detail {
+    margin: 0;
+    font: 400 13px/19px var(--font-sans);
+    color: var(--crit-fg);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-empty {
+    margin: 0;
+    padding: 20px 16px;
+    text-align: center;
+    font: 400 13px/19px var(--font-sans);
+    color: var(--ink-muted);
+    background: var(--surface-warm);
+    border: 1px dashed var(--hairline-strong);
+    border-radius: var(--r-card);
+  }
+
+  /* ---------------------------------------------------------------------
+   * 1. Cryptographic Recording Consent Bar (.cs-consent-bar)
+   * ------------------------------------------------------------------- */
+  .cs-consent-bar {
+    display: grid;
+    gap: 10px;
+    padding: 12px 16px;
+    background: var(--surface-warm);
+    border: 1px solid var(--hairline);
+    border-left: 2px solid var(--watch-dot);
+    border-radius: var(--r-card);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-consent-bar.is-verified {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    border-left-color: var(--ok-dot);
+  }
+
+  .cs-consent-bar.is-unverified,
+  .cs-consent-bar.is-pending {
+    background: var(--watch-bg);
+    border-color: var(--watch-border);
+    border-left-color: var(--watch-dot);
+  }
+
+  .cs-consent-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    min-width: 0;
+  }
+
+  .cs-consent-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+
+  .cs-consent-field {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    font: 500 12.5px/18px var(--font-sans);
+    color: var(--ink-secondary);
+    min-width: 0;
+  }
+
+  .cs-consent-select {
+    width: auto;
+    min-width: 180px;
+    max-width: 100%;
+    min-height: 30px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    font-size: 12.5px;
+  }
+
+  .cs-consent-name-input {
+    width: 180px;
+    max-width: 100%;
+    min-height: 30px;
+    padding: 4px 8px;
+    font-size: 12.5px;
+  }
+
+  .cs-consent-check {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 7px;
+    font: 500 12.5px/18px var(--font-sans);
+    color: var(--ink);
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  .cs-consent-check input[type="checkbox"] {
+    margin-top: 2px;
+    flex: none;
+  }
+
+  .cs-consent-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: var(--r-dot);
+    border: 1px solid var(--watch-border);
+    background: var(--watch-bg);
+    color: var(--watch-fg);
+    font: 600 11.5px/16px var(--font-sans);
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .cs-consent-badge::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: var(--r-dot);
+    background: var(--watch-dot);
+    flex: none;
+  }
+
+  .cs-consent-badge.is-verified {
+    border-color: var(--ok-border);
+    background: var(--ok-bg);
+    color: var(--ok-fg);
+  }
+
+  .cs-consent-badge.is-verified::before {
+    background: var(--ok-dot);
+  }
+
+  /* ---------------------------------------------------------------------
+   * 2. Pre-Visit Patient Agenda Strip (.cs-agenda-strip, .cs-agenda-pill)
+   * ------------------------------------------------------------------- */
+  .cs-agenda-strip {
+    display: grid;
+    gap: 8px;
+    padding: 12px 16px;
+    background: var(--canvas);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-agenda-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    min-width: 0;
+  }
+
+  .cs-agenda-pills {
+    display: flex;
+    align-items: stretch;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .cs-agenda-pill {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 6px 11px;
+    border-radius: var(--r-card);
+    border: 1px solid var(--watch-border);
+    background: var(--watch-bg);
+    color: var(--watch-fg);
+    font: 500 12.5px/18px var(--font-sans);
+    text-align: left;
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  button.cs-agenda-pill {
+    cursor: pointer;
+  }
+
+  button.cs-agenda-pill:hover:not(:disabled) {
+    border-color: var(--watch-dot);
+  }
+
+  button.cs-agenda-pill:focus-visible {
+    box-shadow: var(--focus-ring);
+  }
+
+  .cs-agenda-pill::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    margin-top: 6px;
+    border-radius: var(--r-dot);
+    background: var(--watch-dot);
+    flex: none;
+  }
+
+  .cs-agenda-pill.is-addressed {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-fg);
+  }
+
+  .cs-agenda-pill.is-addressed::before {
+    background: var(--ok-dot);
+  }
+
+  button.cs-agenda-pill.is-addressed:hover:not(:disabled) {
+    border-color: var(--ok-dot);
+  }
+
+  .cs-agenda-pill.is-unaddressed {
+    background: var(--watch-bg);
+    border-color: var(--watch-border);
+    color: var(--watch-fg);
+  }
+
+  .cs-agenda-pill.is-unaddressed::before {
+    background: var(--watch-dot);
+  }
+
+  .cs-agenda-pill.is-deferred {
+    background: var(--info-bg);
+    border-color: var(--info-border);
+    color: var(--info-fg);
+  }
+
+  .cs-agenda-pill.is-deferred::before {
+    background: var(--info-dot);
+  }
+
+  .cs-agenda-pill.is-active,
+  .cs-agenda-pill.is-linked {
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+  }
+
+  .cs-agenda-category {
+    font: 600 10.5px/15px var(--font-mono);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    opacity: 0.85;
+  }
+
+  .cs-agenda-meta {
+    margin: 0;
+    font: 400 12.5px/18px var(--font-sans);
+    color: var(--ink-secondary);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  /* ---------------------------------------------------------------------
+   * 3. Two-Column Split Studio Grid (.cs-split)
+   * ------------------------------------------------------------------- */
+  .cs-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.25fr);
+    gap: 18px;
+    align-items: start;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-split > *,
+  .cs-col-left,
+  .cs-col-right {
+    min-width: 0;
+    max-width: 100%;
+    display: grid;
+    gap: 12px;
+    align-content: start;
+  }
+
+  @media (max-width: 1040px) {
+    .cs-split {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @container ehr-canvas (width < 560px) {
+    .cs-split {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  /* ---------------------------------------------------------------------
+   * 4. Diarized Transcript, Sensitivity Shield & Red-Flag Turns
+   *    (.cs-transcript-list, .cs-utterance)
+   * ------------------------------------------------------------------- */
+  .cs-transcript-list {
+    list-style: none;
+    margin: 0;
+    padding: 0 2px 0 0;
+    display: grid;
+    gap: 10px;
+    max-height: 680px;
+    overflow-y: auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-utterance {
+    position: relative;
+    padding: 11px 13px;
+    border: 1px solid var(--hairline);
+    border-left: 2px solid var(--hairline-strong);
+    border-radius: var(--r-card);
+    background: var(--canvas);
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+  }
+
+  .cs-utterance.is-clinician,
+  .cs-utterance[data-speaker="clinician"] {
+    border-left-color: var(--info-dot);
+  }
+
+  .cs-utterance.is-patient,
+  .cs-utterance[data-speaker="patient"] {
+    border-left-color: var(--ok-dot);
+  }
+
+  .cs-utterance.is-caregiver,
+  .cs-utterance[data-speaker="caregiver"] {
+    border-left-color: var(--watch-dot);
+  }
+
+  /* Muted 42 CFR Part 2 / HL7 sensitivity shield (zero violet) */
+  .cs-utterance.is-redacted {
+    background: var(--surface-subtle);
+    border-style: dashed;
+    border-color: var(--hairline-strong);
+    border-left: 3px solid var(--watch-dot);
+  }
+
+  /* Urgent acute medical emergency red-flag border */
+  .cs-utterance.is-red-flag,
+  .cs-utterance.has-red-flag {
+    background: var(--crit-bg);
+    border-style: solid;
+    border-color: var(--crit-border);
+    border-left: 3px solid var(--crit-dot);
+  }
+
+  /* Warm editorial focus border when linked/clicked from SOAP, PVS, Agenda, or Safety Card */
+  .cs-utterance.is-linked {
+    background: var(--accent-soft);
+    border-style: solid;
+    border-color: var(--accent);
+    border-left: 3px solid var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .cs-utterance-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+
+  .cs-utterance-meta {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .cs-speaker-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--r-control);
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface-warm);
+    color: var(--ink);
+    font: 600 10.5px/15px var(--font-sans);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .cs-speaker-pill.is-clinician,
+  .cs-speaker-clinician {
+    background: var(--info-bg);
+    border-color: var(--info-border);
+    color: var(--info-fg);
+  }
+
+  .cs-speaker-pill.is-patient,
+  .cs-speaker-patient {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-fg);
+  }
+
+  .cs-speaker-pill.is-caregiver,
+  .cs-speaker-caregiver {
+    background: var(--watch-bg);
+    border-color: var(--watch-border);
+    color: var(--watch-fg);
+  }
+
+  .cs-timestamp,
+  .cs-utterance-id {
+    font: 400 11px/16px var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-muted);
+    white-space: nowrap;
+  }
+
+  .cs-utterance-text {
+    margin: 0;
+    font: 400 13.5px/20px var(--font-sans);
+    color: var(--ink);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .cs-utterance.is-redacted .cs-utterance-text {
+    color: var(--ink-secondary);
+  }
+
+  .cs-sensitivity-shield {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding: 6px 9px;
+    border-radius: var(--r-control);
+    background: var(--watch-bg);
+    border: 1px solid var(--watch-border);
+    color: var(--watch-fg);
+    font: 500 11.5px/16px var(--font-sans);
+    min-width: 0;
+  }
+
+  .cs-sensitivity-tags {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    min-width: 0;
+  }
+
+  .cs-sensitivity-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: var(--r-control);
+    background: var(--canvas);
+    border: 1px solid var(--watch-border);
+    color: var(--watch-fg);
+    font: 600 10.5px/15px var(--font-mono);
+  }
+
+  .cs-red-flag-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: var(--r-control);
+    background: var(--crit-bg);
+    border: 1px solid var(--crit-border);
+    color: var(--crit-fg);
+    font: 600 11px/15px var(--font-sans);
+  }
+
+  .cs-turn-composer {
+    display: grid;
+    gap: 8px;
+    padding: 12px 14px;
+    background: var(--surface-warm);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-turn-composer-row {
+    display: flex;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .cs-turn-composer-row .input {
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+
+  /* ---------------------------------------------------------------------
+   * 5. Right Tabs & Live Medication / LASA Safety Cards
+   *    (.cs-right-tabs, .cs-alert-card)
+   * ------------------------------------------------------------------- */
+  .cs-right-tabs {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-right-tabs.seg,
+  .cs-right-tabs .seg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    padding: 2px;
+    background: var(--surface-subtle);
+    border-radius: var(--r-card);
+    max-width: 100%;
+  }
+
+  .cs-tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 11px;
+    border: 0;
+    border-radius: var(--r-control);
+    background: transparent;
+    color: var(--ink-secondary);
+    font: 500 12.5px/18px var(--font-sans);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .cs-tab-btn:hover:not(:disabled) {
+    color: var(--ink);
+  }
+
+  .cs-tab-btn.is-active {
+    background: var(--canvas);
+    color: var(--ink);
+    box-shadow: var(--shadow-seg);
+  }
+
+  .cs-alert-list {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-alert-card {
+    position: relative;
+    background: var(--canvas);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    padding: 14px 16px;
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  /* Block & WithdrawalRisk: crimson architectural top rule */
+  .cs-alert-card.is-block,
+  .cs-alert-card.verdict-block,
+  .cs-alert-card.is-withdrawal-risk,
+  .cs-alert-card.is-withdrawal_risk,
+  .cs-alert-card.verdict-withdrawal_risk {
+    border-color: var(--crit-border);
+    box-shadow: inset 0 2.5px 0 var(--crit-dot);
+  }
+
+  /* Warn: amber architectural top rule */
+  .cs-alert-card.is-warn,
+  .cs-alert-card.verdict-warn {
+    border-color: var(--watch-border);
+    box-shadow: inset 0 2px 0 var(--watch-dot);
+  }
+
+  /* Indeterminate: calm slate architectural top rule (zero violet) */
+  .cs-alert-card.is-indeterminate,
+  .cs-alert-card.verdict-indeterminate {
+    background: var(--surface-warm);
+    border-color: var(--hairline-strong);
+    box-shadow: inset 0 2px 0 var(--ink-muted);
+  }
+
+  /* Pass: calm green architectural top rule */
+  .cs-alert-card.is-pass,
+  .cs-alert-card.verdict-pass {
+    border-color: var(--ok-border);
+    box-shadow: inset 0 2px 0 var(--ok-dot);
+  }
+
+  .cs-alert-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    min-width: 0;
+  }
+
+  .cs-alert-titles {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 200px;
+  }
+
+  .cs-alert-med {
+    margin: 0;
+    font: 500 16.5px/22px var(--font-serif);
+    color: var(--ink);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .cs-alert-sig {
+    font: 400 13px/18px var(--font-sans);
+    color: var(--ink-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-alert-badges {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .cs-verdict-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--r-control);
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface-subtle);
+    color: var(--ink-secondary);
+    font: 600 11px/16px var(--font-sans);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .cs-verdict-pill.is-block,
+  .cs-verdict-pill.is-withdrawal-risk,
+  .cs-verdict-pill.is-withdrawal_risk {
+    background: var(--crit-bg);
+    border-color: var(--crit-border);
+    color: var(--crit-fg);
+  }
+
+  .cs-verdict-pill.is-warn {
+    background: var(--watch-bg);
+    border-color: var(--watch-border);
+    color: var(--watch-fg);
+  }
+
+  .cs-verdict-pill.is-indeterminate {
+    background: var(--surface-subtle);
+    border-color: var(--hairline-strong);
+    color: var(--ink-secondary);
+  }
+
+  .cs-verdict-pill.is-pass {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-fg);
+  }
+
+  .cs-lasa-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--r-control);
+    background: var(--watch-bg);
+    border: 1px solid var(--watch-border);
+    color: var(--watch-fg);
+    font: 600 11.5px/16px var(--font-mono);
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .cs-lasa-box {
+    padding: 8px 11px;
+    border-radius: var(--r-control);
+    background: var(--watch-bg);
+    border: 1px solid var(--watch-border);
+    border-left: 2px solid var(--watch-dot);
+    color: var(--watch-fg);
+    font: 400 12.5px/18px var(--font-sans);
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .cs-alert-headline {
+    margin: 0;
+    font: 600 13.5px/19px var(--font-sans);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-alert-card.is-block .cs-alert-headline,
+  .cs-alert-card.verdict-block .cs-alert-headline,
+  .cs-alert-card.is-withdrawal-risk .cs-alert-headline,
+  .cs-alert-card.is-withdrawal_risk .cs-alert-headline,
+  .cs-alert-card.verdict-withdrawal_risk .cs-alert-headline {
+    color: var(--crit-fg);
+  }
+
+  .cs-alert-detail {
+    margin: 0;
+    font: 400 13px/19px var(--font-sans);
+    color: var(--ink-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-alert-rules {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px 8px;
+    min-width: 0;
+  }
+
+  .cs-readback-box {
+    padding: 10px 12px;
+    border-radius: var(--r-control);
+    background: var(--surface-warm);
+    border: 1px solid var(--hairline);
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .cs-readback-summary {
+    margin: 0;
+    font: 500 12px/17px var(--font-mono);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-readback-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font: 500 12.5px/18px var(--font-sans);
+    color: var(--ink);
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  .cs-readback-check input[type="checkbox"] {
+    margin-top: 2px;
+    flex: none;
+  }
+
+  .cs-alert-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--hairline);
+    min-width: 0;
+  }
+
+  .cs-caregap-card {
+    padding: 12px 14px;
+    border: 1px solid var(--hairline);
+    border-left: 2px solid var(--watch-dot);
+    border-radius: var(--r-card);
+    background: var(--canvas);
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .cs-caregap-card.is-critical {
+    border-left-color: var(--crit-dot);
+  }
+
+  /* ---------------------------------------------------------------------
+   * 6. Bidirectional Linked-Evidence SOAP Note
+   *    (.cs-soap-section, .cs-soap-claim)
+   * ------------------------------------------------------------------- */
+  .cs-soap-note {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-soap-summary-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 10px 14px;
+    border-radius: var(--r-card);
+    background: var(--surface-warm);
+    border: 1px solid var(--hairline);
+    font: 400 12.5px/18px var(--font-sans);
+    color: var(--ink-secondary);
+    min-width: 0;
+  }
+
+  .cs-soap-section {
+    display: grid;
+    gap: 8px;
+    padding: 14px 16px;
+    background: var(--canvas);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-soap-section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--hairline);
+    min-width: 0;
+  }
+
+  .cs-soap-section-title {
+    margin: 0;
+    font: 600 11px/15px var(--font-sans);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink-muted);
+  }
+
+  .cs-soap-claims {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .cs-soap-claim {
+    display: grid;
+    gap: 6px;
+    padding: 10px 12px;
+    border: 1px solid var(--hairline);
+    border-left: 2px solid var(--hairline-strong);
+    border-radius: var(--r-card);
+    background: var(--canvas);
+    text-align: left;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    transition: background-color 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+  }
+
+  button.cs-soap-claim,
+  .cs-soap-claim.is-clickable {
+    cursor: pointer;
+  }
+
+  button.cs-soap-claim:hover:not(:disabled),
+  .cs-soap-claim.is-clickable:hover {
+    background: var(--surface-warm);
+    border-color: var(--hairline-strong);
+  }
+
+  button.cs-soap-claim:focus-visible {
+    box-shadow: var(--focus-ring);
+  }
+
+  .cs-soap-claim.is-direct_transcript,
+  .cs-soap-claim.is-direct-transcript {
+    border-left-color: var(--info-dot);
+  }
+
+  .cs-soap-claim.is-chart_verified,
+  .cs-soap-claim.is-chart-verified {
+    border-left-color: var(--ok-dot);
+  }
+
+  .cs-soap-claim.is-clinical_inference,
+  .cs-soap-claim.is-clinical-inference {
+    border-left-color: var(--watch-dot);
+  }
+
+  .cs-soap-claim.is-unsupported_flag,
+  .cs-soap-claim.is-unsupported-flag {
+    background: var(--crit-bg);
+    border-color: var(--crit-border);
+    border-left-color: var(--crit-dot);
+  }
+
+  .cs-soap-claim.is-active,
+  .cs-soap-claim.is-linked {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    border-left-color: var(--accent);
+  }
+
+  .cs-soap-claim-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+
+  .cs-soap-claim-text {
+    margin: 0;
+    font: 400 14px/21px var(--font-serif);
+    color: var(--ink);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .cs-claim-status,
+  .cs-verification-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: var(--r-control);
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface-warm);
+    color: var(--ink-secondary);
+    font: 600 10.5px/15px var(--font-sans);
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+  }
+
+  .cs-claim-status.is-direct_transcript,
+  .cs-claim-status.is-direct-transcript,
+  .cs-verification-pill.is-direct_transcript,
+  .cs-verification-pill.is-direct-transcript {
+    background: var(--info-bg);
+    border-color: var(--info-border);
+    color: var(--info-fg);
+  }
+
+  .cs-claim-status.is-chart_verified,
+  .cs-claim-status.is-chart-verified,
+  .cs-verification-pill.is-chart_verified,
+  .cs-verification-pill.is-chart-verified {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-fg);
+  }
+
+  .cs-claim-status.is-clinical_inference,
+  .cs-claim-status.is-clinical-inference,
+  .cs-verification-pill.is-clinical_inference,
+  .cs-verification-pill.is-clinical-inference {
+    background: var(--watch-bg);
+    border-color: var(--watch-border);
+    color: var(--watch-fg);
+  }
+
+  .cs-claim-status.is-unsupported_flag,
+  .cs-claim-status.is-unsupported-flag,
+  .cs-verification-pill.is-unsupported_flag,
+  .cs-verification-pill.is-unsupported-flag {
+    background: var(--crit-bg);
+    border-color: var(--crit-border);
+    color: var(--crit-fg);
+  }
+
+  .cs-soap-evidence,
+  .cs-evidence-chips {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px 8px;
+    min-width: 0;
+  }
+
+  .cs-utt-chip,
+  .cs-soap-link-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: var(--r-control);
+    border: 1px solid var(--hairline-strong);
+    background: var(--surface-warm);
+    color: var(--ink-secondary);
+    font: 500 11px/15px var(--font-mono);
+    cursor: pointer;
+    transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .cs-utt-chip:hover,
+  .cs-utt-chip.is-active,
+  .cs-soap-link-btn:hover,
+  .cs-soap-link-btn.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* ---------------------------------------------------------------------
+   * 7. Plain-Language Patient Visit Summary (PVS) & Teach-Back
+   *    (.cs-pvs-grid, .cs-med-action-badge, .cs-teachback-item, .cs-grade-badge)
+   * ------------------------------------------------------------------- */
+  .cs-pvs-panel {
+    display: grid;
+    gap: 14px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-pvs-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    min-width: 0;
+  }
+
+  .cs-grade-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: var(--r-dot);
+    border: 1px solid var(--ok-border);
+    background: var(--ok-bg);
+    color: var(--ok-fg);
+    font: 600 11.5px/16px var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .cs-grade-badge.is-watch,
+  .cs-grade-badge.is-elevated {
+    border-color: var(--watch-border);
+    background: var(--watch-bg);
+    color: var(--watch-fg);
+  }
+
+  .cs-pvs-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-pvs-span-full {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+
+  @container ehr-canvas (width < 620px) {
+    .cs-pvs-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 760px) {
+    .cs-pvs-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .cs-pvs-card {
+    padding: 14px 16px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    background: var(--canvas);
+    display: grid;
+    gap: 8px;
+    align-content: start;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-pvs-card.is-urgent {
+    background: var(--crit-bg);
+    border-color: var(--crit-border);
+    border-left: 3px solid var(--crit-dot);
+  }
+
+  .cs-pvs-list {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 5px;
+    font: 400 13.5px/20px var(--font-sans);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-pvs-card.is-urgent .cs-pvs-list {
+    color: var(--crit-fg);
+  }
+
+  .cs-pvs-med-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .cs-pvs-med-row {
+    padding: 10px 12px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    background: var(--surface-warm);
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .cs-pvs-med-row.is-avoid {
+    background: var(--crit-bg);
+    border-color: var(--crit-border);
+  }
+
+  .cs-pvs-med-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+
+  .cs-pvs-med-name {
+    font: 600 14px/20px var(--font-sans);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-med-action-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--r-control);
+    border: 1px solid var(--hairline-strong);
+    background: var(--canvas);
+    color: var(--ink);
+    font: 600 11px/16px var(--font-sans);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .cs-med-action-badge.is-start,
+  .cs-med-action-badge.action-start,
+  .cs-med-action-badge[data-action="start"] {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-fg);
+  }
+
+  .cs-med-action-badge.is-adjust,
+  .cs-med-action-badge.action-adjust,
+  .cs-med-action-badge[data-action="adjust"] {
+    background: var(--info-bg);
+    border-color: var(--info-border);
+    color: var(--info-fg);
+  }
+
+  .cs-med-action-badge.is-continue,
+  .cs-med-action-badge.action-continue,
+  .cs-med-action-badge[data-action="continue"] {
+    background: var(--surface-subtle);
+    border-color: var(--hairline-strong);
+    color: var(--ink-secondary);
+  }
+
+  .cs-med-action-badge.is-hold,
+  .cs-med-action-badge.action-hold,
+  .cs-med-action-badge[data-action="hold"] {
+    background: var(--watch-bg);
+    border-color: var(--watch-border);
+    color: var(--watch-fg);
+  }
+
+  .cs-med-action-badge.is-stop,
+  .cs-med-action-badge.action-stop,
+  .cs-med-action-badge[data-action="stop"] {
+    background: var(--watch-bg);
+    border-color: var(--watch-dot);
+    color: var(--watch-fg);
+  }
+
+  .cs-med-action-badge.is-avoid,
+  .cs-med-action-badge.action-avoid,
+  .cs-med-action-badge[data-action="avoid"] {
+    background: var(--crit-bg);
+    border-color: var(--crit-border);
+    color: var(--crit-fg);
+  }
+
+  .cs-teachback-list {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .cs-teachback-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 11px 13px;
+    border: 1px solid var(--hairline);
+    border-left: 2px solid var(--watch-dot);
+    border-radius: var(--r-card);
+    background: var(--surface-warm);
+    cursor: pointer;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .cs-teachback-item.is-confirmed {
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    border-left-color: var(--ok-dot);
+  }
+
+  .cs-teachback-item input[type="checkbox"] {
+    margin-top: 3px;
+    flex: none;
+  }
+
+  .cs-teachback-body {
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .cs-teachback-topic {
+    font: 600 13px/18px var(--font-sans);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-teachback-prompt {
+    margin: 0;
+    font: italic 400 13.5px/20px var(--font-serif);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-teachback-expected {
+    margin: 0;
+    font: 400 12px/17px var(--font-sans);
+    color: var(--ink-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .cs-redaction-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 9px 12px;
+    border-radius: var(--r-control);
+    background: var(--surface-warm);
+    border: 1px solid var(--hairline-strong);
+    font: 400 12.5px/18px var(--font-sans);
+    color: var(--ink-secondary);
+    min-width: 0;
+  }
+
+  /* ---------------------------------------------------------------------
+   * 8. PatientConversationHub (.pvh-grid, .pvh-agenda-form, .pvh-summary-card)
+   * ------------------------------------------------------------------- */
+  .pvh-root {
+    container-type: inline-size;
+    container-name: ehr-canvas;
+    display: grid;
+    gap: 18px;
+    align-content: start;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .pvh-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    gap: 20px;
+    align-items: start;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .pvh-grid > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  @media (max-width: 920px) {
+    .pvh-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @container ehr-canvas (width < 720px) {
+    .pvh-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .pvh-agenda-form {
+    background: var(--canvas);
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    padding: 18px 20px;
+    display: grid;
+    gap: 14px;
+    align-content: start;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .pvh-field {
+    display: grid;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .pvh-label {
+    font: 600 12px/16px var(--font-sans);
+    color: var(--ink-secondary);
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    min-width: 0;
+  }
+
+  .pvh-item-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .pvh-item-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-card);
+    background: var(--surface-warm);
+    min-width: 0;
+  }
+
+  .pvh-item-main {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 6px;
+  }
+
+  .pvh-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--hairline);
+    min-width: 0;
+  }
+
+  .pvh-summary-list {
+    display: grid;
+    gap: 14px;
+    align-content: start;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .pvh-summary-card {
+    background: var(--canvas);
+    border: 1px solid var(--hairline);
+    border-top: 2px solid var(--ok-dot);
+    border-radius: var(--r-card);
+    padding: 18px 20px;
+    display: grid;
+    gap: 14px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .pvh-summary-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--hairline);
+    min-width: 0;
+  }
+
+  .pvh-summary-title {
+    margin: 0;
+    font: 500 18px/24px var(--font-serif);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .pvh-summary-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font: 400 12.5px/18px var(--font-sans);
+    color: var(--ink-secondary);
+  }
+
+  .pvh-section {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .pvh-section-title {
+    margin: 0;
+    font: 600 11px/15px var(--font-sans);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink-muted);
+  }
+
+  .pvh-list {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 4px;
+    font: 400 14px/21px var(--font-sans);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .pvh-urgent-box {
+    padding: 12px 14px;
+    border-radius: var(--r-card);
+    background: var(--crit-bg);
+    border: 1px solid var(--crit-border);
+    border-left: 3px solid var(--crit-dot);
+    color: var(--crit-fg);
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .pvh-urgent-box .pvh-list {
+    color: var(--crit-fg);
+  }
+
+  .pvh-sensitive-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 10px 14px;
+    border-radius: var(--r-card);
+    background: var(--surface-warm);
+    border: 1px solid var(--hairline);
+    font: 400 12.5px/18px var(--font-sans);
+    color: var(--ink-secondary);
+    min-width: 0;
+  }
+
+  .pvh-empty {
+    margin: 0;
+    padding: 24px 16px;
+    text-align: center;
+    font: 400 13.5px/20px var(--font-sans);
+    color: var(--ink-muted);
+    background: var(--surface-warm);
+    border: 1px dashed var(--hairline-strong);
+    border-radius: var(--r-card);
+  }
+}

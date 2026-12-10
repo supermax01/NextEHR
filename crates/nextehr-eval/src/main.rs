@@ -112,10 +112,12 @@ async fn main() {
     let g15 = run_gate15_v08_ehr_workflows(&lex, now).await;
     let g16 = run_gate16_v09_modern_ehr_suite(&lex, now).await;
     let g17 = run_gate17_v10_standard_ehr_and_postgres(&lex, now).await;
+    let g18 = run_gate18_conversation_studio_and_postgres(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
     let gates = [
-        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14, &g15, &g16, &g17,
+        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14, &g15, &g16,
+        &g17, &g18,
     ];
     let mut all_ok = true;
     for g in &gates {
@@ -11166,7 +11168,7 @@ async fn run_gate17_v10_standard_ehr_and_postgres(
                 }
                 Err(e) => {
                     c.check(
-                        "[PG16] Open isolated PostgreSQL 16 schema and run migrations v001-v003",
+                        "[PG16] Open isolated PostgreSQL 16 schema and run migrations v001-v004",
                         false,
                         &format!("open_postgres_in_schema failed: {}", e),
                     );
@@ -11231,7 +11233,7 @@ async fn execute_gate17_suite(
         .to_string();
 
     // =========================================================================
-    // Check 1: Migrations v001-v003 + SHA-256 Checksums, Non-FHIR Pinned Invariants & 0 Sensitive Index Rows
+    // Check 1: Migrations v001-v004 + SHA-256 Checksums, Non-FHIR Pinned Invariants & 0 Sensitive Index Rows
     // =========================================================================
     let (s_db, db_v, _) = g17_http(
         &app,
@@ -11243,7 +11245,7 @@ async fn execute_gate17_suite(
     )
     .await;
     let migs_ok = db_v["migrations"].as_array().is_some_and(|migs| {
-        migs.len() == 3
+        migs.len() == 4
             && migs[0]["version"]
                 .as_str()
                 .is_some_and(|v| v.starts_with("v001"))
@@ -11253,6 +11255,9 @@ async fn execute_gate17_suite(
             && migs[2]["version"]
                 .as_str()
                 .is_some_and(|v| v.starts_with("v003"))
+            && migs[3]["version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("v004"))
             && migs.iter().all(|m| {
                 m["checksum_sha256"]
                     .as_str()
@@ -11308,7 +11313,7 @@ async fn execute_gate17_suite(
 
     c.check(
         &format!(
-            "[{}] Check 1: Migrations v001-v003 SHA-256 checksums, db-status ({}), pinned Maria/David/Worklist invariants & 0 sensitive index rows",
+            "[{}] Check 1: Migrations v001-v004 SHA-256 checksums, db-status ({}), pinned Maria/David/Worklist invariants & 0 sensitive index rows",
             tag, expected_engine
         ),
         s_db == StatusCode::OK
@@ -13462,6 +13467,931 @@ async fn execute_gate17_suite(
             pg_core_smoke_ok,
             missing_v2_fails_closed,
             reopen_decrypt_ok
+        ),
+    );
+}
+
+async fn run_gate18_conversation_studio_and_postgres(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    println!(
+        "\n[Gate 18] Patient-Clinician Conversation Studio, LASA Tall-Man Guard, Part 2 Scrubbed PVS & SQLite + PostgreSQL 16 Parity"
+    );
+    let mut c = EvalCounter::new("Gate 18: Conversation Studio (SQLite + PG16)");
+
+    let hmac_secret = b"gate18-hmac-audit-secret-32bytes!".to_vec();
+    let kek_secret = b"gate18-master-kek-root-32bytes!!";
+
+    // ---- Pass 1: File-backed SQLite ----
+    let rand_suffix: u64 = rand::rng().random();
+    let sqlite_path = std::env::temp_dir().join(format!(
+        "nextehr_gate18_{}_{:016x}.db",
+        std::process::id(),
+        rand_suffix
+    ));
+    let sqlite_ring: Arc<dyn KeyProvider> =
+        Arc::new(MultiVersionKeyRing::dev_ring_from_secret(kek_secret));
+    let sqlite_store = SqliteFhirStore::open_sqlite_with_key_provider(
+        Some(&sqlite_path),
+        hmac_secret.clone(),
+        sqlite_ring,
+    )
+    .expect("open Gate 18 SQLite store");
+
+    execute_gate18_suite(&mut c, "SQLite", "sqlite", sqlite_store, lex, now).await;
+
+    for ext in ["", "-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{}{}", sqlite_path.display(), ext));
+        let _ = std::fs::remove_file(p);
+    }
+
+    // ---- Pass 2: Isolated PostgreSQL 16 Schema (`NEXTEHR_TEST_POSTGRES_URL` / `NEXTEHR_REQUIRE_POSTGRES`) ----
+    let require_pg = std::env::var("NEXTEHR_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let pg_url = std::env::var("NEXTEHR_TEST_POSTGRES_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match (require_pg, pg_url) {
+        (true, None) => {
+            c.check(
+                "[PG16] NEXTEHR_REQUIRE_POSTGRES=1 requires non-empty NEXTEHR_TEST_POSTGRES_URL",
+                false,
+                "NEXTEHR_TEST_POSTGRES_URL is unset or empty while NEXTEHR_REQUIRE_POSTGRES=1",
+            );
+        }
+        (_, Some(url)) => {
+            let schema_rand: u64 = rand::rng().random();
+            let schema_name = format!("nextehr_g18_{:016x}", schema_rand);
+            let pg_ring: Arc<dyn KeyProvider> =
+                Arc::new(MultiVersionKeyRing::dev_ring_from_secret(kek_secret));
+            match SqliteFhirStore::open_postgres_in_schema(
+                &url,
+                &schema_name,
+                hmac_secret,
+                pg_ring,
+                DataClass::SyntheticOnly,
+            ) {
+                Ok(pg_store) => {
+                    execute_gate18_suite(&mut c, "PG16", "postgres", pg_store.clone(), lex, now)
+                        .await;
+                    let _ = pg_store.drop_isolated_postgres_schema();
+                }
+                Err(e) => {
+                    c.check(
+                        "[PG16] Open isolated PostgreSQL 16 schema and run migrations v001-v004",
+                        false,
+                        &format!("open_postgres_in_schema failed: {}", e),
+                    );
+                }
+            }
+        }
+        (false, None) => {
+            println!(
+                "  [INFO] NEXTEHR_TEST_POSTGRES_URL not set and NEXTEHR_REQUIRE_POSTGRES!=1; skipping live PG16 pass"
+            );
+        }
+    }
+
+    c
+}
+
+async fn execute_gate18_suite(
+    c: &mut EvalCounter,
+    tag: &str,
+    expected_engine: &str,
+    store: SqliteFhirStore,
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) {
+    seed_synthetic_patients(&store, now).expect("seed_synthetic_patients");
+    ensure_v10_demo_fixtures(&store, now).expect("ensure_v10_demo_fixtures");
+
+    let app_state = AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    );
+    let app = build_router(app_state);
+
+    let clin_jwt = eval_staff_login(&app, "clinician-demo-1", "4829").await;
+    let frontdesk_jwt = eval_staff_login(&app, "frontdesk-demo-1", "4829").await;
+    let admin1_jwt = eval_staff_login(&app, "admin-demo-1", "4829").await;
+
+    let (_, maria_login_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        &[],
+        Some(json!({ "patient_id": MARIA_ID, "passcode": "1234" })),
+    )
+    .await;
+    let maria_jwt = maria_login_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (_, david_login_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        &[],
+        Some(json!({ "patient_id": DAVID_ID, "passcode": "1234" })),
+    )
+    .await;
+    let david_jwt = david_login_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // =========================================================================
+    // Check 1: Migrations v001-v004 verified & schema shred table coverage
+    // =========================================================================
+    let (s_db, db_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/system/db-status",
+        Some(&admin1_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let migs_ok = s_db == StatusCode::OK
+        && db_v["engine"].as_str() == Some(expected_engine)
+        && db_v["migrations"].as_array().is_some_and(|migs| {
+            migs.len() == 4
+                && migs[0]["version"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("v001"))
+                && migs[1]["version"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("v002"))
+                && migs[2]["version"]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("v003"))
+                && migs[3]["version"]
+                    .as_str()
+                    .is_some_and(|v| v == "v004_conversation_studio")
+                && migs.iter().all(|m| {
+                    m["checksum_sha256"].as_str().is_some_and(|h| {
+                        h.len() == 64 && h.chars().all(|ch| ch.is_ascii_hexdigit())
+                    })
+                })
+        });
+    let shred_meta_ok = store.verify_shred_table_coverage_for_test().is_ok();
+
+    c.check(
+        &format!(
+            "[{}] Check 1: Migrations v001-v004 (v004_conversation_studio) SHA-256 checksums & schema shred coverage verified",
+            tag
+        ),
+        migs_ok && shred_meta_ok,
+        &format!(
+            "s_db={} migs_ok={} shred_meta_ok={} db_v={}",
+            s_db, migs_ok, shred_meta_ok, db_v
+        ),
+    );
+
+    // =========================================================================
+    // Check 2: Patient GET/POST /visit-agenda encrypted persistence & cross-patient 403
+    // =========================================================================
+    let (s_get_ag_init, ag_init_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patient/{}/visit-agenda", MARIA_ID),
+        Some(&maria_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let seeded_items_len = ag_init_v["agenda"]["items"].as_array().map_or(0, Vec::len);
+
+    // Cross-patient David reading or writing Maria's visit agenda -> 403 Forbidden
+    let (s_david_cross_get, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patient/{}/visit-agenda", MARIA_ID),
+        Some(&david_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_david_cross_post, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/visit-agenda", MARIA_ID),
+        Some(&david_jwt),
+        &[],
+        Some(json!({
+            "preferred_language": "English",
+            "symptom_changes": "Unauthorized cross-patient write",
+            "items": [{ "prompt": "Should fail", "category": "medications" }]
+        })),
+    )
+    .await;
+
+    let (s_post_ag, ag_saved_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/visit-agenda", MARIA_ID),
+        Some(&maria_jwt),
+        &[],
+        Some(json!({
+            "preferred_language": "Spanish / English bilingual",
+            "symptom_changes": "Evening ankle swelling, urinary burning x2 days, and forearm bruising.",
+            "caregiver_note": "Daughter Sofia requests plain-language kidney-safe pill list.",
+            "items": [
+                {
+                    "item_id": "ag-maria-1",
+                    "prompt": "Why are my ankles swelling and did my kidney eGFR lab get worse?",
+                    "category": "symptoms_and_labs"
+                },
+                {
+                    "item_id": "ag-maria-2",
+                    "prompt": "Which antibiotic and pain medicine are safe with my allergies, and can I stop Warfarin for bruising?",
+                    "category": "medications"
+                }
+            ]
+        })),
+    )
+    .await;
+    let (s_reload_ag, ag_reload_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patient/{}/visit-agenda", MARIA_ID),
+        Some(&maria_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let no_plain_sofia = store
+        .scan_all_plaintext_columns_for_test("Sofia requests plain-language")
+        .is_ok_and(|hits| hits.is_empty());
+
+    c.check(
+        &format!(
+            "[{}] Check 2: Patient GET/POST /visit-agenda encrypts & reloads agenda at rest and enforces 403 cross-patient isolation",
+            tag
+        ),
+        s_get_ag_init == StatusCode::OK
+            && seeded_items_len == 2
+            && s_david_cross_get == StatusCode::FORBIDDEN
+            && s_david_cross_post == StatusCode::FORBIDDEN
+            && s_post_ag == StatusCode::OK
+            && s_reload_ag == StatusCode::OK
+            && ag_saved_v["agenda"]["items"].as_array().map_or(0, Vec::len) == 2
+            && ag_reload_v["agenda"]["caregiver_note"]
+                .as_str()
+                .is_some_and(|n| n.contains("Sofia"))
+            && no_plain_sofia,
+        &format!(
+            "init={}/{} cross_get={} cross_post={} post={} reload={} no_plain={}",
+            s_get_ag_init,
+            seeded_items_len,
+            s_david_cross_get,
+            s_david_cross_post,
+            s_post_ag,
+            s_reload_ag,
+            no_plain_sofia
+        ),
+    );
+
+    // =========================================================================
+    // Check 3: Clinician GET /conversation/context surfaces agenda + sample scripts
+    // =========================================================================
+    let (s_ctx, ctx_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversation/context",
+            MARIA_ID
+        ),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let scripts_arr = ctx_v["sample_scripts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let maria_ckd_script = scripts_arr
+        .iter()
+        .find(|s| s["script_id"].as_str() == Some("maria-ckd-infection-review"))
+        .cloned();
+    let maria_redflag_script = scripts_arr
+        .iter()
+        .find(|s| s["script_id"].as_str() == Some("maria-chest-pain-urgent"))
+        .cloned();
+    let ctx_readset_ok = ctx_v["safety_readset_sha256"]
+        .as_str()
+        .is_some_and(|h| h.len() == 64 && h.chars().all(|ch| ch.is_ascii_hexdigit()));
+    let ctx_agenda_ok = ctx_v["agenda"]["items"].as_array().map_or(0, Vec::len) == 2;
+
+    c.check(
+        &format!(
+            "[{}] Check 3: Clinician GET /conversation/context surfaces encrypted pre-visit agenda, 64-hex readset & simulated scripts",
+            tag
+        ),
+        s_ctx == StatusCode::OK
+            && ctx_readset_ok
+            && ctx_agenda_ok
+            && maria_ckd_script.is_some()
+            && maria_redflag_script.is_some(),
+        &format!(
+            "s_ctx={} readset_ok={} agenda_ok={} scripts_len={}",
+            s_ctx,
+            ctx_readset_ok,
+            ctx_agenda_ok,
+            scripts_arr.len()
+        ),
+    );
+
+    // =========================================================================
+    // Check 4: POST /conversations/analyze live Block, LASA, Withdrawal, Part 2, SOAP, PVS grade & Red Flag
+    // =========================================================================
+    let ckd_utts = maria_ckd_script
+        .as_ref()
+        .map(|s| s["utterances"].clone())
+        .unwrap_or_else(|| json!([]));
+    let (s_an, an_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversations/analyze",
+            MARIA_ID
+        ),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "conversation_id": "conv-maria-g18-1",
+            "utterances": ckd_utts
+        })),
+    )
+    .await;
+
+    let med_alerts = an_v["medication_alerts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let amox_blocked = med_alerts.iter().any(|a| {
+        a["medication_name"]
+            .as_str()
+            .is_some_and(|m| m.to_lowercase().contains("amoxicillin"))
+            && a["verdict"].as_str() == Some("block")
+    });
+    let ibu_blocked = med_alerts.iter().any(|a| {
+        a["medication_name"]
+            .as_str()
+            .is_some_and(|m| m.to_lowercase().contains("ibuprofen"))
+            && a["verdict"].as_str() == Some("block")
+    });
+    let hydral_lasa = an_v["lasa_warnings"].as_array().is_some_and(|lw| {
+        lw.iter().any(|w| {
+            w["tall_man_label"]
+                .as_str()
+                .is_some_and(|t| t.contains("hydrALAZINE") && t.contains("hydrOXYzine"))
+        })
+    });
+    let warf_withdrawal = med_alerts.iter().any(|a| {
+        a["intent_kind"].as_str() == Some("discontinue_or_hold")
+            && a["medication_name"]
+                .as_str()
+                .is_some_and(|m| m.to_lowercase().contains("warfarin"))
+            && a["verdict"].as_str() == Some("withdrawal_risk")
+    });
+    let part2_redacted = an_v["utterances"].as_array().is_some_and(|utts| {
+        utts.iter().any(|u| {
+            u["text"]
+                .as_str()
+                .is_some_and(|t| t.to_lowercase().contains("buprenorphine"))
+                && u["redact_from_general_share"].as_bool() == Some(true)
+                && u["sensitivity_hits"].as_array().is_some_and(|hits| {
+                    hits.iter()
+                        .any(|h| h["tag"].as_str() == Some("substance_use_part2"))
+                })
+        })
+    });
+    let agenda_addressed = an_v["agenda_coverage"].as_array().is_some_and(|items| {
+        items.len() == 2
+            && items
+                .iter()
+                .all(|i| i["status"].as_str() == Some("addressed"))
+    });
+    let soap_zero_unsupported = an_v["linked_soap_note"]["unsupported_count"].as_u64() == Some(0)
+        && an_v["linked_soap_note"]["verified_count"]
+            .as_u64()
+            .is_some_and(|n| n >= 5);
+    let pvs_grade_ok = an_v["patient_visit_summary"]["plain_language_grade"]
+        .as_f64()
+        .is_some_and(|g| (1.0..=9.5).contains(&g));
+
+    // Patient acute chest pain red-flag script
+    let rf_utts = maria_redflag_script
+        .as_ref()
+        .map(|s| s["utterances"].clone())
+        .unwrap_or_else(|| json!([]));
+    let (s_rf_an, rf_an_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversations/analyze",
+            MARIA_ID
+        ),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "conversation_id": "conv-maria-redflag-g18",
+            "utterances": rf_utts
+        })),
+    )
+    .await;
+    let red_flag_ok = s_rf_an == StatusCode::OK
+        && rf_an_v["emergency_red_flag_triggered"].as_bool() == Some(true)
+        && rf_an_v["red_flag_alerts"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty())
+        && rf_an_v["emergency_banner"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty());
+
+    c.check(
+        &format!(
+            "[{}] Check 4: Live /conversations/analyze catches Amoxicillin+Ibuprofen Block, Hydralazine LASA, Warfarin WithdrawalRisk, Part 2 auto-redact, 0-unsupported SOAP, PVS grade & acute Red-Flag",
+            tag
+        ),
+        s_an == StatusCode::OK
+            && amox_blocked
+            && ibu_blocked
+            && hydral_lasa
+            && warf_withdrawal
+            && part2_redacted
+            && agenda_addressed
+            && soap_zero_unsupported
+            && pvs_grade_ok
+            && red_flag_ok,
+        &format!(
+            "s_an={} amox={} ibu={} lasa={} warf={} part2={} agenda={} soap={} grade={} rf={}",
+            s_an,
+            amox_blocked,
+            ibu_blocked,
+            hydral_lasa,
+            warf_withdrawal,
+            part2_redacted,
+            agenda_addressed,
+            soap_zero_unsupported,
+            pvs_grade_ok,
+            red_flag_ok
+        ),
+    );
+
+    // =========================================================================
+    // Check 5: POST /conversations enforces 422 consent gate, encrypts session & writes zero-PHI audit rows
+    // =========================================================================
+    let (s_no_consent, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/conversations", MARIA_ID),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "conversation_id": "conv-maria-g18-unconsented",
+            "consent": {
+                "acknowledged": true,
+                "mode": "verbal_confirmed",
+                "state_notice_ack": false,
+                "patient_or_proxy_name": "Maria Elena Garcia"
+            },
+            "utterances": ckd_utts
+        })),
+    )
+    .await;
+
+    let (s_save_conv, save_conv_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/conversations", MARIA_ID),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "conversation_id": "conv-maria-g18-saved",
+            "consent": {
+                "acknowledged": true,
+                "mode": "verbal_confirmed",
+                "state_notice_ack": true,
+                "patient_or_proxy_name": "Maria Elena Garcia"
+            },
+            "utterances": ckd_utts
+        })),
+    )
+    .await;
+    let saved_conv_id = save_conv_v["conversation"]["conversation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let no_plain_utt = store
+        .scan_all_plaintext_columns_for_test("opioid use disorder recovery clinic")
+        .is_ok_and(|hits| hits.is_empty());
+
+    let maria_audits = store.list_audit_events(MARIA_ID).unwrap_or_default();
+    let has_audit_actions = [
+        "PATIENT_VISIT_AGENDA_UPDATED",
+        "CONVERSATION_SAFETY_ANALYZED",
+        "CONVERSATION_CONSENT_RECORDED",
+        "CONVERSATION_SESSION_SAVED",
+    ]
+    .iter()
+    .all(|act| maria_audits.iter().any(|ev| ev.action == *act));
+    let audit_blob = serde_json::to_string(&maria_audits)
+        .unwrap_or_default()
+        .to_lowercase();
+    let audit_zero_phi = [
+        "amoxicillin",
+        "ibuprofen",
+        "hydralazine",
+        "warfarin",
+        "buprenorphine",
+        "ceftriaxone",
+        "ankle swelling",
+        "opioid use disorder",
+    ]
+    .iter()
+    .all(|forbidden| !audit_blob.contains(forbidden));
+    let audit_chain_ok = store.verify_audit_chain().is_ok();
+
+    c.check(
+        &format!(
+            "[{}] Check 5: POST /conversations rejects unacknowledged consent (422), saves encrypted session ({}) & appends zero-PHI HMAC audit rows",
+            tag, s_save_conv
+        ),
+        s_no_consent == StatusCode::UNPROCESSABLE_ENTITY
+            && matches!(s_save_conv, StatusCode::CREATED | StatusCode::OK)
+            && saved_conv_id == "conv-maria-g18-saved"
+            && no_plain_utt
+            && has_audit_actions
+            && audit_zero_phi
+            && audit_chain_ok,
+        &format!(
+            "no_consent={} save={} conv_id={} no_plain={} actions={} zero_phi={} chain={}",
+            s_no_consent,
+            s_save_conv,
+            saved_conv_id,
+            no_plain_utt,
+            has_audit_actions,
+            audit_zero_phi,
+            audit_chain_ok
+        ),
+    );
+
+    // =========================================================================
+    // Check 6: POST /publish-pvs Teach-Back gate + scrubbed PVS on GET /patient/{id}/visit-summaries
+    // =========================================================================
+    let (s_pvs_unconfirmed, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversations/{}/publish-pvs",
+            MARIA_ID, saved_conv_id
+        ),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "require_teach_back_confirm": true
+        })),
+    )
+    .await;
+
+    let (s_pvs_pub, pub_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversations/{}/publish-pvs",
+            MARIA_ID, saved_conv_id
+        ),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "require_teach_back_confirm": true,
+            "confirm_all_teach_back": true
+        })),
+    )
+    .await;
+
+    let (s_pat_pvs, pat_pvs_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patient/{}/visit-summaries", MARIA_ID),
+        Some(&maria_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_david_pvs_cross, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patient/{}/visit-summaries", MARIA_ID),
+        Some(&david_jwt),
+        &[],
+        None,
+    )
+    .await;
+
+    let summaries_arr = pat_pvs_v["summaries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let first_pvs = summaries_arr.first().cloned().unwrap_or(Value::Null);
+    let has_avoid_rows = first_pvs["medication_actions"]
+        .as_array()
+        .is_some_and(|acts| {
+            let avoid_amox = acts.iter().any(|m| {
+                m["action"].as_str() == Some("avoid")
+                    && m["medication_name"]
+                        .as_str()
+                        .is_some_and(|n| n.to_lowercase().contains("amoxicillin"))
+            });
+            let avoid_ibu = acts.iter().any(|m| {
+                m["action"].as_str() == Some("avoid")
+                    && m["medication_name"]
+                        .as_str()
+                        .is_some_and(|n| n.to_lowercase().contains("ibuprofen"))
+            });
+            avoid_amox && avoid_ibu
+        });
+    let redacted_cnt = first_pvs["redacted_sensitive_count"].as_u64().unwrap_or(0);
+    let pvs_serialized_low = serde_json::to_string(&first_pvs)
+        .unwrap_or_default()
+        .to_lowercase();
+    let part2_scrubbed_clean = !pvs_serialized_low.contains("buprenorphine")
+        && !pvs_serialized_low.contains("opioid use disorder");
+    let pub_audit_ok = store
+        .list_audit_events(MARIA_ID)
+        .unwrap_or_default()
+        .iter()
+        .any(|ev| ev.action == "PATIENT_VISIT_SUMMARY_PUBLISHED");
+
+    c.check(
+        &format!(
+            "[{}] Check 6: POST /publish-pvs enforces Teach-Back (422 -> 200) and GET /visit-summaries serves scrubbed PVS with Avoid rows & 0 Part 2 leakage",
+            tag
+        ),
+        s_pvs_unconfirmed == StatusCode::UNPROCESSABLE_ENTITY
+            && s_pvs_pub == StatusCode::OK
+            && pub_v["conversation"]["pvs_published"].as_bool() == Some(true)
+            && s_pat_pvs == StatusCode::OK
+            && s_david_pvs_cross == StatusCode::FORBIDDEN
+            && summaries_arr.len() == 1
+            && has_avoid_rows
+            && redacted_cnt >= 1
+            && part2_scrubbed_clean
+            && pub_audit_ok,
+        &format!(
+            "unconf={} pub={} pat_pvs={} cross={} len={} avoid={} redacted={} clean={} audit={}",
+            s_pvs_unconfirmed,
+            s_pvs_pub,
+            s_pat_pvs,
+            s_david_pvs_cross,
+            summaries_arr.len(),
+            has_avoid_rows,
+            redacted_cnt,
+            part2_scrubbed_clean,
+            pub_audit_ok
+        ),
+    );
+
+    // =========================================================================
+    // Check 7: FrontDesk RBAC 403 & cross-facility ABAC 403 enforcement
+    // =========================================================================
+    let (s_fd_ctx, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversation/context",
+            MARIA_ID
+        ),
+        Some(&frontdesk_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_fd_an, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversations/analyze",
+            MARIA_ID
+        ),
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({ "raw_transcript": "Clinician: Hello Maria." })),
+    )
+    .await;
+    let (s_fd_save, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/conversations", MARIA_ID),
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({
+            "consent": { "acknowledged": true, "mode": "verbal_confirmed", "state_notice_ack": true, "patient_or_proxy_name": "Maria" },
+            "raw_transcript": "Clinician: Hello Maria."
+        })),
+    )
+    .await;
+    let (s_fd_pub, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversations/{}/publish-pvs",
+            MARIA_ID, saved_conv_id
+        ),
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({})),
+    )
+    .await;
+
+    // Cross-facility ABAC: fac-north (unaffiliated staff facility) AND fac-west (Maria is fac-main only) -> 403
+    let (s_abac_north, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversation/context",
+            MARIA_ID
+        ),
+        Some(&clin_jwt),
+        &[("x-facility-id", "fac-north")],
+        None,
+    )
+    .await;
+    let (s_abac_west, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversation/context",
+            MARIA_ID
+        ),
+        Some(&clin_jwt),
+        &[("x-facility-id", "fac-west")],
+        None,
+    )
+    .await;
+
+    c.check(
+        &format!(
+            "[{}] Check 7: FrontDesk RBAC (403 on all 4 clinician conversation routes) & cross-facility ABAC (fac-north & fac-west -> 403) enforced",
+            tag
+        ),
+        s_fd_ctx == StatusCode::FORBIDDEN
+            && s_fd_an == StatusCode::FORBIDDEN
+            && s_fd_save == StatusCode::FORBIDDEN
+            && s_fd_pub == StatusCode::FORBIDDEN
+            && s_abac_north == StatusCode::FORBIDDEN
+            && s_abac_west == StatusCode::FORBIDDEN,
+        &format!(
+            "fd=({},{},{},{}) abac=({},{})",
+            s_fd_ctx, s_fd_an, s_fd_save, s_fd_pub, s_abac_north, s_abac_west
+        ),
+    );
+
+    // =========================================================================
+    // Check 8: Patient Vault Crypto-Shredding purges patient_visit_agendas & encounter_conversations (0 residual rows)
+    // =========================================================================
+    let (s_reg, reg_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/patients",
+        Some(&clin_jwt),
+        &[("idempotency-key", "g18-disp-register-1")],
+        Some(json!({
+            "given_name": "Mateo",
+            "family_name": "Solis",
+            "birth_date": "1979-11-04",
+            "gender": "male",
+            "portal_passcode": "6543"
+        })),
+    )
+    .await;
+    let disp_id = reg_v["patient_id"].as_str().unwrap_or_default().to_string();
+
+    let (_, disp_login_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        &[],
+        Some(json!({ "patient_id": disp_id, "passcode": "6543" })),
+    )
+    .await;
+    let disp_jwt = disp_login_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (s_disp_ag, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/visit-agenda", disp_id),
+        Some(&disp_jwt),
+        &[],
+        Some(json!({
+            "preferred_language": "English",
+            "symptom_changes": "Mild morning headache.",
+            "items": [{ "prompt": "Should I track home blood pressure?", "category": "hypertension" }]
+        })),
+    )
+    .await;
+
+    let (s_disp_conv, disp_conv_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/conversations", disp_id),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "conversation_id": "conv-disp-g18-1",
+            "consent": {
+                "acknowledged": true,
+                "mode": "verbal_confirmed",
+                "state_notice_ack": true,
+                "patient_or_proxy_name": "Mateo Solis"
+            },
+            "raw_transcript": "Patient: Should I track my blood pressure at home?\nClinician: Yes, check morning and evening blood pressure and bring your log.\nPatient: To repeat back, I will log morning and evening blood pressure."
+        })),
+    )
+    .await;
+    let disp_conv_id = disp_conv_v["conversation"]["conversation_id"]
+        .as_str()
+        .unwrap_or_default();
+    let (s_disp_pub, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversations/{}/publish-pvs",
+            disp_id, disp_conv_id
+        ),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({ "confirm_all_teach_back": true })),
+    )
+    .await;
+
+    // Patient self crypto-shred (`DELETE /api/v1/patient/{id}/vault`)
+    let (s_disp_shred, _, _) = g17_http(
+        &app,
+        "DELETE",
+        &format!("/api/v1/patient/{}/vault", disp_id),
+        Some(&disp_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let residual_after_shred = store
+        .count_patient_residual_rows_for_test(&disp_id)
+        .unwrap_or(-1);
+    let (s_after_shred_ctx, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversation/context",
+            disp_id
+        ),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let final_chain_ok = store.verify_audit_chain().is_ok();
+
+    c.check(
+        &format!(
+            "[{}] Check 8: Patient vault crypto-shredding purges patient_visit_agendas & encounter_conversations (0 residual rows) & blocks resurrection (410)",
+            tag
+        ),
+        s_reg == StatusCode::CREATED
+            && s_disp_ag == StatusCode::OK
+            && matches!(s_disp_conv, StatusCode::CREATED | StatusCode::OK)
+            && s_disp_pub == StatusCode::OK
+            && s_disp_shred == StatusCode::OK
+            && residual_after_shred == 0
+            && s_after_shred_ctx == StatusCode::GONE
+            && final_chain_ok,
+        &format!(
+            "reg={} ag={} conv={} pub={} shred={} residual={} post_ctx={} chain={}",
+            s_reg,
+            s_disp_ag,
+            s_disp_conv,
+            s_disp_pub,
+            s_disp_shred,
+            residual_after_shred,
+            s_after_shred_ctx,
+            final_chain_ok
         ),
     );
 }

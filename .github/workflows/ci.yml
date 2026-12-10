@@ -11,7 +11,7 @@ env:
 
 jobs:
   rust:
-    name: Rust Fmt, Clippy, Guards, Tests & 17-Gate Eval (SQLite + PostgreSQL 16)
+    name: Rust Fmt, Clippy, Guards, Tests & 18-Gate Eval (SQLite + PostgreSQL 16)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -50,7 +50,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace unit tests (SQLite + PostgreSQL 16)
         run: cargo test --workspace --locked
-      - name: Run 17-gate safety, security, RBAC & dual-engine eval harness
+      - name: Run 18-gate safety, security, RBAC & dual-engine eval harness
         run: cargo run --locked -p nextehr-eval
 
   frontend:

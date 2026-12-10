@@ -4,6 +4,7 @@ use crate::store::{
 };
 use chrono::{DateTime, Duration, Utc};
 use nextehr_core::consent::ConsentGrant;
+use nextehr_core::conversation::default_visit_agenda_for_patient;
 use nextehr_core::ehr_v10::{
     AppointmentRecord, AppointmentStatus, CoverageRecord, FacilityRecord, SuperbillDiagnosis,
     SuperbillLineItem, SuperbillRecord, US_CORE_ETHNICITY_EXTENSION_URL,
@@ -227,6 +228,11 @@ fn seed_v10_non_fhir_demo_tables(
             created_at: now - Duration::days(180),
             updated_at: now - Duration::days(30),
         })?;
+        if store.get_patient_visit_agenda(MARIA_ID)?.is_none()
+            && let Some(agenda) = default_visit_agenda_for_patient(MARIA_ID, now)
+        {
+            store.upsert_patient_visit_agenda(&agenda, "fac-main", now)?;
+        }
     }
 
     if marcus_active {
@@ -360,6 +366,11 @@ fn seed_v10_non_fhir_demo_tables(
             created_at: now - Duration::days(3),
             updated_at: now - Duration::days(3),
         })?;
+        if store.get_patient_visit_agenda(DAVID_ID)?.is_none()
+            && let Some(agenda) = default_visit_agenda_for_patient(DAVID_ID, now)
+        {
+            store.upsert_patient_visit_agenda(&agenda, "fac-main", now)?;
+        }
     }
 
     store.ensure_search_index_current(&ClinicalLexicon::default())?;
@@ -2366,12 +2377,37 @@ mod tests {
         ensure_v10_demo_fixtures(&store, now).unwrap();
 
         let db_status = store.get_db_engine_status().unwrap();
-        assert_eq!(db_status.migrations.len(), 3);
+        assert_eq!(db_status.migrations.len(), 4);
         assert_eq!(db_status.facility_count, 2);
         assert!(db_status.search_index_row_count > 0);
         assert_eq!(
             store.count_sensitive_search_index_rows_for_test().unwrap(),
             0
+        );
+        assert_eq!(
+            store
+                .get_patient_visit_agenda(MARIA_ID)
+                .unwrap()
+                .expect("seeded Maria pre-visit agenda")
+                .items
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .get_patient_visit_agenda(DAVID_ID)
+                .unwrap()
+                .expect("seeded David pre-visit agenda")
+                .items
+                .len(),
+            2
+        );
+        assert!(
+            store
+                .scan_all_plaintext_columns_for_test("Sofia")
+                .unwrap()
+                .is_empty(),
+            "pre-visit agenda caregiver notes must never appear in plaintext SQL columns"
         );
 
         let maria_envs = store.fetch_patient_envelopes(MARIA_ID).await.unwrap();

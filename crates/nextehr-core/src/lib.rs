@@ -2,6 +2,7 @@ pub mod ccda;
 pub mod clinical_intel;
 pub mod compiler;
 pub mod consent;
+pub mod conversation;
 pub mod ehr_v10;
 pub mod fhir;
 pub mod grounding;

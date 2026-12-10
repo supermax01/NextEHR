@@ -1753,3 +1753,333 @@ export interface X12PreviewResponse {
   edi_837p: string;
   segments: string[];
 }
+
+// ===========================================================================
+// NextEHR v1.1.0 — Patient-Clinician Conversation Studio Contracts
+// ===========================================================================
+
+export type AgendaItemStatus = "unaddressed" | "addressed" | "deferred";
+
+export interface VisitAgendaItem {
+  item_id: string;
+  prompt: string;
+  category: string;
+  addressed_by_utterance_ids: string[];
+  status: AgendaItemStatus;
+}
+
+export interface PatientVisitAgenda {
+  agenda_id: string;
+  patient_id: string;
+  preferred_language: string;
+  symptom_changes: string;
+  caregiver_note?: string | null;
+  items: VisitAgendaItem[];
+  updated_at: string;
+}
+
+export type ConsentMode =
+  | "verbal_confirmed"
+  | "written_signed"
+  | "transcript_only_no_audio";
+
+export interface RecordingConsentRecord {
+  acknowledged: boolean;
+  mode: ConsentMode;
+  state_notice_ack: boolean;
+  patient_or_proxy_name: string;
+  recorded_by_clinician_id: string;
+  attested_at: string;
+}
+
+export type SpeakerRole = "clinician" | "patient" | "caregiver";
+
+export type SensitivityTag =
+  | "substance_use_part2"
+  | "behavioral_health"
+  | "reproductive_health"
+  | "hiv_sti"
+  | "genetic"
+  | "unstructured_narrative";
+
+export interface SensitivityHit {
+  tag: SensitivityTag;
+  matched_cue: string;
+}
+
+export interface ConversationUtterance {
+  utterance_id: string;
+  speaker: SpeakerRole;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  redact_from_general_share: boolean;
+  sensitivity_hits: SensitivityHit[];
+  red_flag_category?: string | null;
+}
+
+export interface ConversationRedFlagAlert {
+  utterance_id: string;
+  speaker: SpeakerRole;
+  category: string;
+  emergency_banner: string;
+  excerpt: string;
+}
+
+export interface LasaWarning {
+  spoken_drug: string;
+  confused_with: string;
+  tall_man_label: string;
+  clinical_distinction: string;
+}
+
+export type ConversationSafetyVerdict =
+  | "pass"
+  | "warn"
+  | "indeterminate"
+  | "withdrawal_risk"
+  | "block";
+
+export type SpokenMedicationIntentKind =
+  | "start_or_adjust"
+  | "discontinue_or_hold";
+
+export interface SpokenMedicationAlert {
+  alert_id: string;
+  source_utterance_id: string;
+  intent_kind: SpokenMedicationIntentKind;
+  medication_name: string;
+  rxnorm_code?: string | null;
+  dose_mg?: number | null;
+  unit: string;
+  daily_frequency?: number | null;
+  sig: string;
+  read_back_summary: string;
+  verdict: ConversationSafetyVerdict;
+  headline: string;
+  detail: string;
+  rule_ids: string[];
+  citations: string[];
+  lasa_warnings: LasaWarning[];
+  requires_readback_confirm: boolean;
+}
+
+export type ClaimVerificationStatus =
+  | "direct_transcript"
+  | "chart_verified"
+  | "clinical_inference"
+  | "unsupported_flag";
+
+export interface LinkedSoapClaim {
+  claim_id: string;
+  section: string;
+  text: string;
+  evidence_utterance_ids: string[];
+  evidence_chart_cites: string[];
+  verification_status: ClaimVerificationStatus;
+}
+
+export interface LinkedSoapNote {
+  title: string;
+  claims: LinkedSoapClaim[];
+  verified_count: number;
+  inference_count: number;
+  unsupported_count: number;
+  safety_banner_summary: string;
+}
+
+export interface ConversationCareGapPrompt {
+  gap_id: string;
+  priority: CareGapPriority | (string & {});
+  title: string;
+  rationale: string;
+  action_label: string;
+  evidence_refs: string[];
+  addressed_in_conversation: boolean;
+}
+
+export type MedicationActionType =
+  | "start"
+  | "adjust"
+  | "continue"
+  | "hold"
+  | "stop"
+  | "avoid";
+
+export interface PatientMedicationAction {
+  medication_name: string;
+  plain_purpose: string;
+  instructions: string;
+  action: MedicationActionType;
+  source_utterance_ids: string[];
+}
+
+export interface TeachBackItem {
+  item_id: string;
+  topic: string;
+  question_prompt: string;
+  expected_teachback_point: string;
+  confirmed: boolean;
+}
+
+export interface PatientVisitSummary {
+  summary_id: string;
+  conversation_id: string;
+  patient_id: string;
+  title: string;
+  visit_date: string;
+  plain_language_grade: number;
+  discussed_points: string[];
+  questions_answered: VisitAgendaItem[];
+  medication_actions: PatientMedicationAction[];
+  next_steps: string[];
+  urgent_care_signs: string[];
+  redacted_sensitive_count: number;
+  teach_back_items: TeachBackItem[];
+  published_at?: string | null;
+  published_by_name?: string | null;
+  source_readset_sha256: string;
+}
+
+export interface ConversationAnalyzeInput {
+  conversation_id?: string | null;
+  patient_id?: string | null;
+  utterances?: ConversationUtterance[];
+  raw_transcript?: string | null;
+  agenda?: PatientVisitAgenda | null;
+  consent?: RecordingConsentRecord | null;
+  allow_sensitive_in_pvs?: boolean;
+  explicit_unredact_utterance_ids?: string[];
+}
+
+export type AnalyzeConversationRequest = ConversationAnalyzeInput;
+
+export interface ConversationAnalysisResult {
+  conversation_id: string;
+  patient_id: string;
+  analyzed_at: string;
+  safety_readset_sha256: string;
+  overall_verdict: ConversationSafetyVerdict;
+  consent_verified: boolean;
+  utterances: ConversationUtterance[];
+  red_flag_alerts: ConversationRedFlagAlert[];
+  emergency_red_flag_triggered: boolean;
+  emergency_banner?: string | null;
+  sensitive_utterance_count: number;
+  medication_alerts: SpokenMedicationAlert[];
+  lasa_warnings: LasaWarning[];
+  agenda_coverage: VisitAgendaItem[];
+  unaddressed_care_gaps: ConversationCareGapPrompt[];
+  linked_soap_note: LinkedSoapNote;
+  patient_visit_summary: PatientVisitSummary;
+}
+
+export interface EncounterConversationRecord {
+  conversation_id: string;
+  patient_id: string;
+  facility_id: string;
+  clinician_id: string;
+  clinician_name: string;
+  consent: RecordingConsentRecord;
+  agenda_id?: string | null;
+  utterances: ConversationUtterance[];
+  analysis?: ConversationAnalysisResult | null;
+  pvs?: PatientVisitSummary | null;
+  pvs_published: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SimulatedEncounterScript {
+  script_id: string;
+  patient_id: string;
+  title: string;
+  summary: string;
+  consent_mode: ConsentMode;
+  utterances: ConversationUtterance[];
+}
+
+export interface ConversationContextResponse {
+  patient_id: string;
+  patient_name: string;
+  facility_id: string;
+  safety_readset_sha256: string;
+  agenda: PatientVisitAgenda;
+  conversations: EncounterConversationRecord[];
+  published_summaries: PatientVisitSummary[];
+  sample_scripts: SimulatedEncounterScript[];
+}
+
+export interface SaveConsentInput {
+  acknowledged: boolean;
+  mode?: ConsentMode;
+  state_notice_ack: boolean;
+  patient_or_proxy_name?: string;
+  recorded_by_clinician_id?: string | null;
+  attested_at?: string | null;
+}
+
+export interface SaveConversationRequest {
+  conversation_id?: string | null;
+  consent: SaveConsentInput | RecordingConsentRecord;
+  agenda_id?: string | null;
+  agenda?: PatientVisitAgenda | null;
+  utterances?: ConversationUtterance[];
+  raw_transcript?: string | null;
+  explicit_unredact_utterance_ids?: string[];
+}
+
+export interface SaveConversationResponse {
+  conversation: EncounterConversationRecord;
+}
+
+export interface PublishPvsRequest {
+  confirmed_teach_back_ids?: string[];
+  confirm_all_teach_back?: boolean;
+  teach_back_items?: TeachBackItem[] | null;
+  require_teach_back_confirm?: boolean;
+  allow_sensitive_disclosure?: boolean;
+  confirm_sensitive_share?: boolean;
+  custom_next_steps?: string[] | null;
+}
+
+export interface PublishPvsResponse {
+  conversation: EncounterConversationRecord;
+  summary: PatientVisitSummary;
+}
+
+export interface VisitAgendaItemInput {
+  item_id?: string | null;
+  prompt: string;
+  category?: string | null;
+  addressed_by_utterance_ids?: string[];
+  status?: AgendaItemStatus | null;
+}
+
+export interface PatientVisitAgendaUpdateRequest {
+  agenda?: PatientVisitAgenda | null;
+  agenda_id?: string | null;
+  patient_id?: string;
+  preferred_language?: string | null;
+  symptom_changes?: string | null;
+  caregiver_note?: string | null;
+  items?: VisitAgendaItemInput[] | null;
+  updated_at?: string;
+}
+
+export interface PatientVisitAgendaResponse {
+  agenda: PatientVisitAgenda;
+}
+
+export interface PatientVisitSummariesResponse {
+  patient_id: string;
+  summaries: PatientVisitSummary[];
+}
+
+export type ConversationApiErrorCode =
+  | "empty_conversation_input"
+  | "recording_consent_required"
+  | "conversation_not_found"
+  | "missing_patient_visit_summary"
+  | "teach_back_confirmation_required";
+

@@ -1,4 +1,6 @@
-use crate::ambient::{AmbientExtraction, extract_ambient_encounter};
+use crate::ambient::{
+    AmbientExtraction, analyze_encounter_conversation, extract_ambient_encounter,
+};
 use crate::auth::{
     AuthorizePkceRequest, CLINICIAN_MCP_TOKEN_TTL_HOURS, ExchangePkceTokenRequest, PatientClaims,
     SmartConfiguration, StaffClaims, VerifiedOAuthClient, append_query_params,
@@ -42,6 +44,13 @@ use nextehr_core::clinical_intel::{
 use nextehr_core::compiler::{AllergyStatus, CompiledChart, CompiledEncounter, compile_chart};
 use nextehr_core::consent::{
     ActorRole, ChartCompleteness, ConsentGrant, DisclosureNotice, PolicyMode, authorize_snapshot,
+};
+use nextehr_core::conversation::{
+    AgendaItemStatus, ConsentMode, ConversationAnalysisResult, ConversationAnalyzeInput,
+    ConversationUtterance, EncounterConversationRecord, PatientVisitAgenda, PatientVisitSummary,
+    RecordingConsentRecord, SimulatedEncounterScript, SpeakerRole, TeachBackItem, VisitAgendaItem,
+    build_patient_visit_summary, default_visit_agenda_for_patient, encounter_scripts_for_patient,
+    estimate_flesch_kincaid_grade, scrub_sensitive_from_summary,
 };
 use nextehr_core::ehr_v10::{
     ADMIN_SHRED_REASON_CODES, AdminShredRequest, AppointmentRecord, CohortQueryRequest,
@@ -571,6 +580,30 @@ fn build_typed_api_routes() -> (Router<AppState>, Vec<RegisteredRouteSpec>) {
     );
     b.route_with_perm(
         Method::GET,
+        "/api/v1/clinician/patients/{id}/conversation/context",
+        RouteAccess::StaffPerm(Permission::ViewClinicalChart),
+        get(get_clinician_conversation_context_handler),
+    );
+    b.route_with_perm(
+        Method::POST,
+        "/api/v1/clinician/patients/{id}/conversations/analyze",
+        RouteAccess::StaffPerm(Permission::ViewClinicalChart),
+        post(analyze_clinician_conversation_handler),
+    );
+    b.route_with_perm(
+        Method::POST,
+        "/api/v1/clinician/patients/{id}/conversations",
+        RouteAccess::StaffAnyPerm(&[Permission::SignEncounterNote, Permission::PlaceOrders]),
+        post(save_clinician_conversation_handler),
+    );
+    b.route_with_perm(
+        Method::POST,
+        "/api/v1/clinician/patients/{id}/conversations/{conv_id}/publish-pvs",
+        RouteAccess::StaffAnyPerm(&[Permission::SignEncounterNote, Permission::PrescribeMeds]),
+        post(publish_clinician_conversation_pvs_handler),
+    );
+    b.route_with_perm(
+        Method::GET,
         "/api/v1/clinician/proposals/{patient_id}",
         RouteAccess::StaffPerm(Permission::ViewClinicalChart),
         get(list_proposals_handler),
@@ -821,6 +854,24 @@ fn build_typed_api_routes() -> (Router<AppState>, Vec<RegisteredRouteSpec>) {
         "/api/v1/patient/{id}/messages",
         RouteAccess::PatientJwt,
         post(send_patient_message_handler),
+    );
+    b.route_with_perm(
+        Method::GET,
+        "/api/v1/patient/{id}/visit-agenda",
+        RouteAccess::PatientJwt,
+        get(get_patient_visit_agenda_handler),
+    );
+    b.route_with_perm(
+        Method::POST,
+        "/api/v1/patient/{id}/visit-agenda",
+        RouteAccess::PatientJwt,
+        post(upsert_patient_visit_agenda_handler),
+    );
+    b.route_with_perm(
+        Method::GET,
+        "/api/v1/patient/{id}/visit-summaries",
+        RouteAccess::PatientJwt,
+        get(list_patient_visit_summaries_handler),
     );
     b.route_with_perm(
         Method::GET,
@@ -8807,6 +8858,1014 @@ async fn admin_shred_patient_vault_handler(
     })))
 }
 
+// ============================================================================
+// Patient-Clinician Conversation Studio (`v004_conversation_studio`)
+// ============================================================================
+
+fn ensure_staff_patient_facility_access(
+    state: &AppState,
+    staff: &VerifiedStaffContext,
+    patient_id: &str,
+) -> ApiResult<()> {
+    if state
+        .store
+        .is_patient_shredded(patient_id)
+        .map_err(map_store_error)?
+    {
+        return Err(map_store_error(StoreError::VaultShredded(
+            patient_id.to_string(),
+        )));
+    }
+    let linked_to_active = state
+        .store
+        .is_patient_linked_to_facility(patient_id, &staff.active_facility_id)
+        .map_err(map_store_error)?;
+    if !linked_to_active {
+        let exists_anywhere = state
+            .store
+            .list_patients()
+            .map_err(map_store_error)?
+            .iter()
+            .any(|p| p.patient_id == patient_id);
+        if !exists_anywhere {
+            return Err(map_store_error(StoreError::PatientNotFound(
+                patient_id.to_string(),
+            )));
+        }
+        return Err(err_rbac(RbacDeniedBody::facility_not_permitted(
+            &staff.active_facility_id,
+            staff.role,
+        )));
+    }
+    Ok(())
+}
+
+fn empty_visit_agenda_template(patient_id: &str, now: DateTime<Utc>) -> PatientVisitAgenda {
+    PatientVisitAgenda {
+        agenda_id: format!("agenda-{}", patient_id),
+        patient_id: patient_id.to_string(),
+        preferred_language: "English".to_string(),
+        symptom_changes: String::new(),
+        caregiver_note: None,
+        items: Vec::new(),
+        updated_at: now,
+    }
+}
+
+fn fallback_encounter_scripts(
+    patient_id: &str,
+    patient_name: &str,
+) -> Vec<SimulatedEncounterScript> {
+    let builtin = encounter_scripts_for_patient(patient_id);
+    if !builtin.is_empty() {
+        return builtin;
+    }
+    let display = if patient_name.trim().is_empty() {
+        "Patient"
+    } else {
+        patient_name.trim()
+    };
+    vec![SimulatedEncounterScript {
+        script_id: format!("general-outpatient-review-{}", patient_id),
+        patient_id: patient_id.to_string(),
+        title: format!("{} — Outpatient Medication & Symptom Review", display),
+        summary: "General outpatient visit reviewing pre-visit agenda questions, active chart medications, and plain-language Teach-Back.".to_string(),
+        consent_mode: ConsentMode::VerbalConfirmed,
+        utterances: vec![
+            ConversationUtterance {
+                utterance_id: "utt-1".to_string(),
+                speaker: SpeakerRole::Patient,
+                start_ms: 0,
+                end_ms: 5_400,
+                text: "Thank you doctor, I added my main questions to my visit list today so we do not miss anything.".to_string(),
+                redact_from_general_share: false,
+                sensitivity_hits: Vec::new(),
+                red_flag_category: None,
+            },
+            ConversationUtterance {
+                utterance_id: "utt-2".to_string(),
+                speaker: SpeakerRole::Clinician,
+                start_ms: 6_000,
+                end_ms: 11_400,
+                text: "Let's walk through each of your visit questions and verify your latest chart vitals, labs, and active medications together.".to_string(),
+                redact_from_general_share: false,
+                sensitivity_hits: Vec::new(),
+                red_flag_category: None,
+            },
+            ConversationUtterance {
+                utterance_id: "utt-3".to_string(),
+                speaker: SpeakerRole::Patient,
+                start_ms: 12_000,
+                end_ms: 17_400,
+                text: "To repeat back and make sure I understand: I will follow my updated visit summary instructions and call right away for any urgent warning symptoms.".to_string(),
+                redact_from_general_share: false,
+                sensitivity_hits: Vec::new(),
+                red_flag_category: None,
+            },
+        ],
+    }]
+}
+
+async fn compile_clinician_chart_for_conversation(
+    state: &AppState,
+    staff: &VerifiedStaffContext,
+    patient_id: &str,
+    now: DateTime<Utc>,
+) -> ApiResult<CompiledChart> {
+    let raw = state
+        .store
+        .fetch_patient_envelopes(patient_id)
+        .await
+        .map_err(map_store_error)?;
+    if raw.is_empty() {
+        return Err(map_store_error(StoreError::PatientNotFound(
+            patient_id.to_string(),
+        )));
+    }
+    let snap = authorize_snapshot(
+        patient_id,
+        ActorRole::Clinician {
+            clinician_id: staff.claims.sub.clone(),
+            display_name: staff.claims.display_name.clone(),
+        },
+        &PolicyMode::FullClinician,
+        raw,
+        &state.lexicon,
+        now,
+    )
+    .map_err(|e| err_text(StatusCode::FORBIDDEN, e.to_string()))?;
+    Ok(compile_chart(&snap, &state.lexicon, now))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PatientVisitAgendaResponse {
+    pub agenda: PatientVisitAgenda,
+}
+
+async fn get_patient_visit_agenda_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<PatientVisitAgendaResponse>> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    if !state
+        .store
+        .has_resource(&id, "Patient", &id)
+        .map_err(map_store_error)?
+    {
+        return Err(map_store_error(StoreError::PatientNotFound(id)));
+    }
+    let now = Utc::now();
+    let agenda = state
+        .store
+        .get_patient_visit_agenda(&id)
+        .map_err(map_store_error)?
+        .or_else(|| default_visit_agenda_for_patient(&id, now))
+        .unwrap_or_else(|| empty_visit_agenda_template(&id, now));
+    Ok(Json(PatientVisitAgendaResponse { agenda }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UpsertVisitAgendaItemInput {
+    pub item_id: Option<String>,
+    pub prompt: String,
+    pub category: Option<String>,
+    pub addressed_by_utterance_ids: Vec<String>,
+    pub status: Option<AgendaItemStatus>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UpsertPatientVisitAgendaReq {
+    pub agenda: Option<PatientVisitAgenda>,
+    pub agenda_id: Option<String>,
+    pub preferred_language: Option<String>,
+    pub symptom_changes: Option<String>,
+    pub caregiver_note: Option<String>,
+    pub items: Option<Vec<UpsertVisitAgendaItemInput>>,
+}
+
+async fn upsert_patient_visit_agenda_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<UpsertPatientVisitAgendaReq>, JsonRejection>,
+) -> ApiResult<Json<PatientVisitAgendaResponse>> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    let Json(req) = payload.map_err(|e| {
+        err_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid_input", "message": format!("Invalid JSON body: {}", e) }),
+        )
+    })?;
+
+    let now = Utc::now();
+    let existing = state
+        .store
+        .get_patient_visit_agenda(&id)
+        .map_err(map_store_error)?;
+
+    let agenda = if let Some(mut ag) = req.agenda {
+        ag.patient_id = id.clone();
+        if ag.agenda_id.trim().is_empty() {
+            ag.agenda_id = existing
+                .as_ref()
+                .map(|e| e.agenda_id.clone())
+                .unwrap_or_else(|| format!("agenda-{}", id));
+        }
+        ag.updated_at = now;
+        ag
+    } else {
+        let agenda_id = req
+            .agenda_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| existing.as_ref().map(|e| e.agenda_id.clone()))
+            .unwrap_or_else(|| format!("agenda-{}", id));
+        let preferred_language = req
+            .preferred_language
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| existing.as_ref().map(|e| e.preferred_language.clone()))
+            .unwrap_or_else(|| "English".to_string());
+        let symptom_changes = req
+            .symptom_changes
+            .map(|s| s.trim().to_string())
+            .or_else(|| existing.as_ref().map(|e| e.symptom_changes.clone()))
+            .unwrap_or_default();
+        let caregiver_note = match req.caregiver_note {
+            Some(note) => {
+                let t = note.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }
+            None => existing.as_ref().and_then(|e| e.caregiver_note.clone()),
+        };
+        let items: Vec<VisitAgendaItem> = match req.items {
+            Some(raw_items) => raw_items
+                .into_iter()
+                .enumerate()
+                .map(|(idx, item)| VisitAgendaItem {
+                    item_id: item
+                        .item_id
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("ag-item-{}", idx + 1)),
+                    prompt: item.prompt.trim().to_string(),
+                    category: item
+                        .category
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "general".to_string()),
+                    addressed_by_utterance_ids: item.addressed_by_utterance_ids,
+                    status: item.status.unwrap_or(AgendaItemStatus::Unaddressed),
+                })
+                .collect(),
+            None => existing
+                .as_ref()
+                .map(|e| e.items.clone())
+                .unwrap_or_default(),
+        };
+
+        PatientVisitAgenda {
+            agenda_id,
+            patient_id: id.clone(),
+            preferred_language,
+            symptom_changes,
+            caregiver_note,
+            items,
+            updated_at: now,
+        }
+    };
+
+    if agenda.preferred_language.chars().count() > 80 {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_input",
+                "message": "preferred_language must not exceed 80 characters"
+            }),
+        ));
+    }
+    if agenda.symptom_changes.chars().count() > 2000 {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_input",
+                "message": "symptom_changes must not exceed 2000 characters"
+            }),
+        ));
+    }
+    if agenda
+        .caregiver_note
+        .as_ref()
+        .is_some_and(|n| n.chars().count() > 1000)
+    {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_input",
+                "message": "caregiver_note must not exceed 1000 characters"
+            }),
+        ));
+    }
+    if agenda.items.len() > 12 {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_input",
+                "message": "Pre-visit agenda supports up to 12 priority questions"
+            }),
+        ));
+    }
+    for (idx, item) in agenda.items.iter().enumerate() {
+        let len = item.prompt.trim().chars().count();
+        if !(1..=500).contains(&len) {
+            return Err(err_json(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_input",
+                    "message": format!("Agenda item #{} prompt must be 1-500 characters", idx + 1)
+                }),
+            ));
+        }
+    }
+
+    let saved = state
+        .store
+        .upsert_patient_visit_agenda(&agenda, "", now)
+        .map_err(map_store_error)?;
+
+    let payload_sha256 = sha256_hex(
+        format!(
+            "visit-agenda-v1|{}|items:{}|{}",
+            saved.agenda_id,
+            saved.items.len(),
+            fmt_utc_micros(now)
+        )
+        .as_bytes(),
+    );
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "patient_owner",
+            &id,
+            "PATIENT_VISIT_AGENDA_UPDATED",
+            vec![format!("PatientVisitAgenda/{}", saved.agenda_id)],
+            &payload_sha256,
+            now,
+        )
+        .map_err(map_store_error)?;
+
+    Ok(Json(PatientVisitAgendaResponse { agenda: saved }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PatientVisitSummariesQuery {
+    include_sensitive: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PatientVisitSummariesResponse {
+    pub patient_id: String,
+    pub summaries: Vec<PatientVisitSummary>,
+}
+
+async fn list_patient_visit_summaries_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<PatientVisitSummariesQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Json<PatientVisitSummariesResponse>> {
+    let _claims = require_patient_jwt(&state, &headers, &id)?;
+    if !state
+        .store
+        .has_resource(&id, "Patient", &id)
+        .map_err(map_store_error)?
+    {
+        return Err(map_store_error(StoreError::PatientNotFound(id)));
+    }
+
+    let records = state
+        .store
+        .list_encounter_conversations(&id)
+        .map_err(map_store_error)?;
+    let mut summaries: Vec<PatientVisitSummary> = records
+        .into_iter()
+        .filter(|r| r.pvs_published)
+        .filter_map(|r| {
+            r.pvs
+                .as_ref()
+                .map(|pvs| scrub_sensitive_from_summary(pvs, &r.utterances, q.include_sensitive))
+        })
+        .collect();
+    summaries.sort_by(|a, b| {
+        b.published_at
+            .cmp(&a.published_at)
+            .then_with(|| b.summary_id.cmp(&a.summary_id))
+    });
+
+    Ok(Json(PatientVisitSummariesResponse {
+        patient_id: id,
+        summaries,
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClinicianConversationContextResponse {
+    pub patient_id: String,
+    pub patient_name: String,
+    pub facility_id: String,
+    pub safety_readset_sha256: String,
+    pub agenda: PatientVisitAgenda,
+    pub conversations: Vec<EncounterConversationRecord>,
+    pub published_summaries: Vec<PatientVisitSummary>,
+    pub sample_scripts: Vec<SimulatedEncounterScript>,
+}
+
+async fn get_clinician_conversation_context_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ClinicianConversationContextResponse>> {
+    let staff = require_staff(&state, &headers, Permission::ViewClinicalChart)?;
+    ensure_staff_patient_facility_access(&state, &staff, &id)?;
+
+    let now = Utc::now();
+    let chart = compile_clinician_chart_for_conversation(&state, &staff, &id, now).await?;
+    let agenda = state
+        .store
+        .get_patient_visit_agenda(&id)
+        .map_err(map_store_error)?
+        .or_else(|| default_visit_agenda_for_patient(&id, now))
+        .unwrap_or_else(|| empty_visit_agenda_template(&id, now));
+    let conversations = state
+        .store
+        .list_encounter_conversations(&id)
+        .map_err(map_store_error)?;
+    let mut published_summaries: Vec<PatientVisitSummary> = conversations
+        .iter()
+        .filter(|r| r.pvs_published)
+        .filter_map(|r| {
+            r.pvs
+                .as_ref()
+                .map(|pvs| scrub_sensitive_from_summary(pvs, &r.utterances, false))
+        })
+        .collect();
+    published_summaries.sort_by(|a, b| {
+        b.published_at
+            .cmp(&a.published_at)
+            .then_with(|| b.summary_id.cmp(&a.summary_id))
+    });
+    let sample_scripts = fallback_encounter_scripts(&id, &chart.safety_banner.patient_name);
+
+    Ok(Json(ClinicianConversationContextResponse {
+        patient_id: id,
+        patient_name: chart.safety_banner.patient_name,
+        facility_id: staff.active_facility_id,
+        safety_readset_sha256: chart.safety_readset_sha256,
+        agenda,
+        conversations,
+        published_summaries,
+        sample_scripts,
+    }))
+}
+
+async fn analyze_clinician_conversation_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<ConversationAnalyzeInput>, JsonRejection>,
+) -> ApiResult<Json<ConversationAnalysisResult>> {
+    let staff = require_staff(&state, &headers, Permission::ViewClinicalChart)?;
+    ensure_staff_patient_facility_access(&state, &staff, &id)?;
+    let Json(mut req) = payload.map_err(|e| {
+        err_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid_input", "message": format!("Invalid JSON body: {}", e) }),
+        )
+    })?;
+
+    let has_utterances = !req.utterances.is_empty();
+    let has_raw = req
+        .raw_transcript
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_utterances && !has_raw {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "empty_conversation_input",
+                "message": "Provide non-empty utterances or raw_transcript to analyze"
+            }),
+        ));
+    }
+
+    let now = Utc::now();
+    let chart = compile_clinician_chart_for_conversation(&state, &staff, &id, now).await?;
+    req.patient_id = Some(id.clone());
+    if req.agenda.is_none() {
+        req.agenda = state
+            .store
+            .get_patient_visit_agenda(&id)
+            .map_err(map_store_error)?;
+    }
+
+    let result = analyze_encounter_conversation(
+        &req,
+        &chart,
+        &state.lexicon,
+        &chart.safety_readset_sha256,
+        now,
+    );
+
+    // Zero-PHI audit row: SHA-256 of readset, resource IDs, counts & verdict ONLY (no transcript or drug names!)
+    let payload_sha256 = sha256_hex(
+        format!(
+            "conv-analyze-v1|{}|{}|{:?}|utts:{}|alerts:{}|rf:{}|sens:{}",
+            chart.safety_readset_sha256,
+            result.conversation_id,
+            result.overall_verdict,
+            result.utterances.len(),
+            result.medication_alerts.len(),
+            result.red_flag_alerts.len(),
+            result.sensitive_utterance_count,
+        )
+        .as_bytes(),
+    );
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "clinician",
+            &staff.claims.sub,
+            "CONVERSATION_SAFETY_ANALYZED",
+            vec![
+                format!("Patient/{}", id),
+                format!("Conversation/{}", result.conversation_id),
+            ],
+            &payload_sha256,
+            now,
+        )
+        .map_err(map_store_error)?;
+
+    Ok(Json(result))
+}
+
+fn default_consent_mode() -> ConsentMode {
+    ConsentMode::VerbalConfirmed
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveConsentInput {
+    #[serde(default)]
+    pub acknowledged: bool,
+    #[serde(default = "default_consent_mode")]
+    pub mode: ConsentMode,
+    #[serde(default)]
+    pub state_notice_ack: bool,
+    #[serde(default)]
+    pub patient_or_proxy_name: String,
+    #[serde(default)]
+    pub recorded_by_clinician_id: Option<String>,
+    #[serde(default)]
+    pub attested_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SaveEncounterConversationReq {
+    pub conversation_id: Option<String>,
+    pub consent: Option<SaveConsentInput>,
+    pub agenda_id: Option<String>,
+    pub agenda: Option<PatientVisitAgenda>,
+    pub utterances: Vec<ConversationUtterance>,
+    pub raw_transcript: Option<String>,
+    pub explicit_unredact_utterance_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveEncounterConversationResponse {
+    pub conversation: EncounterConversationRecord,
+}
+
+async fn save_clinician_conversation_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<SaveEncounterConversationReq>, JsonRejection>,
+) -> ApiResult<(StatusCode, Json<SaveEncounterConversationResponse>)> {
+    let staff = require_staff_any(
+        &state,
+        &headers,
+        &[Permission::SignEncounterNote, Permission::PlaceOrders],
+    )?;
+    ensure_staff_patient_facility_access(&state, &staff, &id)?;
+    let Json(req) = payload.map_err(|e| {
+        err_json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid_input", "message": format!("Invalid JSON body: {}", e) }),
+        )
+    })?;
+
+    // Mandatory Recording Consent Gate (`422 Unprocessable Entity` if `!acknowledged || !state_notice_ack`)
+    let Some(raw_consent) = req.consent else {
+        return Err(err_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "recording_consent_required",
+                "message": "Cryptographic recording consent attestation (acknowledged + state_notice_ack) is required before saving an encounter conversation"
+            }),
+        ));
+    };
+    if !raw_consent.acknowledged || !raw_consent.state_notice_ack {
+        return Err(err_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "recording_consent_required",
+                "acknowledged": raw_consent.acknowledged,
+                "state_notice_ack": raw_consent.state_notice_ack,
+                "message": "Both consent.acknowledged and consent.state_notice_ack must be true before saving an encounter conversation"
+            }),
+        ));
+    }
+
+    let has_utterances = !req.utterances.is_empty();
+    let has_raw = req
+        .raw_transcript
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_utterances && !has_raw {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "empty_conversation_input",
+                "message": "Provide non-empty utterances or raw_transcript to save an encounter conversation"
+            }),
+        ));
+    }
+
+    let now = Utc::now();
+    let chart = compile_clinician_chart_for_conversation(&state, &staff, &id, now).await?;
+
+    let conversation_id = req
+        .conversation_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("conv-{}", &Uuid::new_v4().simple().to_string()[..16]));
+    let existing = state
+        .store
+        .get_encounter_conversation(&id, &conversation_id)
+        .map_err(map_store_error)?;
+
+    let patient_or_proxy_name = if raw_consent.patient_or_proxy_name.trim().is_empty() {
+        if chart.safety_banner.patient_name.trim().is_empty() {
+            id.clone()
+        } else {
+            chart.safety_banner.patient_name.clone()
+        }
+    } else {
+        raw_consent.patient_or_proxy_name.trim().to_string()
+    };
+    let recorded_by_clinician_id = raw_consent
+        .recorded_by_clinician_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| staff.claims.sub.clone());
+    let consent = RecordingConsentRecord {
+        acknowledged: raw_consent.acknowledged,
+        mode: raw_consent.mode,
+        state_notice_ack: raw_consent.state_notice_ack,
+        patient_or_proxy_name,
+        recorded_by_clinician_id,
+        attested_at: raw_consent.attested_at.unwrap_or(now),
+    };
+
+    let stored_agenda = match req.agenda {
+        Some(ag) => Some(ag),
+        None => state
+            .store
+            .get_patient_visit_agenda(&id)
+            .map_err(map_store_error)?,
+    };
+    let agenda_id = req
+        .agenda_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| stored_agenda.as_ref().map(|a| a.agenda_id.clone()));
+
+    let analyze_req = ConversationAnalyzeInput {
+        conversation_id: Some(conversation_id.clone()),
+        patient_id: Some(id.clone()),
+        utterances: req.utterances,
+        raw_transcript: req.raw_transcript,
+        agenda: stored_agenda,
+        consent: Some(consent.clone()),
+        allow_sensitive_in_pvs: false,
+        explicit_unredact_utterance_ids: req.explicit_unredact_utterance_ids,
+    };
+    let analysis = analyze_encounter_conversation(
+        &analyze_req,
+        &chart,
+        &state.lexicon,
+        &chart.safety_readset_sha256,
+        now,
+    );
+
+    let created_at = existing.as_ref().map(|e| e.created_at).unwrap_or(now);
+    let is_new = existing.is_none();
+    let record = EncounterConversationRecord {
+        conversation_id: conversation_id.clone(),
+        patient_id: id.clone(),
+        facility_id: staff.active_facility_id.clone(),
+        clinician_id: staff.claims.sub.clone(),
+        clinician_name: staff.claims.display_name.clone(),
+        consent: consent.clone(),
+        agenda_id,
+        utterances: analysis.utterances.clone(),
+        pvs: Some(analysis.patient_visit_summary.clone()),
+        analysis: Some(analysis),
+        pvs_published: false,
+        created_at,
+        updated_at: now,
+    };
+
+    let saved = state
+        .store
+        .save_encounter_conversation(&record, now)
+        .map_err(map_store_error)?;
+
+    // Zero-PHI audit events (`CONVERSATION_CONSENT_RECORDED` + `CONVERSATION_SESSION_SAVED`)
+    let consent_sha = sha256_hex(
+        format!(
+            "conv-consent-v1|{}|{:?}|{}",
+            saved.conversation_id,
+            saved.consent.mode,
+            fmt_utc_micros(saved.consent.attested_at)
+        )
+        .as_bytes(),
+    );
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "clinician",
+            &staff.claims.sub,
+            "CONVERSATION_CONSENT_RECORDED",
+            vec![format!("Conversation/{}", saved.conversation_id)],
+            &consent_sha,
+            now,
+        )
+        .map_err(map_store_error)?;
+
+    let session_sha = sha256_hex(
+        format!(
+            "conv-session-v1|{}|{}|utts:{}|{}",
+            saved.conversation_id,
+            chart.safety_readset_sha256,
+            saved.utterances.len(),
+            fmt_utc_micros(now)
+        )
+        .as_bytes(),
+    );
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "clinician",
+            &staff.claims.sub,
+            "CONVERSATION_SESSION_SAVED",
+            vec![
+                format!("Patient/{}", id),
+                format!("Conversation/{}", saved.conversation_id),
+            ],
+            &session_sha,
+            now,
+        )
+        .map_err(map_store_error)?;
+
+    let status = if is_new {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(SaveEncounterConversationResponse {
+            conversation: saved,
+        }),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PublishPvsReq {
+    pub confirmed_teach_back_ids: Vec<String>,
+    pub confirm_all_teach_back: bool,
+    pub teach_back_items: Option<Vec<TeachBackItem>>,
+    pub require_teach_back_confirm: bool,
+    pub allow_sensitive_disclosure: bool,
+    pub confirm_sensitive_share: bool,
+    pub custom_next_steps: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublishPvsResponse {
+    pub conversation: EncounterConversationRecord,
+    pub summary: PatientVisitSummary,
+}
+
+async fn publish_clinician_conversation_pvs_handler(
+    State(state): State<AppState>,
+    Path((id, conv_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Json<PublishPvsResponse>> {
+    let staff = require_staff_any(
+        &state,
+        &headers,
+        &[Permission::SignEncounterNote, Permission::PrescribeMeds],
+    )?;
+    ensure_staff_patient_facility_access(&state, &staff, &id)?;
+
+    let req: PublishPvsReq =
+        if raw_body.is_empty() || raw_body.iter().all(|b| b.is_ascii_whitespace()) {
+            PublishPvsReq::default()
+        } else {
+            serde_json::from_slice(&raw_body).map_err(|e| {
+            err_json(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "invalid_input", "message": format!("Invalid JSON body: {}", e) }),
+            )
+        })?
+        };
+
+    let mut record = state
+        .store
+        .get_encounter_conversation(&id, &conv_id)
+        .map_err(map_store_error)?
+        .ok_or_else(|| {
+            err_json(
+                StatusCode::NOT_FOUND,
+                json!({
+                    "error": "conversation_not_found",
+                    "message": format!("Conversation '{}' not found for patient", conv_id)
+                }),
+            )
+        })?;
+
+    let now = Utc::now();
+    let allow_sensitive = req.allow_sensitive_disclosure && req.confirm_sensitive_share;
+
+    let mut base_summary = if allow_sensitive {
+        if let Some(ref analysis) = record.analysis {
+            let chart = compile_clinician_chart_for_conversation(&state, &staff, &id, now).await?;
+            build_patient_visit_summary(
+                &record.conversation_id,
+                &chart,
+                &state.lexicon,
+                &record.utterances,
+                &analysis.agenda_coverage,
+                &analysis.medication_alerts,
+                &analysis.red_flag_alerts,
+                &analysis.safety_readset_sha256,
+                true,
+                now,
+            )
+        } else if let Some(ref pvs) = record.pvs {
+            pvs.clone()
+        } else {
+            return Err(err_json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "error": "missing_patient_visit_summary",
+                    "message": "Encounter conversation has no Patient Visit Summary draft to publish"
+                }),
+            ));
+        }
+    } else {
+        record
+            .pvs
+            .clone()
+            .or_else(|| {
+                record
+                    .analysis
+                    .as_ref()
+                    .map(|a| a.patient_visit_summary.clone())
+            })
+            .ok_or_else(|| {
+                err_json(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({
+                        "error": "missing_patient_visit_summary",
+                        "message": "Encounter conversation has no Patient Visit Summary draft to publish"
+                    }),
+                )
+            })?
+    };
+
+    if let Some(submitted_tb) = req.teach_back_items {
+        base_summary.teach_back_items = submitted_tb;
+    }
+    if req.confirm_all_teach_back {
+        for tb in &mut base_summary.teach_back_items {
+            tb.confirmed = true;
+        }
+    }
+    for tb in &mut base_summary.teach_back_items {
+        if req
+            .confirmed_teach_back_ids
+            .iter()
+            .any(|cid| cid == &tb.item_id)
+        {
+            tb.confirmed = true;
+        }
+    }
+
+    if req.require_teach_back_confirm {
+        let unconfirmed: Vec<String> = base_summary
+            .teach_back_items
+            .iter()
+            .filter(|tb| !tb.confirmed)
+            .map(|tb| tb.item_id.clone())
+            .collect();
+        if !unconfirmed.is_empty() {
+            return Err(err_json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "error": "teach_back_confirmation_required",
+                    "unconfirmed_item_ids": unconfirmed,
+                    "message": "All Teach-Back checklist items must be confirmed before publishing Patient Visit Summary"
+                }),
+            ));
+        }
+    }
+
+    if let Some(next_steps) = req.custom_next_steps {
+        let cleaned: Vec<String> = next_steps
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            base_summary.next_steps = cleaned;
+        }
+    }
+
+    let mut summary =
+        scrub_sensitive_from_summary(&base_summary, &record.utterances, allow_sensitive);
+    summary.plain_language_grade = estimate_flesch_kincaid_grade(&summary.combined_plain_text());
+    summary.published_at = Some(now);
+    summary.published_by_name = Some(staff.claims.display_name.clone());
+
+    record.pvs = Some(summary.clone());
+    record.pvs_published = true;
+    record.updated_at = now;
+    if let Some(ref mut analysis) = record.analysis {
+        analysis.patient_visit_summary = summary.clone();
+    }
+
+    let saved = state
+        .store
+        .save_encounter_conversation(&record, now)
+        .map_err(map_store_error)?;
+
+    // Zero-PHI audit event (`PATIENT_VISIT_SUMMARY_PUBLISHED`)
+    let pvs_sha = sha256_hex(
+        format!(
+            "pvs-publish-v1|{}|{}|grade:{:.1}|redacted:{}|{}",
+            conv_id,
+            summary.summary_id,
+            summary.plain_language_grade,
+            summary.redacted_sensitive_count,
+            fmt_utc_micros(now)
+        )
+        .as_bytes(),
+    );
+    state
+        .store
+        .append_audit_event(
+            &id,
+            "clinician",
+            &staff.claims.sub,
+            "PATIENT_VISIT_SUMMARY_PUBLISHED",
+            vec![
+                format!("Patient/{}", id),
+                format!("Conversation/{}", conv_id),
+                format!("PatientVisitSummary/{}", summary.summary_id),
+            ],
+            &pvs_sha,
+            now,
+        )
+        .map_err(map_store_error)?;
+
+    Ok(Json(PublishPvsResponse {
+        conversation: saved,
+        summary,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8885,6 +9944,46 @@ mod tests {
         assert_eq!(
             find_access(Method::POST, "/api/v1/auth/clinician/mcp-token"),
             RouteAccess::StaffAnyPerm(&[Permission::ViewClinicalChart, Permission::ManageAdmin])
+        );
+        assert_eq!(
+            find_access(Method::GET, "/api/v1/patient/{id}/visit-agenda"),
+            RouteAccess::PatientJwt
+        );
+        assert_eq!(
+            find_access(Method::POST, "/api/v1/patient/{id}/visit-agenda"),
+            RouteAccess::PatientJwt
+        );
+        assert_eq!(
+            find_access(Method::GET, "/api/v1/patient/{id}/visit-summaries"),
+            RouteAccess::PatientJwt
+        );
+        assert_eq!(
+            find_access(
+                Method::GET,
+                "/api/v1/clinician/patients/{id}/conversation/context"
+            ),
+            RouteAccess::StaffPerm(Permission::ViewClinicalChart)
+        );
+        assert_eq!(
+            find_access(
+                Method::POST,
+                "/api/v1/clinician/patients/{id}/conversations/analyze"
+            ),
+            RouteAccess::StaffPerm(Permission::ViewClinicalChart)
+        );
+        assert_eq!(
+            find_access(
+                Method::POST,
+                "/api/v1/clinician/patients/{id}/conversations"
+            ),
+            RouteAccess::StaffAnyPerm(&[Permission::SignEncounterNote, Permission::PlaceOrders])
+        );
+        assert_eq!(
+            find_access(
+                Method::POST,
+                "/api/v1/clinician/patients/{id}/conversations/{conv_id}/publish-pvs"
+            ),
+            RouteAccess::StaffAnyPerm(&[Permission::SignEncounterNote, Permission::PrescribeMeds])
         );
 
         let src = include_str!("api.rs");
