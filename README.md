@@ -2,7 +2,7 @@
 
 # NextEHR
 
-**The open-source, agent-first, headless Electronic Health Record — where AI agents read and draft, and a deterministic Rust kernel guards every patient, consent boundary, and prescription.**
+**The open-source, agent-first Clinical EHR — pairing an editorial React 19 clinical frontend with a deterministic Rust safety kernel that guards every patient, consent boundary, and prescription.**
 
 [![CI](https://github.com/supermax01/NextEHR/actions/workflows/ci.yml/badge.svg)](https://github.com/supermax01/NextEHR/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/supermax01/NextEHR?color=0f766e)](https://github.com/supermax01/NextEHR/releases/latest)
@@ -10,7 +10,7 @@
 [![Eval Gates](https://img.shields.io/badge/eval%20suite-16%2F16%20gates%20(109%2F109%20checks)-16a34a)](#kernel-invariants--16-gate-evaluation-suite)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-[Why NextEHR](#why-healthcare-software-needs-a-new-kernel) · [60-Second Tour](#60-second-tour-two-worlds-one-deterministic-kernel) · [Architecture](#system-architecture) · [Clinical Safety](#deterministic-clinical-safety-engine-nextehr-safety-v090) · [MCP & Interop](#cryptography-privacy--interoperability) · [16-Gate Eval](#kernel-invariants--16-gate-evaluation-suite) · [Quickstart](#try-it-in-2-minutes-quickstart) · [Roadmap](#roadmap-post-v090)
+[Why NextEHR](#why-healthcare-software-needs-a-new-kernel) · [Frontend Showcase](#frontend-showcase) · [60-Second Tour](#60-second-tour-two-worlds-one-deterministic-kernel) · [Architecture](#system-architecture) · [Clinical Safety](#deterministic-clinical-safety-engine-nextehr-safety-v090) · [MCP & Interop](#cryptography-privacy--interoperability) · [16-Gate Eval](#kernel-invariants--16-gate-evaluation-suite) · [Quickstart](#try-it-in-2-minutes-quickstart) · [Roadmap](#roadmap-post-v090)
 
 </div>
 
@@ -43,6 +43,47 @@ Electronic Health Records were engineered for 1990s billing capture—not for lo
 | **Clinical Safety** | Noisy rule silos | Probabilistic LLM guesses | **4-valued lattice** (`Pass` < `Warn` < `Indeterminate` < `Block`) |
 | **Order Commits** | Click-through overrides | Agent writes directly to EHR | **Human JWT + ReadSet lock** (+ single-use step-up challenge in `live_phi`) |
 | **Encryption & Audit** | Plaintext SQL tables | Standard SaaS logging | **Per-patient AES-256-GCM envelopes** + **HMAC zero-PHI hash chain** |
+
+---
+
+## Frontend Showcase
+
+NextEHR ships a dedicated **React 19 + TypeScript** clinical workspace (`frontend/`) designed around high-density editorial typography, calm semantic severity hierarchy, clickable FHIR provenance, and strict separation between untrusted AI drafting and human-verified clinical execution.
+
+### 1. Visual Clinical Cockpit (`/clinician`)
+
+![Clinician Cockpit Overview](docs/screenshots/clinician-cockpit.png)
+
+Three-pane editorial workspace ([`ClinicianPage.tsx`](frontend/src/pages/ClinicianPage.tsx)) pairing a left navigation & bi-temporal `Live` / `As of…` rail with a sticky patient safety strip (`ALLERGIES`, `eGFR`, `CrCl`, `SCr`, live terminology pack digest, and `42 CFR Part 2` privacy notice), organ-system KPI tiles (`Renal`, `Heme · Coag`, `Metabolic`, `Lytes · BP`) with inline sparklines and 4-valued safety kernel rollup, deterministic care gaps linked directly to `[cite:Type/id#version]` FHIR provenance pills, and a docked right-pane **Assistant / Evidence / Orders** drawer with `⌘K` command palette navigation and strictly read-only `/mcp/clinician` configuration.
+
+### 2. Ambulatory Decision Intelligence & Longitudinal Trends (`/clinician`)
+
+![Clinician Risk Calculators and Intelligence](docs/screenshots/clinician-intelligence.png)
+
+Auto-populated clinical risk calculators (`CHA₂DS₂-VASc` alongside sex-neutral 2024 ESC `CHA₂DS₂-VA`, `HAS-BLED`, `KDIGO` CKD G/A staging with problem-list discordance detection, `Cockcroft-Gault CrCl` vs `CKD-EPI 2021 eGFR` drug-dosing divergence, and `4-Pillar HFrEF GDMT`) computed strictly from clinician-verified EHR inputs under the asymmetric trust guard ([`ClinicalSuiteV09.tsx`](frontend/src/components/ClinicalSuiteV09.tsx)), integrated with encrypted In Basket triage, multi-source Medication Reconciliation & withdrawal-guarded `Discontinue`/`Hold` actions, governed SmartSets & `ServiceRequest` CPOE, 2021+ AMA E/M MDM (`99213`–`99215`) & Prior Auth Readiness Packets, Clinician I-PASS / Patient AVS handoffs, and dependency-free SVG lab/vital trend charts ([`ClinicalCharts.tsx`](frontend/src/components/ClinicalCharts.tsx)).
+
+### 3. Sovereign Personal Health Vault (`/patient`)
+
+![Patient Personal Health Vault](docs/screenshots/patient-vault.png)
+
+Non-SaMD patient health companion ([`PatientPage.tsx`](frontend/src/pages/PatientPage.tsx)) with explicit non-diagnostic emergency banners, interactive longitudinal lab/vital SVG charts rendering `TrustTier` point glyphs (`Verified EHR`, `Patient device`, `Self-reported`, `External agent`), reference bands, and clinician safety thresholds, After-Visit Summary (AVS) & immunization records, bidirectional Care Team messaging with deterministic emergency red-flag escalation, default-deny `42 CFR Part 2` / `GDIS` sensitivity controls & `/mcp/patient` OAuth 2.1 token management, Apple Health / USCDI FHIR R4 / C-CDA R2.1 / HL7 IPS portability, `POST`-only passcode Doctor Share Links, and 1-click AES-256-GCM vault crypto-shredding.
+
+### 4. Pilot, Compliance & KMS Operations Console (`/pilot`)
+
+![Pilot and Validator Console](docs/screenshots/pilot-console.png)
+
+Live system security, cryptography, and terminology operations console ([`PilotPage.tsx`](frontend/src/pages/PilotPage.tsx)) surfacing kernel version, data class, `Active KEK ID`, verified HMAC audit chain status, and `TerminologyManifest` dataset SHA-256 (`78 drugs · 7 combos · 22 LOINC analytes`), structured ONC HTI-1 (`45 CFR 170.315(b)(11)`) Decision Support Intervention (DSI) Source Attributes & Clinical Content Governance manifests, external HMAC Audit Chain Anchor inspection, US Core 6.1 validation, Bulk FHIR NDJSON import/export, SUS / NASA-TLX usability telemetry, and zero-downtime runtime master KEK rotation.
+
+### Dedicated Consent & Read-Only Share Surfaces
+
+- **OAuth 2.1 + CIMD Patient Consent (`/oauth/consent`, [`OAuthConsentPage.tsx`](frontend/src/pages/OAuthConsentPage.tsx))**: Dedicated MCP Authorization (`2026-07-28`) browser consent flow rendering verified Client ID Metadata Document (CIMD) identity, localhost client warnings, per-domain sensitivity opt-ins (`42 CFR Part 2`, `Behavioral Health`, `HIV/STI`, `Reproductive`, `Genetic / PGx`, `Clinical Notes`), and non-HIPAA acknowledgment before issuing PKCE-bound grants.
+- **Consent-Filtered Clinician Share View (`/share/:shareId`, [`ClinicianPage.tsx`](frontend/src/pages/ClinicianPage.tsx))**: `POST`-only passcode-redeemed, strictly read-only clinician workspace over a patient-scoped `AuthorizedSnapshot`—preserving organ-system tiles, consent-redacted clinical calculators, I-PASS handoff, and AVS with zero PHI exposed on `GET` or in URLs.
+
+### Frontend Stack & Local Development
+
+- **Zero-Chart-Library React 19 SPA**: Built with `React 19`, `TypeScript 5.7`, `React Router 7`, `Vite 6`, and `lucide-react` ([`frontend/package.json`](frontend/package.json)) with **zero third-party charting or UI-kit dependencies**—all longitudinal lab/vital trend charts, reference bands, medication event markers, and KPI sparklines are custom dependency-free SVGs in [`ClinicalCharts.tsx`](frontend/src/components/ClinicalCharts.tsx).
+- **5-Layer CSS Design-Token Architecture**: Ordered CSS cascade layers (`@layer base, legacy, shell, clinical, workspace`) across [`frontend/src/styles.css`](frontend/src/styles.css), [`frontend/src/styles/clinical.css`](frontend/src/styles/clinical.css), and [`frontend/src/styles/workspace.css`](frontend/src/styles/workspace.css) isolate semantic clinical severity tokens (`--crit-*`, `--watch-*`, `--ok-*`, `--indet-*`) from brand interaction accents (`--accent`) and 3-pane sticky workspace geometry.
+- **Vite API/MCP/OAuth Dev Proxy**: [`frontend/vite.config.ts`](frontend/vite.config.ts) runs on `http://localhost:5173` and proxies `/api` (including `/api/v1/fhir/*`), `/mcp`, `/.well-known`, `/oauth/authorize`, `/oauth/token`, and `/auth` directly to `http://127.0.0.1:8080` (`VITE_API_PROXY_TARGET`).
 
 ---
 
@@ -289,7 +330,9 @@ NextEHR/
 │   ├── nextehr-server/   # Axum REST + rmcp /mcp/patient & /mcp/clinician, CIMD/OAuth 2.1 PKCE, SMART v2.2 +
 │   │                     # ring ES256 JWKS/Bulk $export, SSRF guard, MultiVersionKeyRing, AES-256-GCM SQLite & In Basket
 │   └── nextehr-eval/     # 16-gate clinical safety, privacy, cryptography & FHIR integration harness (+ 500-patient corpus)
-├── frontend/             # React 19 + TypeScript + Vite SPA (/, /patient, /clinician, /oauth/consent, /share/:shareId, /pilot)
+├── docs/screenshots/     # Live workspace captures (/clinician cockpit & intelligence, /patient vault, /pilot console)
+├── frontend/             # Editorial React 19 + TypeScript + Vite clinical frontend (/, /patient, /clinician,
+│                         # /oauth/consent, /share/:shareId, /pilot; dependency-free SVG charts & 5-layer CSS)
 ├── .github/workflows/    # Strict CI (rustfmt, clippy -D warnings, workspace tests, 16-gate eval, frontend build)
 ├── CONTRIBUTING.md       # Architecture invariants & pull request checklist
 ├── Dockerfile            # Multi-stage Rust API server container with --healthcheck
@@ -300,6 +343,8 @@ NextEHR/
 ---
 
 ## Try It in 2 Minutes (Quickstart)
+
+NextEHR runs locally as two processes — the deterministic Rust safety & MCP kernel (`nextehr-server` on `http://127.0.0.1:8080`) paired with the React 19 clinical frontend (`vite` on `http://localhost:5173`) — or together via `docker compose`.
 
 ### Prerequisites
 - Rust toolchain (`1.85+` / Edition 2024; verified with Rust 1.99)
