@@ -10,7 +10,7 @@
 [![Eval Gates](https://img.shields.io/badge/eval%20suite-17%2F17%20gates%20(127%2F127%20checks)-16a34a)](#kernel-invariants--17-gate-evaluation-suite)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-[Why NextEHR](#why-healthcare-software-needs-a-new-kernel) · [Frontend Showcase](#frontend-showcase) · [60-Second Tour](#60-second-tour-two-worlds-one-deterministic-kernel) · [Architecture](#system-architecture) · [Clinical Safety](#deterministic-clinical-safety-engine-nextehr-safety-v100) · [MCP & Interop](#cryptography-privacy--interoperability) · [17-Gate Eval](#kernel-invariants--17-gate-evaluation-suite) · [Quickstart](#try-it-in-2-minutes-quickstart) · [Roadmap](#roadmap-post-v100)
+[Product Website](website/index.html) · [Why NextEHR](#why-healthcare-software-needs-a-new-kernel) · [Frontend Showcase](#frontend-showcase) · [60-Second Tour](#60-second-tour-two-worlds-one-deterministic-kernel) · [Architecture](#system-architecture) · [Clinical Safety](#deterministic-clinical-safety-engine-nextehr-safety-v100) · [MCP & Interop](#cryptography-privacy--interoperability) · [17-Gate Eval](#kernel-invariants--17-gate-evaluation-suite) · [Quickstart](#try-it-in-2-minutes-quickstart) · [Roadmap](#roadmap-post-v100)
 
 </div>
 
@@ -46,6 +46,8 @@ Electronic Health Records were engineered for 1990s billing capture—not for lo
 | **Storage, Crypto & Audit** | Plaintext SQL tables | Standard SaaS logging | **PostgreSQL 16 + SQLite AES-256-GCM envelopes** + **HMAC zero-PHI chains** |
 
 ---
+
+> **Product Website ([`website/index.html`](website/index.html)):** Standalone, zero-build static product overview featuring an interactive clinical safety cockpit tour and architecture breakdown — serve locally with `python3 -m http.server 4178 --directory website` (`http://localhost:4178`).
 
 ## Frontend Showcase
 
@@ -345,6 +347,7 @@ NextEHR/
 ├── docs/screenshots/     # Live workspace captures (/clinician cockpit & intelligence, /patient vault, /pilot console)
 ├── frontend/             # Editorial React 19 + TypeScript + Vite clinical frontend (/, /patient, /clinician,
 │                         # /oauth/consent, /share/:shareId, /pilot; dependency-free SVG charts & 5-layer CSS)
+├── website/              # Standalone static product website (website/index.html; python3 -m http.server 4178 --directory website)
 ├── .github/workflows/    # Strict CI (guards, rustfmt, clippy -D warnings, PG16 service, tests, 17-gate eval, frontend build)
 ├── CONTRIBUTING.md       # Architecture invariants & pull request checklist
 ├── Dockerfile            # Multi-stage Rust API server container with --healthcheck
