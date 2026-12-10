@@ -17,7 +17,7 @@ function TopBar() {
       <Link to="/" className="brand" aria-label="NextEHR home">
         <span className="brand-mark" aria-hidden="true" />
         <span className="brand-name">NextEHR</span>
-        <span className="brand-sub">Headless Clinical OS</span>
+        <span className="brand-sub">Clinical OS</span>
       </Link>
       <nav className="topnav" aria-label="Primary">
         <NavLink to="/patient" className={({ isActive }) => navClass(isActive)}>

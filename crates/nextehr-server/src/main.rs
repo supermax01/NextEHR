@@ -5,7 +5,7 @@ use nextehr_core::lexicon::ClinicalLexicon;
 use nextehr_core::redacted::DataClass;
 use nextehr_server::api::{AppState, build_router};
 use nextehr_server::fhir_http::{HttpFhirStore, VendorProfile};
-use nextehr_server::fixtures::seed_synthetic_patients;
+use nextehr_server::fixtures::{ensure_v10_demo_fixtures, seed_synthetic_patients};
 use nextehr_server::llm::{
     AnthropicProvider, DeterministicMockProvider, GeminiProvider, LlmProvider,
     OpenAiCompatibleProvider,
@@ -14,10 +14,22 @@ use nextehr_server::rails::{
     PhotonHealthAdapter, SandboxErxRail, SandboxHiePullRail, SandboxLabRail,
 };
 use nextehr_server::smart_backend::SmartBackendSigner;
-use nextehr_server::store::SqliteFhirStore;
-use std::path::Path;
+use nextehr_server::vault::EhrStore;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
+
+fn parse_data_class_env() -> Result<DataClass, String> {
+    match std::env::var("NEXTEHR_DATA_CLASS") {
+        Ok(v) if v == "live_phi" => Ok(DataClass::LivePhi),
+        Ok(v) if v == "synthetic_only" => Ok(DataClass::SyntheticOnly),
+        Err(std::env::VarError::NotPresent) => Ok(DataClass::SyntheticOnly),
+        Err(e) => Err(format!("Invalid NEXTEHR_DATA_CLASS env var: {}", e)),
+        Ok(other) => Err(format!(
+            "Invalid NEXTEHR_DATA_CLASS='{}'. Expected 'synthetic_only' or 'live_phi'.",
+            other
+        )),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -35,25 +47,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(if ok { 0 } else { 1 });
     }
 
+    let data_class = parse_data_class_env()?;
+
     if std::env::args().any(|a| a == "--verify-audit") {
-        let db_path = std::env::var("NEXTEHR_DB_PATH").unwrap_or_else(|_| "nextehr.db".to_string());
         let hmac_key = std::env::var("NEXTEHR_AUDIT_HMAC_KEY")
             .unwrap_or_else(|_| "nextehr-dev-hmac-key-rotate-in-prod".to_string());
         let master_kek = std::env::var("NEXTEHR_MASTER_KEK")
             .unwrap_or_else(|_| "nextehr-dev-master-kek-rotate-in-prod".to_string());
-        let res = if db_path == ":memory:" {
-            SqliteFhirStore::open_with_kek(None, hmac_key.as_bytes(), master_kek.as_bytes())
-        } else {
-            SqliteFhirStore::open_with_kek(
-                Some(Path::new(&db_path)),
-                hmac_key.as_bytes(),
-                master_kek.as_bytes(),
-            )
-        }
-        .and_then(|s| {
-            s.verify_audit_chain()
-                .map_err(nextehr_core::fhir::StoreError::Backend)
-        });
+        let res = EhrStore::open_from_env(hmac_key.as_bytes(), master_kek.as_bytes(), data_class)
+            .and_then(|s| {
+                s.verify_audit_chain()
+                    .map_err(nextehr_core::fhir::StoreError::Backend)
+            });
         match res {
             Ok(len) => {
                 println!(
@@ -76,20 +81,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let data_class = match std::env::var("NEXTEHR_DATA_CLASS") {
-        Ok(v) if v == "live_phi" => DataClass::LivePhi,
-        Ok(v) if v == "synthetic_only" => DataClass::SyntheticOnly,
-        Err(std::env::VarError::NotPresent) => DataClass::SyntheticOnly,
-        Err(e) => return Err(format!("Invalid NEXTEHR_DATA_CLASS env var: {}", e).into()),
-        Ok(other) => {
-            return Err(format!(
-                "Invalid NEXTEHR_DATA_CLASS='{}'. Expected 'synthetic_only' or 'live_phi'.",
-                other
-            )
-            .into());
-        }
-    };
-
     let (hmac_key, master_kek, jwt_secret) = if data_class == DataClass::LivePhi {
         let h = std::env::var("NEXTEHR_AUDIT_HMAC_KEY")
             .map_err(|_| "NEXTEHR_AUDIT_HMAC_KEY required in live_phi mode")?;
@@ -103,6 +94,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if h == k || h == j || k == j {
             return Err("NEXTEHR_AUDIT_HMAC_KEY, NEXTEHR_MASTER_KEK, and NEXTEHR_JWT_SECRET must be distinct in live_phi mode".into());
         }
+        if h == "nextehr-dev-hmac-key-rotate-in-prod"
+            || k == "nextehr-dev-master-kek-rotate-in-prod"
+            || j == "nextehr-dev-jwt-secret-rotate-in-prod"
+        {
+            return Err("Development default secrets are forbidden in live_phi mode".into());
+        }
         (h, k, j.into_bytes())
     } else {
         let h = std::env::var("NEXTEHR_AUDIT_HMAC_KEY")
@@ -115,22 +112,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (h, k, j)
     };
 
-    let db_path = std::env::var("NEXTEHR_DB_PATH").unwrap_or_else(|_| "nextehr.db".to_string());
-    let store = if db_path == ":memory:" {
-        SqliteFhirStore::open_with_kek(None, hmac_key.as_bytes(), master_kek.as_bytes())?
-    } else {
-        SqliteFhirStore::open_with_kek(
-            Some(Path::new(&db_path)),
-            hmac_key.as_bytes(),
-            master_kek.as_bytes(),
-        )?
-    };
+    // Opens PostgreSQL 16 (`NEXTEHR_DATABASE_URL`) or SQLite (`NEXTEHR_DB_PATH`),
+    // builds `MultiVersionKeyRing`, runs checksummed migrations v001..v003, and
+    // enforces the KEK boot canary + live_phi TLS policy (exiting non-zero on failure).
+    let store = EhrStore::open_from_env(hmac_key.as_bytes(), master_kek.as_bytes(), data_class)?;
 
-    if data_class == DataClass::SyntheticOnly && store.list_patients()?.is_empty() {
+    if data_class == DataClass::SyntheticOnly && !store.has_any_vault_initialized()? {
         seed_synthetic_patients(&store, Utc::now())?;
-        tracing::info!("Seeded synthetic US patients into NextEHR encrypted store");
+        tracing::info!(
+            "Seeded synthetic US patients into NextEHR encrypted {} store",
+            store.db_engine_name()
+        );
     } else if data_class == DataClass::SyntheticOnly {
-        nextehr_server::fixtures::ensure_v09_demo_fixtures(&store, Utc::now())?;
+        ensure_v10_demo_fixtures(&store, Utc::now())?;
     }
 
     let baa_eligible = std::env::var("NEXTEHR_LLM_BAA_ELIGIBLE")
@@ -240,7 +234,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let state = AppState {
-        store,
+        store: store.clone(),
         lexicon: Arc::new(ClinicalLexicon::default()),
         llm,
         data_class,
@@ -258,7 +252,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr = std::env::var("NEXTEHR_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("NextEHR backend listening on http://{}", addr);
+    tracing::info!(
+        "NextEHR v{} backend ({}) listening on http://{}",
+        env!("CARGO_PKG_VERSION"),
+        store.db_engine_name(),
+        addr
+    );
     axum::serve(listener, build_router(state)).await?;
     Ok(())
 }

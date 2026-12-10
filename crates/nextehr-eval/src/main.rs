@@ -29,11 +29,14 @@ use nextehr_safety::rules::{
 use nextehr_server::ambient::extract_ambient_encounter;
 use nextehr_server::api::{AppState, build_router};
 use nextehr_server::auth::{AuthorizePkceRequest, compute_pkce_s256, issue_pkce_auth_code};
-use nextehr_server::crypto::{EnvelopeCipher, VersionedLocalKeyProvider};
+use nextehr_server::crypto::{
+    EnvelopeCipher, KeyProvider, MultiVersionKeyRing, VersionedLocalKeyProvider,
+    derive_standby_kek_secret,
+};
 use nextehr_server::fhir_http::{HttpFhirStore, VendorProfile};
 use nextehr_server::fixtures::{
     DAVID_ID, DEMO_MCP_TOKEN, MARCUS_ID, MARIA_ID, ensure_v09_demo_fixtures,
-    seed_synthetic_patients,
+    ensure_v10_demo_fixtures, seed_synthetic_patients,
 };
 use nextehr_server::llm::{
     AnthropicProvider, DeterministicMockProvider, GeminiProvider, LlmProvider,
@@ -86,7 +89,7 @@ impl EvalCounter {
 #[tokio::main]
 async fn main() {
     println!("==================================================================");
-    println!(" NextEHR v0.9 Clinical Safety, Privacy & Interop Eval Harness");
+    println!(" NextEHR v1.0 Clinical Safety, Privacy & Interop Eval Harness");
     println!("==================================================================\n");
 
     let lex = ClinicalLexicon::default();
@@ -108,10 +111,11 @@ async fn main() {
     let g14 = run_gate14_v07_cockpit_safety_simulator(&lex, now).await;
     let g15 = run_gate15_v08_ehr_workflows(&lex, now).await;
     let g16 = run_gate16_v09_modern_ehr_suite(&lex, now).await;
+    let g17 = run_gate17_v10_standard_ehr_and_postgres(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
     let gates = [
-        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14, &g15, &g16,
+        &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14, &g15, &g16, &g17,
     ];
     let mut all_ok = true;
     for g in &gates {
@@ -5362,7 +5366,15 @@ async fn run_gate10_v03_terminology_ccda_kms_bulk_stepup(
         json!({ "resourceType": "Patient", "id": "bulk-p2", "name": [{ "text": "Bulk Two" }], "birthDate": "1982-02-02" }).to_string(),
     ]
     .join("\n");
-    let bulk_resp = app
+    let g10_admin_jwt = eval_staff_login(&app, "admin-demo-1", "4829").await;
+    let g10_bulk_step_up = eval_mint_step_up_token(
+        &app,
+        &g10_admin_jwt,
+        json!({ "action": "bulk_fhir" }),
+        "8492",
+    )
+    .await;
+    let bulk_clin_denied = app
         .clone()
         .oneshot(
             Request::builder()
@@ -5370,6 +5382,20 @@ async fn run_gate10_v03_terminology_ccda_kms_bulk_stepup(
                 .uri("/api/v1/fhir/bulk/import-ndjson")
                 .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::from(json!({ "ndjson": ndjson_payload }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bulk_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/fhir/bulk/import-ndjson")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", g10_admin_jwt))
+                .header("x-step-up-token", &g10_bulk_step_up)
                 .body(Body::from(json!({ "ndjson": ndjson_payload }).to_string()))
                 .unwrap(),
         )
@@ -5391,10 +5417,11 @@ async fn run_gate10_v03_terminology_ccda_kms_bulk_stepup(
         .await
         .unwrap_or_default();
     c.check(
-        "JWKS, Security Posture & Bulk FHIR NDJSON import: exposes ES256 JWKS, reports posture & ingests multi-patient NDJSON",
+        "JWKS, Security Posture & Admin Step-Up Bulk FHIR NDJSON import: exposes ES256 JWKS, reports posture & ingests multi-patient NDJSON",
         jwks_v["keys"][0]["alg"] == "ES256"
             && posture_v["audit_chain_valid"] == true
             && posture_v["terminology_manifest"]["dataset_sha256"] == lex.manifest().dataset_sha256
+            && bulk_clin_denied.status() == StatusCode::FORBIDDEN
             && bulk_status == StatusCode::OK
             && bulk_v["imported_count"] == 3
             && bulk_v["patient_count"] == 2
@@ -5538,7 +5565,7 @@ async fn run_gate10_v03_terminology_ccda_kms_bulk_stepup(
     let ch_id = ch_v["challenge_id"].as_str().unwrap().to_string();
     let ch_nonce = ch_v["nonce"].as_str().unwrap().to_string();
 
-    let ver_resp = live_app
+    let ver_login_pin_rejected = live_app
         .clone()
         .oneshot(
             Request::builder()
@@ -5551,6 +5578,28 @@ async fn run_gate10_v03_terminology_ccda_kms_bulk_stepup(
                         "challenge_id": ch_id,
                         "nonce": ch_nonce,
                         "passcode": "4829"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ver_login_pin_rejected.status(), StatusCode::UNAUTHORIZED);
+
+    let ver_resp = live_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/step-up/verify")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", live_clin_jwt))
+                .body(Body::from(
+                    json!({
+                        "challenge_id": ch_id,
+                        "nonce": ch_nonce,
+                        "passcode": "7391"
                     })
                     .to_string(),
                 ))
@@ -6909,13 +6958,22 @@ async fn run_gate12_v05_pgx_acb_ccda_bulk_security_headers(
         )
         .await
         .unwrap();
+    let g12_admin_jwt = eval_staff_login(&app, "admin-demo-1", "4829").await;
+    let g12_bulk_step_up = eval_mint_step_up_token(
+        &app,
+        &g12_admin_jwt,
+        json!({ "action": "bulk_fhir" }),
+        "8492",
+    )
+    .await;
     let bulk_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
                 .uri("/api/v1/fhir/bulk/export-ndjson")
-                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header("authorization", format!("Bearer {}", g12_admin_jwt))
+                .header("x-step-up-token", &g12_bulk_step_up)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -7039,7 +7097,6 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
 ) -> EvalCounter {
     use nextehr_core::lexicon::AnalyteKind;
     use nextehr_safety::rules::POLICY_ENGINE_VERSION;
-    use nextehr_server::crypto::{KeyProvider, MultiVersionKeyRing};
     use nextehr_server::smart_backend::verify_es256_jws_with_jwk;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7330,6 +7387,14 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
         let _ = axum::serve(mock_listener, mock_router).await;
     });
 
+    let g13_admin_jwt = eval_staff_login(&app, "admin-demo-1", "4829").await;
+    let g13_pull_step_up = eval_mint_step_up_token(
+        &app,
+        &g13_admin_jwt,
+        json!({ "action": "bulk_fhir" }),
+        "8492",
+    )
+    .await;
     let pull_resp = app
         .clone()
         .oneshot(
@@ -7337,7 +7402,8 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
                 .method("POST")
                 .uri("/api/v1/fhir/bulk/pull-export")
                 .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header("authorization", format!("Bearer {}", g13_admin_jwt))
+                .header("x-step-up-token", &g13_pull_step_up)
                 .body(Body::from(
                     json!({
                         "client_id": "nextehr-bulk-client",
@@ -7467,8 +7533,8 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
         .await
         .unwrap();
 
-    let props_before = store.list_proposals_for_patient(MARIA_ID).unwrap().len();
-    let cmcp_init = app
+    // Web session token (`aud == "nextehr-clinician"`) MUST be rejected on `/mcp/clinician` (`P1-13`)
+    let cmcp_web_jwt = app
         .clone()
         .oneshot(
             Request::builder()
@@ -7486,7 +7552,58 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
                         "params": {
                             "protocolVersion": "2025-11-25",
                             "capabilities": {},
-                            "clientInfo": { "name": "gate13-clinician-mcp", "version": "0.6" }
+                            "clientInfo": { "name": "web-jwt-rejected", "version": "1.0" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let mcp_tok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/clinician/mcp-token")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mcp_jwt = serde_json::from_slice::<Value>(
+        &axum::body::to_bytes(mcp_tok_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap()["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let props_before = store.list_proposals_for_patient(MARIA_ID).unwrap().len();
+    let cmcp_init = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/clinician")
+                .header("host", "127.0.0.1:8080")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("authorization", format!("Bearer {}", mcp_jwt))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": { "name": "gate13-clinician-mcp", "version": "1.0" }
                         }
                     })
                     .to_string(),
@@ -7504,7 +7621,7 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
 
     let call_cmcp = |payload: Value| {
         let app_c = app.clone();
-        let jwt_c = clin_jwt.clone();
+        let jwt_c = mcp_jwt.clone();
         let sid_c = cmcp_sid.clone();
         async move {
             let mut builder = Request::builder()
@@ -7596,9 +7713,10 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
 
     let props_after = store.list_proposals_for_patient(MARIA_ID).unwrap().len();
     c.check(
-        "Live /mcp/clinician enforces 401 on unauth/patient JWT, runs all 4 clinician tools & auto-commits zero orders",
+        "Live /mcp/clinician enforces 401 on unauth/patient/web-session JWT, runs all 4 clinician tools & auto-commits zero orders",
         cmcp_unauth.status() == StatusCode::UNAUTHORIZED
             && cmcp_pat.status() == StatusCode::UNAUTHORIZED
+            && cmcp_web_jwt.status() == StatusCode::UNAUTHORIZED
             && cmcp_init_status == StatusCode::OK
             && r_list_st == StatusCode::OK
             && r_list_body.contains(MARIA_ID)
@@ -7641,6 +7759,40 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
         && ring.unwrap_dek("p-ring", &wrapped_v2).ok() == Some(sample_dek);
 
     let rotated_secret = "kms-kek-v2-runtime-rotation-secret-32bytes";
+    let g13_rot_reject_step = eval_mint_step_up_token(
+        &app,
+        &g13_admin_jwt,
+        json!({ "action": "rotate_kek" }),
+        "8492",
+    )
+    .await;
+    let rot_secret_rejected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/system/rotate-kek")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", g13_admin_jwt))
+                .header("x-step-up-token", &g13_rot_reject_step)
+                .body(Body::from(
+                    json!({
+                        "new_kek_id": "kms-kek-v2",
+                        "new_kek_secret": rotated_secret
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let g13_rot_step_up = eval_mint_step_up_token(
+        &app,
+        &g13_admin_jwt,
+        json!({ "action": "rotate_kek" }),
+        "8492",
+    )
+    .await;
     let rot_resp = app
         .clone()
         .oneshot(
@@ -7648,11 +7800,11 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
                 .method("POST")
                 .uri("/api/v1/system/rotate-kek")
                 .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header("authorization", format!("Bearer {}", g13_admin_jwt))
+                .header("x-step-up-token", &g13_rot_step_up)
                 .body(Body::from(
                     json!({
-                        "new_kek_id": "kms-kek-v2",
-                        "new_kek_secret": rotated_secret
+                        "new_kek_id": "kms-kek-v2"
                     })
                     .to_string(),
                 ))
@@ -7692,8 +7844,9 @@ async fn run_gate13_v06_es256_bulk_pull_clinician_mcp_keyring_overlay(
         .await
         .unwrap_or_default();
     c.check(
-        "MultiVersionKeyRing unwraps active/retired KEKs & POST /api/v1/system/rotate-kek rotates local-kek-v1 -> kms-kek-v2 without leaking secret",
+        "MultiVersionKeyRing unwraps active/retired KEKs & secretless Admin step-up POST /api/v1/system/rotate-kek rotates local-kek-v1 -> kms-kek-v2",
         ring_ok
+            && rot_secret_rejected.status() == StatusCode::BAD_REQUEST
             && rot_status == StatusCode::OK
             && rot_v["previous_kek_id"] == "local-kek-v1"
             && rot_v["active_kek_id"] == "kms-kek-v2"
@@ -8391,11 +8544,11 @@ async fn run_gate14_v07_cockpit_safety_simulator(
     )
     .await;
     c.check(
-        "v0.9.0 alignment & two-phase gate intact: staged simulated Block order is pending_review and 422 without override",
-        env!("CARGO_PKG_VERSION") == "0.9.0"
+        "v1.0.0 alignment & two-phase gate intact: staged simulated Block order is pending_review and 422 without override",
+        env!("CARGO_PKG_VERSION") == "1.0.0"
             && POLICY_ENGINE_VERSION == concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"))
             && s_health == StatusCode::OK
-            && health_v["version"] == "0.9.0"
+            && health_v["version"] == env!("CARGO_PKG_VERSION")
             && s_stage == StatusCode::OK
             && !staged_id.is_empty()
             && stage_v["status"] == "pending_review"
@@ -9420,13 +9573,13 @@ async fn run_gate15_v08_ehr_workflows(
         .sum();
 
     let (s_health, health_v) = g14_http(&app, "GET", "/api/v1/health", None, None, None).await;
-    let version_ok = env!("CARGO_PKG_VERSION") == "0.9.0"
+    let version_ok = env!("CARGO_PKG_VERSION") == "1.0.0"
         && s_health == StatusCode::OK
-        && health_v["version"] == "0.9.0"
-        && POLICY_ENGINE_VERSION == "nextehr-safety-v0.9.0";
+        && health_v["version"] == env!("CARGO_PKG_VERSION")
+        && POLICY_ENGINE_VERSION == concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"));
 
     c.check(
-        "Worklist & care gaps are deterministic, consistent and version-aligned (0.9.0)",
+        "Worklist & care gaps are deterministic, consistent and version-aligned (1.0.0)",
         wl_deterministic
             && wl_shape_ok
             && top_gaps_match
@@ -9606,7 +9759,7 @@ async fn run_gate16_v09_modern_ehr_suite(
         .to_string();
 
     // =========================================================================
-    // Check 1: Fail-Closed Authz & Share Read-Only Guards across all v0.9.0 Endpoints
+    // Check 1: Fail-Closed Authz & Share Read-Only Guards across Modern EHR Endpoints
     // =========================================================================
     let maria_msg_uri = format!("/api/v1/patient/{}/messages", MARIA_ID);
     let maria_med_uri = format!(
@@ -10652,7 +10805,7 @@ async fn run_gate16_v09_modern_ehr_suite(
     );
 
     // =========================================================================
-    // Check 8: ONC HTI-1 45 CFR 170.315(b)(11) DSI Source Attributes, Crypto-Shredding Completeness & v0.9.0 Alignment
+    // Check 8: ONC HTI-1 45 CFR 170.315(b)(11) DSI Source Attributes, Crypto-Shredding Completeness & v1.0.0 Alignment
     // =========================================================================
     let (s_dsi_clin, dsi_v) = g14_http(
         &app,
@@ -10677,8 +10830,8 @@ async fn run_gate16_v09_modern_ehr_suite(
         && dsi_v["schema_statement"]
             .as_str()
             .is_some_and(|s| s.contains("170.315(b)(11)"))
-        && dsi_v["runtime_version"] == "0.9.0"
-        && dsi_v["policy_engine_version"] == "nextehr-safety-v0.9.0"
+        && dsi_v["runtime_version"] == env!("CARGO_PKG_VERSION")
+        && dsi_v["policy_engine_version"] == POLICY_ENGINE_VERSION
         && dsi_v["terminology_manifest"]["dataset_sha256"] == lex.manifest().dataset_sha256
         && dsi_v["interventions"].as_array().is_some_and(|cards| {
             cards.len() == 6
@@ -10750,13 +10903,13 @@ async fn run_gate16_v09_modern_ehr_suite(
         && marcus_ib_post == 0
         && no_marcus_in_ib
         && store.verify_audit_chain().is_ok()
-        && env!("CARGO_PKG_VERSION") == "0.9.0"
+        && env!("CARGO_PKG_VERSION") == "1.0.0"
         && s_health == StatusCode::OK
-        && health_v["version"] == "0.9.0"
-        && POLICY_ENGINE_VERSION == "nextehr-safety-v0.9.0";
+        && health_v["version"] == env!("CARGO_PKG_VERSION")
+        && POLICY_ENGINE_VERSION == concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"));
 
     c.check(
-        "ONC HTI-1 `45 CFR 170.315(b)(11)` DSI attributes (6 cards, FAVES, live SHA-256), In Basket crypto-shredding completeness (`0` residual rows) & v0.9.0 alignment",
+        "ONC HTI-1 `45 CFR 170.315(b)(11)` DSI attributes (6 cards, FAVES, live SHA-256), In Basket crypto-shredding completeness (`0` residual rows) & v1.0.0 alignment",
         dsi_ok && shred_and_version_ok,
         &format!(
             "dsi_ok={}, shred_and_version_ok={} (pre_ib={}, residual={}, post_ib={})",
@@ -10765,4 +10918,2550 @@ async fn run_gate16_v09_modern_ehr_suite(
     );
 
     c
+}
+
+async fn eval_staff_login(app: &Router, clinician_id: &str, passcode: &str) -> String {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/clinician/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "clinician_id": clinician_id, "passcode": passcode }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "staff login failed for {}",
+        clinician_id
+    );
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 32768).await.unwrap())
+            .unwrap();
+    body["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn eval_mint_step_up_token(
+    app: &Router,
+    staff_jwt: &str,
+    challenge_body: Value,
+    step_up_pin: &str,
+) -> String {
+    let ch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/step-up/challenge")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", staff_jwt))
+                .body(Body::from(challenge_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ch_resp.status(),
+        StatusCode::OK,
+        "step-up challenge failed for {}",
+        challenge_body
+    );
+    let ch_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ch_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ver_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/step-up/verify")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", staff_jwt))
+                .body(Body::from(
+                    json!({
+                        "challenge_id": ch_v["challenge_id"],
+                        "nonce": ch_v["nonce"],
+                        "passcode": step_up_pin
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ver_resp.status(), StatusCode::OK, "step-up verify failed");
+    let ver_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(ver_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    ver_v["step_up_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+async fn g17_http(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    json_body: Option<Value>,
+) -> (StatusCode, Value, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = bearer {
+        builder = builder.header("authorization", format!("Bearer {}", tok));
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
+    }
+    let body = if let Some(val) = json_body {
+        builder = builder.header("content-type", "application/json");
+        Body::from(val.to_string())
+    } else {
+        Body::empty()
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 2_097_152)
+        .await
+        .unwrap();
+    let raw = String::from_utf8_lossy(&bytes).to_string();
+    let parsed = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    (status, parsed, raw)
+}
+
+enum Gate17ReopenSpec {
+    SqliteFile(std::path::PathBuf),
+    PostgresSchema { url: String, schema: String },
+}
+
+async fn run_gate17_v10_standard_ehr_and_postgres(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    println!(
+        "\n[Gate 17] v1.0 Standard EHR, 4x14 RBAC/ABAC, Cohort Firewall, X12 837P, Dual-Admin Shred & SQLite + PostgreSQL 16 Parity"
+    );
+    let mut c = EvalCounter::new("Gate 17: v1.0 Standard EHR, RBAC & PG16");
+
+    let hmac_secret = b"gate17-hmac-audit-secret-32bytes!".to_vec();
+    let kek_secret = b"gate17-master-kek-root-32bytes!!";
+
+    // ---- Pass 1: File-backed SQLite (supports reopen durability test in Check 9) ----
+    let rand_suffix: u64 = rand::rng().random();
+    let sqlite_path = std::env::temp_dir().join(format!(
+        "nextehr_gate17_{}_{:016x}.db",
+        std::process::id(),
+        rand_suffix
+    ));
+    let sqlite_ring: Arc<dyn KeyProvider> =
+        Arc::new(MultiVersionKeyRing::dev_ring_from_secret(kek_secret));
+    let sqlite_store = SqliteFhirStore::open_sqlite_with_key_provider(
+        Some(&sqlite_path),
+        hmac_secret.clone(),
+        sqlite_ring,
+    )
+    .expect("open Gate 17 SQLite store");
+
+    execute_gate17_suite(
+        &mut c,
+        "SQLite",
+        "sqlite",
+        sqlite_store,
+        Gate17ReopenSpec::SqliteFile(sqlite_path.clone()),
+        &hmac_secret,
+        kek_secret,
+        lex,
+        now,
+    )
+    .await;
+
+    for ext in ["", "-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{}{}", sqlite_path.display(), ext));
+        let _ = std::fs::remove_file(p);
+    }
+
+    // ---- Pass 2: Isolated PostgreSQL 16 Schema (`NEXTEHR_TEST_POSTGRES_URL` / `NEXTEHR_REQUIRE_POSTGRES`) ----
+    let require_pg = std::env::var("NEXTEHR_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let pg_url = std::env::var("NEXTEHR_TEST_POSTGRES_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match (require_pg, pg_url) {
+        (true, None) => {
+            c.check(
+                "[PG16] NEXTEHR_REQUIRE_POSTGRES=1 requires non-empty NEXTEHR_TEST_POSTGRES_URL",
+                false,
+                "NEXTEHR_TEST_POSTGRES_URL is unset or empty while NEXTEHR_REQUIRE_POSTGRES=1",
+            );
+        }
+        (_, Some(url)) => {
+            let schema_rand: u64 = rand::rng().random();
+            let schema_name = format!("nextehr_g17_{:016x}", schema_rand);
+            let pg_ring: Arc<dyn KeyProvider> =
+                Arc::new(MultiVersionKeyRing::dev_ring_from_secret(kek_secret));
+            match SqliteFhirStore::open_postgres_in_schema(
+                &url,
+                &schema_name,
+                hmac_secret.clone(),
+                pg_ring,
+                DataClass::SyntheticOnly,
+            ) {
+                Ok(pg_store) => {
+                    execute_gate17_suite(
+                        &mut c,
+                        "PG16",
+                        "postgres",
+                        pg_store,
+                        Gate17ReopenSpec::PostgresSchema {
+                            url: url.clone(),
+                            schema: schema_name.clone(),
+                        },
+                        &hmac_secret,
+                        kek_secret,
+                        lex,
+                        now,
+                    )
+                    .await;
+
+                    // Drop isolated PostgreSQL schema cleanly on teardown
+                    let cleanup_ring: Arc<dyn KeyProvider> = Arc::new(
+                        MultiVersionKeyRing::new(
+                            "kms-kek-v2",
+                            &derive_standby_kek_secret(kek_secret, "kms-kek-v2"),
+                        )
+                        .with_previous_key("local-kek-v1", kek_secret),
+                    );
+                    if let Ok(cleanup_store) = SqliteFhirStore::open_postgres_in_schema(
+                        &url,
+                        &schema_name,
+                        hmac_secret,
+                        cleanup_ring,
+                        DataClass::SyntheticOnly,
+                    ) {
+                        let _ = cleanup_store.drop_isolated_postgres_schema();
+                    }
+                }
+                Err(e) => {
+                    c.check(
+                        "[PG16] Open isolated PostgreSQL 16 schema and run migrations v001-v003",
+                        false,
+                        &format!("open_postgres_in_schema failed: {}", e),
+                    );
+                }
+            }
+        }
+        (false, None) => {
+            println!(
+                "  [INFO] NEXTEHR_TEST_POSTGRES_URL not set and NEXTEHR_REQUIRE_POSTGRES!=1; skipping live PG16 pass"
+            );
+        }
+    }
+
+    c
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_gate17_suite(
+    c: &mut EvalCounter,
+    tag: &str,
+    expected_engine: &str,
+    store: SqliteFhirStore,
+    reopen_spec: Gate17ReopenSpec,
+    hmac_secret: &[u8],
+    kek_secret: &[u8],
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) {
+    use nextehr_core::ehr_v10::validate_npi_luhn;
+
+    seed_synthetic_patients(&store, now).expect("seed_synthetic_patients");
+    // Idempotent double-run of `ensure_v10_demo_fixtures` (`R2-P0-2`)
+    ensure_v10_demo_fixtures(&store, now).expect("ensure_v10_demo_fixtures pass 1");
+    ensure_v10_demo_fixtures(&store, now).expect("ensure_v10_demo_fixtures pass 2");
+
+    let app_state = AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    );
+    let app = build_router(app_state);
+
+    let clin_jwt = eval_staff_login(&app, "clinician-demo-1", "4829").await;
+    let nurse_jwt = eval_staff_login(&app, "nurse-demo-1", "4829").await;
+    let frontdesk_jwt = eval_staff_login(&app, "frontdesk-demo-1", "4829").await;
+    let admin1_jwt = eval_staff_login(&app, "admin-demo-1", "4829").await;
+    let admin2_jwt = eval_staff_login(&app, "admin-demo-2", "4829").await;
+
+    let (_, marcus_login_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        &[],
+        Some(json!({ "patient_id": MARCUS_ID, "passcode": "1234" })),
+    )
+    .await;
+    let marcus_jwt = marcus_login_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // =========================================================================
+    // Check 1: Migrations v001-v003 + SHA-256 Checksums, Non-FHIR Pinned Invariants & 0 Sensitive Index Rows
+    // =========================================================================
+    let (s_db, db_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/system/db-status",
+        Some(&admin1_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let migs_ok = db_v["migrations"].as_array().is_some_and(|migs| {
+        migs.len() == 3
+            && migs[0]["version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("v001"))
+            && migs[1]["version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("v002"))
+            && migs[2]["version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("v003"))
+            && migs.iter().all(|m| {
+                m["checksum_sha256"]
+                    .as_str()
+                    .is_some_and(|h| h.len() == 64 && h.chars().all(|ch| ch.is_ascii_hexdigit()))
+            })
+    });
+    let (s_maria_chart, maria_chart_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/chart", MARIA_ID),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let maria_enc_len = maria_chart_v["chart"]["encounters"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let maria_doc_len = maria_chart_v["chart"]["documents"]
+        .as_array()
+        .map_or(0, Vec::len);
+
+    let (s_david_cg, david_cg_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/care-gaps", DAVID_ID),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let david_gap_ids: Vec<String> = david_cg_v["care_gaps"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g["gap_id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let (s_wl, wl_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/worklist",
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let wl_len = wl_v["rows"].as_array().map_or(0, Vec::len);
+    let sensitive_idx_rows = store
+        .count_sensitive_search_index_rows_for_test()
+        .unwrap_or(-1);
+
+    c.check(
+        &format!(
+            "[{}] Check 1: Migrations v001-v003 SHA-256 checksums, db-status ({}), pinned Maria/David/Worklist invariants & 0 sensitive index rows",
+            tag, expected_engine
+        ),
+        s_db == StatusCode::OK
+            && db_v["engine"] == expected_engine
+            && migs_ok
+            && db_v["facility_count"].as_u64().unwrap_or(0) >= 2
+            && s_maria_chart == StatusCode::OK
+            && maria_enc_len == 1
+            && maria_doc_len == 1
+            && s_david_cg == StatusCode::OK
+            && david_gap_ids == vec!["GAP-SAFETY-BLOCK".to_string(), "GAP-HFREF-PILLARS".to_string()]
+            && s_wl == StatusCode::OK
+            && wl_len == 3
+            && sensitive_idx_rows == 0,
+        &format!(
+            "s_db={} eng={} migs_ok={} maria_enc={} maria_doc={} david_gaps={:?} wl={} sens_idx={}",
+            s_db,
+            db_v["engine"],
+            migs_ok,
+            maria_enc_len,
+            maria_doc_len,
+            david_gap_ids,
+            wl_len,
+            sensitive_idx_rows
+        ),
+    );
+
+    // =========================================================================
+    // Check 2: Exhaustive 4-Role RBAC Matrix, Multi-Facility ABAC (403) & /mcp/clinician Audience/Tool Filtering
+    // =========================================================================
+    let (s_mat, mat_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/rbac-matrix",
+        Some(&frontdesk_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let matrix_shape_ok = s_mat == StatusCode::OK
+        && mat_v["roles"].as_array().is_some_and(|r| r.len() == 4)
+        && mat_v["all_permissions"]
+            .as_array()
+            .is_some_and(|p| p.len() == 14);
+
+    // FrontDesk permissions & ABAC
+    let (s_fd_chart, fd_chart_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/chart", MARIA_ID),
+        Some(&frontdesk_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_fd_vitals, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/vitals", MARIA_ID),
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({ "heart_rate": 72.0 })),
+    )
+    .await;
+    let (s_fd_cohort, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/cohort-query",
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({
+            "code_system": "http://loinc.org",
+            "code_value": "4548-4",
+            "comparator": "gte",
+            "threshold_value": 6.5,
+            "purpose_of_use": "operations"
+        })),
+    )
+    .await;
+    let (s_fd_appts_main, fd_appts_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/appointments",
+        Some(&frontdesk_jwt),
+        &[("x-facility-id", "fac-main")],
+        None,
+    )
+    .await;
+    let fd_reasons_masked = fd_appts_v.as_array().is_some_and(|arr| {
+        !arr.is_empty()
+            && arr
+                .iter()
+                .all(|a| a["reason"].is_null() && a["notes"].is_null())
+    });
+    let (s_fd_west, fd_west_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/appointments",
+        Some(&frontdesk_jwt),
+        &[("x-facility-id", "fac-west")],
+        None,
+    )
+    .await;
+    let (s_fd_bills, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/superbills", DAVID_ID),
+        Some(&frontdesk_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_fd_cov, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/coverages", DAVID_ID),
+        Some(&frontdesk_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_md_bills, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/superbills", DAVID_ID),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_fd_mcp_mint, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/clinician/mcp-token",
+        Some(&frontdesk_jwt),
+        &[],
+        None,
+    )
+    .await;
+
+    // NurseMa permissions
+    let (s_rn_chart, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/chart", MARIA_ID),
+        Some(&nurse_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_rn_appts, rn_appts_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/appointments",
+        Some(&nurse_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let rn_sees_reasons = rn_appts_v
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|a| a["reason"].as_str().is_some()));
+    let (s_rn_os, _, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/order-sets",
+        Some(&nurse_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_rn_sim, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/safety/simulate",
+        Some(&nurse_jwt),
+        &[],
+        Some(json!({ "patient_id": MARIA_ID, "medication_name": "Lisinopril 10 MG" })),
+    )
+    .await;
+    let (s_rn_prop, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/proposals",
+        Some(&nurse_jwt),
+        &[],
+        Some(json!({
+            "patient_id": MARIA_ID,
+            "kind": {
+                "kind": "draft_note",
+                "title": "RN Note",
+                "note_text": "Attempted RN encounter note.",
+                "assessment_summary": "RN cannot stage signed encounter notes."
+            }
+        })),
+    )
+    .await;
+    let (_, ib_list_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/inbasket",
+        Some(&nurse_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let refill_item_id = ib_list_v["items"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|it| it["category"] == "rx_refill")
+                .and_then(|it| it["item_id"].as_str())
+        })
+        .unwrap_or("ib-maria-refill-lisinopril")
+        .to_string();
+    let (s_rn_refill, rn_refill_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/inbasket/{}/action", refill_item_id),
+        Some(&nurse_jwt),
+        &[],
+        Some(json!({ "action": "stage_refill" })),
+    )
+    .await;
+    let (s_rn_amend, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/amendments", MARIA_ID),
+        Some(&nurse_jwt),
+        &[("idempotency-key", "rn-amend-denied")],
+        Some(json!({
+            "target_resource_type": "Patient",
+            "target_resource_id": MARIA_ID,
+            "addendum_text": "RN addendum",
+            "reason": "test"
+        })),
+    )
+    .await;
+    let (s_rn_bills, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/superbills", DAVID_ID),
+        Some(&nurse_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_rn_cohort, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/cohort-query",
+        Some(&nurse_jwt),
+        &[],
+        Some(json!({
+            "code_system": "http://loinc.org",
+            "code_value": "4548-4",
+            "purpose_of_use": "treatment"
+        })),
+    )
+    .await;
+
+    // Physician denials on Admin-only endpoints
+    let (s_md_fac, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/facilities",
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "name": "MD Unauthorized Clinic",
+            "npi": "1497758544",
+            "address_line": "100 Main St",
+            "city": "Boston",
+            "state": "MA",
+            "postal_code": "02116-1234",
+            "phone": "617-555-0111"
+        })),
+    )
+    .await;
+    let (s_md_bulk, _, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/fhir/bulk/export-ndjson",
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_md_kek, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/system/rotate-kek",
+        Some(&clin_jwt),
+        &[],
+        Some(json!({ "new_kek_id": "kms-kek-v2" })),
+    )
+    .await;
+
+    // Admin denials on PHI chart/scheduling/billing + allowed facility create
+    let (s_adm_chart, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/chart", MARIA_ID),
+        Some(&admin1_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_adm_reg, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/patients",
+        Some(&admin1_jwt),
+        &[("idempotency-key", "adm-reg-denied")],
+        Some(json!({
+            "given_name": "Denied",
+            "family_name": "Admin",
+            "birth_date": "1990-01-01",
+            "gender": "female"
+        })),
+    )
+    .await;
+    let (s_adm_bills, _, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/patients/{}/superbills", DAVID_ID),
+        Some(&admin1_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_adm_fac_ok, adm_fac_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/facilities",
+        Some(&admin1_jwt),
+        &[],
+        Some(json!({
+            "facility_id": "fac-south",
+            "name": "NextEHR South End Primary Care",
+            "npi": "1497758544",
+            "pos_code": "11",
+            "address_line": "600 Harrison Ave",
+            "city": "Boston",
+            "state": "MA",
+            "postal_code": "02118-2345",
+            "phone": "617-555-0177"
+        })),
+    )
+    .await;
+
+    // /mcp/clinician audience & NurseMa tool filtering
+    let (s_web_on_mcp, _, _) = g17_http(
+        &app,
+        "POST",
+        "/mcp/clinician",
+        Some(&clin_jwt),
+        &[
+            ("host", "127.0.0.1:8080"),
+            ("accept", "application/json, text/event-stream"),
+        ],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "web-jwt", "version": "1.0" }
+            }
+        })),
+    )
+    .await;
+    let (s_rn_mcp_mint, rn_mcp_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/clinician/mcp-token",
+        Some(&nurse_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let rn_mcp_jwt = rn_mcp_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let rn_mcp_init = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/clinician")
+                .header("host", "127.0.0.1:8080")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("authorization", format!("Bearer {}", rn_mcp_jwt))
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": { "name": "nurse-mcp", "version": "1.0" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rn_mcp_sid = rn_mcp_init
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let _ = g17_http(
+        &app,
+        "POST",
+        "/mcp/clinician",
+        Some(&rn_mcp_jwt),
+        &[
+            ("host", "127.0.0.1:8080"),
+            ("accept", "application/json, text/event-stream"),
+            ("mcp-session-id", &rn_mcp_sid),
+        ],
+        Some(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })),
+    )
+    .await;
+    let (s_rn_tools, _, rn_tools_raw) = g17_http(
+        &app,
+        "POST",
+        "/mcp/clinician",
+        Some(&rn_mcp_jwt),
+        &[
+            ("host", "127.0.0.1:8080"),
+            ("accept", "application/json, text/event-stream"),
+            ("mcp-session-id", &rn_mcp_sid),
+        ],
+        Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    let (_, rn_eval_call_v, rn_eval_raw) = g17_http(
+        &app,
+        "POST",
+        "/mcp/clinician",
+        Some(&rn_mcp_jwt),
+        &[
+            ("host", "127.0.0.1:8080"),
+            ("accept", "application/json, text/event-stream"),
+            ("mcp-session-id", &rn_mcp_sid),
+        ],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "evaluate_medication_order",
+                "arguments": { "patient_id": MARIA_ID, "medication_name": "Amoxicillin" }
+            }
+        })),
+    )
+    .await;
+    let (_, rn_posture_call_v, rn_posture_raw) = g17_http(
+        &app,
+        "POST",
+        "/mcp/clinician",
+        Some(&rn_mcp_jwt),
+        &[
+            ("host", "127.0.0.1:8080"),
+            ("accept", "application/json, text/event-stream"),
+            ("mcp-session-id", &rn_mcp_sid),
+        ],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "get_security_posture", "arguments": {} }
+        })),
+    )
+    .await;
+    let rn_mcp_filtered_ok = s_rn_tools == StatusCode::OK
+        && rn_tools_raw.contains("list_patients")
+        && rn_tools_raw.contains("get_patient_chart")
+        && !rn_tools_raw.contains("evaluate_medication_order")
+        && !rn_tools_raw.contains("get_security_posture")
+        && (rn_eval_call_v["result"]["isError"] == true
+            || rn_eval_call_v["error"].is_object()
+            || rn_eval_raw.contains("insufficient_role_permission"))
+        && (rn_posture_call_v["result"]["isError"] == true
+            || rn_posture_call_v["error"].is_object()
+            || rn_posture_raw.contains("insufficient_role_permission"));
+
+    let rbac_ok = matrix_shape_ok
+        && s_fd_chart == StatusCode::FORBIDDEN
+        && fd_chart_v["error"] == "insufficient_role_permission"
+        && s_fd_vitals == StatusCode::FORBIDDEN
+        && s_fd_cohort == StatusCode::FORBIDDEN
+        && s_fd_appts_main == StatusCode::OK
+        && fd_reasons_masked
+        && s_fd_west == StatusCode::FORBIDDEN
+        && fd_west_v["error"] == "facility_not_permitted"
+        && s_fd_bills == StatusCode::FORBIDDEN
+        && s_fd_cov == StatusCode::OK
+        && s_md_bills == StatusCode::OK
+        && s_fd_mcp_mint == StatusCode::FORBIDDEN
+        && s_rn_chart == StatusCode::OK
+        && s_rn_appts == StatusCode::OK
+        && rn_sees_reasons
+        && s_rn_os == StatusCode::OK
+        && s_rn_sim == StatusCode::FORBIDDEN
+        && s_rn_prop == StatusCode::FORBIDDEN
+        && s_rn_refill == StatusCode::FORBIDDEN
+        && rn_refill_v["required_permission"] == "prescribe_meds"
+        && s_rn_amend == StatusCode::FORBIDDEN
+        && s_rn_bills == StatusCode::FORBIDDEN
+        && s_rn_cohort == StatusCode::FORBIDDEN
+        && s_md_fac == StatusCode::FORBIDDEN
+        && s_md_bulk == StatusCode::FORBIDDEN
+        && s_md_kek == StatusCode::FORBIDDEN
+        && s_adm_chart == StatusCode::FORBIDDEN
+        && s_adm_reg == StatusCode::FORBIDDEN
+        && s_adm_bills == StatusCode::FORBIDDEN
+        && s_adm_fac_ok == StatusCode::CREATED
+        && adm_fac_v["facility_id"] == "fac-south"
+        && s_web_on_mcp == StatusCode::UNAUTHORIZED
+        && s_rn_mcp_mint == StatusCode::OK
+        && rn_mcp_filtered_ok;
+
+    c.check(
+        &format!(
+            "[{}] Check 2: Exhaustive 4x14 RBAC matrix, multi-facility ABAC (403 facility_not_permitted), FrontDesk reason masking & /mcp/clinician audience/tool filtering",
+            tag
+        ),
+        rbac_ok,
+        &format!(
+            "mat={} fd_chart={} fd_bills={} fd_cov={} md_bills={} fd_mask={} fd_west={}/{} fd_mcp={} rn_refill={} md_kek={} adm_chart={} adm_fac={} web_mcp={} rn_mcp={}",
+            matrix_shape_ok,
+            s_fd_chart,
+            s_fd_bills,
+            s_fd_cov,
+            s_md_bills,
+            fd_reasons_masked,
+            s_fd_west,
+            fd_west_v["error"],
+            s_fd_mcp_mint,
+            s_rn_refill,
+            s_md_kek,
+            s_adm_chart,
+            s_adm_fac_ok,
+            s_web_on_mcp,
+            rn_mcp_filtered_ok
+        ),
+    );
+
+    // =========================================================================
+    // Check 3: Scheduling Lifecycle, 20-Way Concurrent Slot-Booking Race (1x201 + 19x409) & Idempotent start-visit
+    // =========================================================================
+    let race_start = now + Duration::days(14);
+    let (s_no_idem_appt, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/appointments",
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({
+            "patient_id": MARCUS_ID,
+            "clinician_id": "clinician-demo-1",
+            "facility_id": "fac-main",
+            "start_at": race_start.to_rfc3339(),
+            "duration_minutes": 30,
+            "appointment_type": "Follow-up"
+        })),
+    )
+    .await;
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(20));
+    let mut handles = Vec::with_capacity(20);
+    for idx in 0..20usize {
+        let app_c = app.clone();
+        let jwt_c = clin_jwt.clone();
+        let bar_c = barrier.clone();
+        let slot_start = race_start + Duration::minutes((idx % 3) as i64 * 5);
+        handles.push(tokio::spawn(async move {
+            let idem = format!("race-slot-key-{}", idx);
+            let reason = format!("SensitiveRacePhiReason-{}", idx);
+            bar_c.wait().await;
+            let (st, val, raw) = g17_http(
+                &app_c,
+                "POST",
+                "/api/v1/clinician/appointments",
+                Some(&jwt_c),
+                &[("idempotency-key", &idem)],
+                Some(json!({
+                    "patient_id": MARCUS_ID,
+                    "clinician_id": "clinician-demo-1",
+                    "facility_id": "fac-main",
+                    "start_at": slot_start.to_rfc3339(),
+                    "duration_minutes": 30,
+                    "appointment_type": "BP Check",
+                    "reason": reason
+                })),
+            )
+            .await;
+            (idx, idem, st, val, raw)
+        }));
+    }
+
+    let mut created_201 = 0usize;
+    let mut conflict_409 = 0usize;
+    let mut zero_conflict_phi_leak = true;
+    let mut winning_idem = String::new();
+    let mut winning_appt_id = String::new();
+    let mut winning_start = race_start;
+    for h in handles {
+        let (idx, idem, st, val, raw) = h.await.unwrap();
+        if st == StatusCode::CREATED {
+            created_201 += 1;
+            winning_idem = idem;
+            winning_appt_id = val["appointment_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            winning_start = race_start + Duration::minutes((idx % 3) as i64 * 5);
+        } else if st == StatusCode::CONFLICT && val["error"] == "slot_conflict" {
+            conflict_409 += 1;
+            if raw.contains("SensitiveRacePhiReason") || raw.contains("Marcus") {
+                zero_conflict_phi_leak = false;
+            }
+        }
+    }
+
+    // Idempotency-Key replay returns 200 OK with exact same appointment_id
+    let (s_replay_appt, replay_appt_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/appointments",
+        Some(&clin_jwt),
+        &[("idempotency-key", &winning_idem)],
+        Some(json!({
+            "patient_id": MARCUS_ID,
+            "clinician_id": "clinician-demo-1",
+            "facility_id": "fac-main",
+            "start_at": winning_start.to_rfc3339(),
+            "duration_minutes": 30,
+            "appointment_type": "BP Check"
+        })),
+    )
+    .await;
+
+    // Patient portal appointment request -> 201 Requested
+    let (s_pat_req_appt, pat_req_appt_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/patient/appointments/request",
+        Some(&marcus_jwt),
+        &[],
+        Some(json!({
+            "preferred_start_at": (now + Duration::days(21)).to_rfc3339(),
+            "duration_minutes": 30,
+            "appointment_type": "Portal BP Review",
+            "reason": "Home BP readings review"
+        })),
+    )
+    .await;
+
+    // Status flow & double start-visit idempotency
+    let (s_chk_in, _, _) = g17_http(
+        &app,
+        "PATCH",
+        &format!("/api/v1/clinician/appointments/{}/status", winning_appt_id),
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({ "status": "checked_in" })),
+    )
+    .await;
+    let (s_roomed, _, _) = g17_http(
+        &app,
+        "PATCH",
+        &format!("/api/v1/clinician/appointments/{}/status", winning_appt_id),
+        Some(&nurse_jwt),
+        &[],
+        Some(json!({ "status": "roomed" })),
+    )
+    .await;
+    let (s_sv1, sv1_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/appointments/{}/start-visit",
+            winning_appt_id
+        ),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_sv2, sv2_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/appointments/{}/start-visit",
+            winning_appt_id
+        ),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_done_st, _, _) = g17_http(
+        &app,
+        "PATCH",
+        &format!("/api/v1/clinician/appointments/{}/status", winning_appt_id),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({ "status": "completed" })),
+    )
+    .await;
+    let (s_terminal_reject, _, _) = g17_http(
+        &app,
+        "PATCH",
+        &format!("/api/v1/clinician/appointments/{}/status", winning_appt_id),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({ "status": "cancelled" })),
+    )
+    .await;
+
+    c.check(
+        &format!(
+            "[{}] Check 3: 20-way concurrent booking race (1x201 + 19x409 zero-PHI), Idempotency-Key replay, portal request & idempotent double start-visit",
+            tag
+        ),
+        s_no_idem_appt == StatusCode::BAD_REQUEST
+            && created_201 == 1
+            && conflict_409 == 19
+            && zero_conflict_phi_leak
+            && s_replay_appt == StatusCode::OK
+            && replay_appt_v["appointment_id"] == winning_appt_id
+            && s_pat_req_appt == StatusCode::CREATED
+            && pat_req_appt_v["status"] == "requested"
+            && s_chk_in == StatusCode::OK
+            && s_roomed == StatusCode::OK
+            && s_sv1 == StatusCode::OK
+            && sv1_v["created"] == true
+            && s_sv2 == StatusCode::OK
+            && sv2_v["created"] == false
+            && sv1_v["encounter_id"] == sv2_v["encounter_id"]
+            && s_done_st == StatusCode::OK
+            && s_terminal_reject == StatusCode::BAD_REQUEST,
+        &format!(
+            "no_idem={} 201={} 409={} phi_safe={} replay={} pat_req={}/{} sv1={}/{} sv2={}/{} term={}",
+            s_no_idem_appt,
+            created_201,
+            conflict_409,
+            zero_conflict_phi_leak,
+            s_replay_appt,
+            s_pat_req_appt,
+            pat_req_appt_v["status"],
+            s_sv1,
+            sv1_v["created"],
+            s_sv2,
+            sv2_v["created"],
+            s_terminal_reject
+        ),
+    );
+
+    // =========================================================================
+    // Check 4: Patient Registration (Idempotency-Key), USCDI PATCH (412), Coverage, Smoking (72166-2), GINA BRCA Family History & Full-DB Plaintext Scan (R2-P1-7)
+    // =========================================================================
+    let (s_reg_no_idem, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/patients",
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({
+            "given_name": "Elena",
+            "family_name": "Morales",
+            "birth_date": "1981-06-14",
+            "gender": "female"
+        })),
+    )
+    .await;
+    let (s_reg_bad_smoke, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/patients",
+        Some(&clin_jwt),
+        &[("idempotency-key", "reg-bad-smoke")],
+        Some(json!({
+            "given_name": "Elena",
+            "family_name": "Morales",
+            "birth_date": "1981-06-14",
+            "gender": "female",
+            "smoking_snomed_code": "999999"
+        })),
+    )
+    .await;
+
+    let elena_reg_body = json!({
+        "given_name": "Elena",
+        "family_name": "Morales",
+        "birth_date": "1981-06-14",
+        "gender": "female",
+        "preferred_language": "es",
+        "race_text": "White",
+        "ethnicity_text": "Hispanic or Latino",
+        "phone": "617-555-0148",
+        "email": "elena.morales.synthetic@example.org",
+        "address_line": "742 Evergreen Ter",
+        "city": "Boston",
+        "state": "MA",
+        "postal_code": "02215-4321",
+        "smoking_snomed_code": "8517006",
+        "portal_passcode": "6420",
+        "initial_coverage": {
+            "priority_order": 1,
+            "payer_id": "BCBSMA",
+            "payer_name": "Blue Cross Blue Shield MA",
+            "plan_name": "PPO Gold",
+            "member_id": "BCBS99887766",
+            "group_number": "GRP4400",
+            "subscriber_name": "Elena Morales",
+            "subscriber_relationship": "self",
+            "copay_cents": 2500
+        }
+    });
+    let (s_elena_reg, elena_reg_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/patients",
+        Some(&clin_jwt),
+        &[("idempotency-key", "reg-elena-morales-1")],
+        Some(elena_reg_body.clone()),
+    )
+    .await;
+    let elena_id = elena_reg_v["patient_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (s_elena_replay, elena_replay_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/patients",
+        Some(&clin_jwt),
+        &[("idempotency-key", "reg-elena-morales-1")],
+        Some(elena_reg_body),
+    )
+    .await;
+
+    // Mint Elena's Patient JWT pre-shred (used here and in Check 8 anti-resurrection)
+    let (s_elena_login, elena_login_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        &[],
+        Some(json!({ "patient_id": elena_id, "passcode": "6420" })),
+    )
+    .await;
+    let elena_jwt = elena_login_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // USCDI demographics PATCH + 412 on stale expected_version_id
+    let (s_patch_ok, patch_v, _) = g17_http(
+        &app,
+        "PATCH",
+        &format!("/api/v1/clinician/patients/{}/demographics", elena_id),
+        Some(&frontdesk_jwt),
+        &[("if-match", "v1")],
+        Some(json!({
+            "expected_version_id": "v1",
+            "phone": "617-555-0199"
+        })),
+    )
+    .await;
+    let (s_patch_stale, _, _) = g17_http(
+        &app,
+        "PATCH",
+        &format!("/api/v1/clinician/patients/{}/demographics", elena_id),
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({
+            "expected_version_id": "v1",
+            "phone": "617-555-0100"
+        })),
+    )
+    .await;
+
+    // Add secondary dependent coverage (`spouse` -> used in Check 7 Loop 2000C X12 test)
+    let (s_cov2, cov2_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/coverages", elena_id),
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({
+            "priority_order": 2,
+            "payer_id": "AETNA01",
+            "payer_name": "Aetna Select",
+            "plan_name": "Employer HMO",
+            "member_id": "AET55443322",
+            "group_number": "GRP8811",
+            "subscriber_name": "Carlos Morales",
+            "subscriber_relationship": "spouse",
+            "copay_cents": 3000
+        })),
+    )
+    .await;
+    let spouse_cov_id = cov2_v["coverage_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Add GINA BRCA FamilyMemberHistory (SNOMED 412734009 -> must NOT enter fhir_search_index)
+    let (s_fmh, fmh_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/family-history", elena_id),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "relationship_code": "MTH",
+            "relationship_display": "Mother",
+            "condition_display": "BRCA1 gene mutation positive",
+            "snomed_code": "412734009",
+            "onset_age_years": 44,
+            "deceased": false
+        })),
+    )
+    .await;
+    let sens_after_brca = store
+        .count_sensitive_search_index_rows_for_test()
+        .unwrap_or(-1);
+
+    // Full-DB plaintext scan across every TEXT column of every table (`R2-P1-7`)
+    let leaks_elena = store
+        .scan_all_plaintext_columns_for_test("Elena Morales")
+        .unwrap_or_else(|e| vec![e]);
+    let leaks_morales = store
+        .scan_all_plaintext_columns_for_test("Morales")
+        .unwrap_or_else(|e| vec![e]);
+    let leaks_bcbs = store
+        .scan_all_plaintext_columns_for_test("BCBS99887766")
+        .unwrap_or_else(|e| vec![e]);
+    let leaks_aetna = store
+        .scan_all_plaintext_columns_for_test("AET55443322")
+        .unwrap_or_else(|e| vec![e]);
+
+    c.check(
+        &format!(
+            "[{}] Check 4: Patient registration (Idempotency-Key), USCDI PATCH (412), coverage, smoking (72166-2), GINA BRCA FMH & 0 plaintext leaks across all DB tables",
+            tag
+        ),
+        s_reg_no_idem == StatusCode::BAD_REQUEST
+            && s_reg_bad_smoke == StatusCode::BAD_REQUEST
+            && s_elena_reg == StatusCode::CREATED
+            && !elena_id.is_empty()
+            && s_elena_replay == StatusCode::OK
+            && elena_replay_v["patient_id"] == elena_id
+            && s_elena_login == StatusCode::OK
+            && !elena_jwt.is_empty()
+            && s_patch_ok == StatusCode::OK
+            && patch_v["version_id"] == "v2"
+            && patch_v["chart"].is_null()
+            && s_patch_stale == StatusCode::PRECONDITION_FAILED
+            && s_cov2 == StatusCode::CREATED
+            && !spouse_cov_id.is_empty()
+            && s_fmh == StatusCode::CREATED
+            && fmh_v["chart"]["family_history"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1)
+            && sens_after_brca == 0
+            && leaks_elena.is_empty()
+            && leaks_morales.is_empty()
+            && leaks_bcbs.is_empty()
+            && leaks_aetna.is_empty(),
+        &format!(
+            "reg={}/{} login={} patch={}/{} stale={} cov2={} fmh={} sens={} leaks=({:?},{:?},{:?},{:?})",
+            s_elena_reg,
+            s_elena_replay,
+            s_elena_login,
+            s_patch_ok,
+            patch_v["version_id"],
+            s_patch_stale,
+            s_cov2,
+            s_fmh,
+            sens_after_brca,
+            leaks_elena,
+            leaks_morales,
+            leaks_bcbs,
+            leaks_aetna
+        ),
+    );
+
+    // =========================================================================
+    // Check 5: Latest-Value General-Sensitivity Cohort Query (R2-P1-9), 422 Sensitive Code Guard & Disclosure Audit
+    // =========================================================================
+    let (s_coh_bup, coh_bup_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/cohort-query",
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "code_system": "http://www.nlm.nih.gov/research/umls/rxnorm",
+            "code_value": "1819",
+            "purpose_of_use": "operations"
+        })),
+    )
+    .await;
+    let (s_coh_brca, coh_brca_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/cohort-query",
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "code_system": "http://snomed.info/sct",
+            "code_value": "412734009",
+            "purpose_of_use": "operations"
+        })),
+    )
+    .await;
+    let sens_422_ok = s_coh_bup == StatusCode::UNPROCESSABLE_ENTITY
+        && coh_bup_v["error"] == "sensitive_code_cohort_unsupported"
+        && coh_bup_v.get("total_matched").is_none()
+        && coh_bup_v.get("withheld_bucket").is_none()
+        && s_coh_brca == StatusCode::UNPROCESSABLE_ENTITY
+        && coh_brca_v["error"] == "sensitive_code_cohort_unsupported"
+        && coh_brca_v.get("total_matched").is_none()
+        && coh_brca_v.get("withheld_bucket").is_none();
+
+    // R2-P1-9: Record an older elevated HbA1c (7.9%) superseded by a newer normal HbA1c (5.6%) on Elena
+    let _ = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/results", elena_id),
+        Some(&clin_jwt),
+        &[("idempotency-key", "elena-a1c-old-high")],
+        Some(json!({
+            "loinc_code": "4548-4",
+            "display": "Hemoglobin A1c",
+            "value": 7.9,
+            "unit": "%",
+            "source_lab": "Quest Diagnostics",
+            "effective_time": (now - Duration::days(45)).to_rfc3339()
+        })),
+    )
+    .await;
+    let _ = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/results", elena_id),
+        Some(&clin_jwt),
+        &[("idempotency-key", "elena-a1c-new-normal")],
+        Some(json!({
+            "loinc_code": "4548-4",
+            "display": "Hemoglobin A1c",
+            "value": 5.6,
+            "unit": "%",
+            "source_lab": "Quest Diagnostics",
+            "effective_time": (now - Duration::days(1)).to_rfc3339()
+        })),
+    )
+    .await;
+
+    let (s_coh_a1c, coh_a1c_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/cohort-query",
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "code_system": "http://loinc.org",
+            "code_value": "4548-4",
+            "comparator": "gte",
+            "threshold_value": 6.5,
+            "purpose_of_use": "treatment",
+            "require_active_grant": false
+        })),
+    )
+    .await;
+    let matched_ids: Vec<String> = coh_a1c_v["matches"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m["patient_id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (_, maria_login_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        &[],
+        Some(json!({ "patient_id": MARIA_ID, "passcode": "1234" })),
+    )
+    .await;
+    let maria_jwt = maria_login_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (s_maria_aud, maria_aud_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patient/{}/audit", MARIA_ID),
+        Some(&maria_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let has_cohort_disclosed = maria_aud_v["events"]
+        .as_array()
+        .is_some_and(|evs| evs.iter().any(|e| e["action"] == "COHORT_RESULT_DISCLOSED"));
+
+    let (s_coh_grant, coh_grant_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/cohort-query",
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "code_system": "http://loinc.org",
+            "code_value": "4548-4",
+            "comparator": "gte",
+            "threshold_value": 6.5,
+            "purpose_of_use": "operations",
+            "require_active_grant": true
+        })),
+    )
+    .await;
+
+    c.check(
+        &format!(
+            "[{}] Check 5: Latest-value cohort search (R2-P1-9), 422 sensitive-code guard (zero count leak), COHORT_RESULT_DISCLOSED audit & '<11' withheld bucket",
+            tag
+        ),
+        sens_422_ok
+            && s_coh_a1c == StatusCode::OK
+            && matched_ids.contains(&MARIA_ID.to_string())
+            && matched_ids.contains(&DAVID_ID.to_string())
+            && !matched_ids.contains(&elena_id)
+            && s_maria_aud == StatusCode::OK
+            && has_cohort_disclosed
+            && s_coh_grant == StatusCode::OK
+            && coh_grant_v["withheld_bucket"] == "<11",
+        &format!(
+            "sens_422={} coh_a1c={}/{:?} disclosed={} grant_bucket={}/{}",
+            sens_422_ok,
+            s_coh_a1c,
+            matched_ids,
+            has_cohort_disclosed,
+            s_coh_grant,
+            coh_grant_v["withheld_bucket"]
+        ),
+    );
+
+    // =========================================================================
+    // Check 6: Server-Escalate-Only UCUM External Results -> In Basket (R2-P1-8) & Immutable chart_amendments + Triggers (R2-P0-3)
+    // =========================================================================
+    let (s_k_crit, k_crit_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/results", elena_id),
+        Some(&nurse_jwt),
+        &[("idempotency-key", "elena-k-critical-escalate")],
+        Some(json!({
+            "loinc_code": "2823-3",
+            "display": "Potassium [Moles/volume] in Serum or Plasma",
+            "value": 6.8,
+            "unit": "mmol/L",
+            "interpretation": "N",
+            "source_lab": "LabCorp External"
+        })),
+    )
+    .await;
+    let (s_cr_molar, cr_molar_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/results", elena_id),
+        Some(&clin_jwt),
+        &[("idempotency-key", "elena-cr-umol-norm")],
+        Some(json!({
+            "loinc_code": "2160-0",
+            "display": "Creatinine [Mass/volume] in Serum or Plasma",
+            "value": 310.0,
+            "unit": "umol/L",
+            "source_lab": "Quest International"
+        })),
+    )
+    .await;
+    let cr_norm_val = cr_molar_v["normalized_value"].as_f64().unwrap_or(0.0);
+    let (s_bad_unit, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/results", elena_id),
+        Some(&clin_jwt),
+        &[("idempotency-key", "elena-k-bad-unit")],
+        Some(json!({
+            "loinc_code": "2823-3",
+            "display": "Potassium",
+            "value": 4.2,
+            "unit": "bogus_unit",
+            "source_lab": "Unknown Lab"
+        })),
+    )
+    .await;
+
+    // Append v1 & v2 chart amendments on Elena + verify raw SQL UPDATE/DELETE/TRUNCATE triggers
+    let (s_am1, am1_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/amendments", elena_id),
+        Some(&clin_jwt),
+        &[("idempotency-key", "elena-amend-v1")],
+        Some(json!({
+            "target_resource_type": "Patient",
+            "target_resource_id": elena_id,
+            "addendum_text": "Verified emergency contact phone number during intake.",
+            "reason": "Patient intake clarification",
+            "amendment_status": "appended"
+        })),
+    )
+    .await;
+    let am1_id = am1_v["amendment_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (s_am2, am2_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/amendments", elena_id),
+        Some(&clin_jwt),
+        &[("idempotency-key", "elena-amend-v2")],
+        Some(json!({
+            "target_resource_type": "Patient",
+            "target_resource_id": elena_id,
+            "addendum_text": "Documented Spanish medical interpreter preference.",
+            "reason": "USCDI language addendum",
+            "amendment_status": "accepted"
+        })),
+    )
+    .await;
+    let (s_hist, hist_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patients/{}/history", elena_id),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+
+    let raw_upd_rejected = store.try_raw_update_amendment_for_test(&am1_id).is_err();
+    let raw_del_rejected = store.try_raw_delete_amendment_for_test(&am1_id).is_err();
+    let raw_trunc_rejected = store.try_raw_truncate_amendments_for_test().is_err();
+
+    // Verify field tamper AND simulated tail-deletion fail `verify_patient_amendment_chain` (`R2-P0-3`)
+    let (_, tamper_reg_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/patients",
+        Some(&clin_jwt),
+        &[("idempotency-key", "reg-tamper-probe-1")],
+        Some(json!({
+            "given_name": "Probe",
+            "family_name": "Tamper",
+            "birth_date": "1975-03-10",
+            "gender": "male"
+        })),
+    )
+    .await;
+    let tamper_pid = tamper_reg_v["patient_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (_, tam1_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/amendments", tamper_pid),
+        Some(&clin_jwt),
+        &[("idempotency-key", "tamper-am-1")],
+        Some(json!({
+            "target_resource_type": "Patient",
+            "target_resource_id": tamper_pid,
+            "addendum_text": "Amendment v1",
+            "reason": "Chain test 1"
+        })),
+    )
+    .await;
+    let tam1_id = tam1_v["amendment_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let _ = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/amendments", tamper_pid),
+        Some(&clin_jwt),
+        &[("idempotency-key", "tamper-am-2")],
+        Some(json!({
+            "target_resource_type": "Patient",
+            "target_resource_id": tamper_pid,
+            "addendum_text": "Amendment v2",
+            "reason": "Chain test 2"
+        })),
+    )
+    .await;
+    let chain_ok_before = store.verify_patient_amendment_chain(&tamper_pid) == Ok(2);
+    store
+        .simulate_tail_delete_amendment_bypassing_triggers_for_test(&tamper_pid)
+        .expect("simulate tail delete");
+    let tail_delete_detected = store.verify_patient_amendment_chain(&tamper_pid).is_err();
+    store
+        .tamper_amendment_author_bypassing_triggers_for_test(&tam1_id)
+        .expect("simulate author tamper");
+    let author_tamper_detected = store.verify_patient_amendment_chain(&tamper_pid).is_err();
+
+    c.check(
+        &format!(
+            "[{}] Check 6: Server-escalate-only UCUM external results -> STAT In Basket (R2-P1-8) & HKDF-HMAC chart_amendments + UPDATE/DELETE/TRUNCATE triggers (R2-P0-3)",
+            tag
+        ),
+        s_k_crit == StatusCode::CREATED
+            && k_crit_v["severity"] == "critical"
+            && k_crit_v["inbasket_item_id"].as_str().is_some()
+            && k_crit_v["routed_inbasket_item"]["priority"] == "stat"
+            && s_cr_molar == StatusCode::CREATED
+            && cr_molar_v["normalized_unit"] == "mg/dL"
+            && (3.45..=3.56).contains(&cr_norm_val)
+            && s_bad_unit == StatusCode::BAD_REQUEST
+            && s_am1 == StatusCode::CREATED
+            && am1_v["version_num"] == 1
+            && s_am2 == StatusCode::CREATED
+            && am2_v["version_num"] == 2
+            && s_hist == StatusCode::OK
+            && hist_v["amendment_chain_valid"] == true
+            && hist_v["amendment_count"] == 2
+            && raw_upd_rejected
+            && raw_del_rejected
+            && raw_trunc_rejected
+            && chain_ok_before
+            && tail_delete_detected
+            && author_tamper_detected,
+        &format!(
+            "k={}/{} cr={}/{:.3} bad_u={} am={}/{} hist_valid={} trig=({},{},{}) tamper=({},{},{})",
+            s_k_crit,
+            k_crit_v["severity"],
+            s_cr_molar,
+            cr_norm_val,
+            s_bad_unit,
+            s_am1,
+            s_am2,
+            hist_v["amendment_chain_valid"],
+            raw_upd_rejected,
+            raw_del_rejected,
+            raw_trunc_rejected,
+            chain_ok_before,
+            tail_delete_detected,
+            author_tamper_detected
+        ),
+    );
+
+    // =========================================================================
+    // Check 7: Superbill Validation, F17 Tobacco Exemption (R2-P1-2), 409 Part 2 Guard (F11.20 & H0020), 422 Delimiter Guard (R2-P1-12) & 105+1-Char ISA X12 837P
+    // =========================================================================
+    let (s_part2_dx, part2_dx_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/superbills", MARIA_ID),
+        Some(&clin_jwt),
+        &[("idempotency-key", "sb-part2-dx-denied")],
+        Some(json!({
+            "service_date": "2026-12-01",
+            "place_of_service": "11",
+            "part2_tpo_consent_attested": false,
+            "diagnoses": [{ "pointer": 1, "icd10_code": "F11.20", "description": "Opioid dependence, uncomplicated" }],
+            "line_items": [{
+                "line_num": 1,
+                "cpt_hcpcs_code": "99214",
+                "modifiers": [],
+                "description": "Office visit",
+                "units": 1,
+                "unit_charge_cents": 18000,
+                "diagnosis_pointers": [1]
+            }]
+        })),
+    )
+    .await;
+    let (s_part2_hcpcs, part2_hcpcs_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/superbills", MARIA_ID),
+        Some(&clin_jwt),
+        &[("idempotency-key", "sb-part2-hcpcs-denied")],
+        Some(json!({
+            "service_date": "2026-12-01",
+            "place_of_service": "11",
+            "part2_tpo_consent_attested": false,
+            "diagnoses": [{ "pointer": 1, "icd10_code": "I10", "description": "Essential hypertension" }],
+            "line_items": [{
+                "line_num": 1,
+                "cpt_hcpcs_code": "H0020",
+                "modifiers": [],
+                "description": "Methadone administration",
+                "units": 1,
+                "unit_charge_cents": 9500,
+                "diagnosis_pointers": [1]
+            }]
+        })),
+    )
+    .await;
+
+    // F17.210 tobacco/nicotine dependence MUST succeed 201 without Part 2 409 + use spouse coverage for Loop 2000C X12 test!
+    let (s_f17_ok, f17_sb_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/superbills", elena_id),
+        Some(&clin_jwt),
+        &[("idempotency-key", "sb-elena-f17-spouse")],
+        Some(json!({
+            "coverage_id": spouse_cov_id,
+            "service_date": "2026-12-01",
+            "place_of_service": "11",
+            "part2_tpo_consent_attested": false,
+            "diagnoses": [{ "pointer": 1, "icd10_code": "F17.210", "description": "Nicotine dependence, cigarettes, uncomplicated" }],
+            "line_items": [{
+                "line_num": 1,
+                "cpt_hcpcs_code": "99406",
+                "modifiers": [],
+                "description": "Smoking cessation counseling",
+                "units": 1,
+                "unit_charge_cents": 8500,
+                "diagnosis_pointers": [1]
+            }]
+        })),
+    )
+    .await;
+    let f17_sb_id = f17_sb_v["superbill_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Delimiter-bearing coverage member_id (`AET*77319024`) -> 422 x12_invalid_identifier (`R2-P1-12`)
+    let (_, bad_cov_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/coverages", elena_id),
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({
+            "priority_order": 3,
+            "payer_id": "AETNA01",
+            "payer_name": "Aetna",
+            "plan_name": "Bad Delimiter Plan",
+            "member_id": "AET*77319024",
+            "subscriber_name": "Elena Morales",
+            "subscriber_relationship": "self"
+        })),
+    )
+    .await;
+    let bad_cov_id = bad_cov_v["coverage_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (_, bad_sb_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/superbills", elena_id),
+        Some(&clin_jwt),
+        &[("idempotency-key", "sb-elena-bad-delim")],
+        Some(json!({
+            "coverage_id": bad_cov_id,
+            "service_date": "2026-12-01",
+            "place_of_service": "11",
+            "part2_tpo_consent_attested": false,
+            "diagnoses": [{ "pointer": 1, "icd10_code": "I10", "description": "Essential hypertension" }],
+            "line_items": [{
+                "line_num": 1,
+                "cpt_hcpcs_code": "99213",
+                "modifiers": [],
+                "description": "Office visit",
+                "units": 1,
+                "unit_charge_cents": 14000,
+                "diagnosis_pointers": [1]
+            }]
+        })),
+    )
+    .await;
+    let bad_sb_id = bad_sb_v["superbill_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let (s_x12_delim_422, x12_delim_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/superbills/{}/x12-preview", bad_sb_id),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+
+    // Validate X12 837P on `sb-david-hf-1` + dependent `spouse` superbill
+    let (s_x12_david, x12_david_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/clinician/superbills/sb-david-hf-1/x12-preview",
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let edi_david = x12_david_v["edi_837p"].as_str().unwrap_or_default();
+    let isa_seg = edi_david.split('~').next().unwrap_or_default();
+    let isa_fields: Vec<&str> = isa_seg.split('*').collect();
+    let david_segs: Vec<&str> = edi_david
+        .split('~')
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    let st_idx = david_segs.iter().position(|s| s.starts_with("ST*"));
+    let se_idx = david_segs.iter().position(|s| s.starts_with("SE*"));
+    let st_to_se_count = match (st_idx, se_idx) {
+        (Some(a), Some(b)) if b >= a => b - a + 1,
+        _ => 0,
+    };
+    let se01_parsed = se_idx
+        .and_then(|idx| david_segs[idx].split('*').nth(1))
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    let has_billing_npi = david_segs
+        .iter()
+        .any(|s| s.starts_with("NM1*85*") && s.ends_with("*XX*1992701239"))
+        && validate_npi_luhn("1992701239");
+    let has_rendering_npi = david_segs
+        .iter()
+        .any(|s| s.starts_with("NM1*82*") && s.ends_with("*XX*1234567893"))
+        && validate_npi_luhn("1234567893");
+    let has_zip_plus4 = david_segs
+        .iter()
+        .any(|s| s.starts_with("N4*") && s.ends_with("*022151234"));
+    let clm01_ok = david_segs
+        .iter()
+        .find(|s| s.starts_with("CLM*"))
+        .and_then(|s| s.split('*').nth(1))
+        .is_some_and(|id| !id.is_empty() && id.len() <= 20);
+
+    let (s_x12_dep, x12_dep_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/clinician/superbills/{}/x12-preview", f17_sb_id),
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let edi_dep = x12_dep_v["edi_837p"].as_str().unwrap_or_default();
+    let dep_loop_2000c_ok =
+        edi_dep.contains("*23*0~") && edi_dep.contains("PAT*01~") && edi_dep.contains("NM1*QC*1*");
+
+    c.check(
+        &format!(
+            "[{}] Check 7: Superbills & X12 837P (005010X222A1): 409 Part 2 guard (F11.20/H0020), F17.210 tobacco 201, 422 delimiter guard, 105-char ISA, Luhn NPIs & Loop 2000C",
+            tag
+        ),
+        s_part2_dx == StatusCode::CONFLICT
+            && part2_dx_v["error"] == "part2_tpo_consent_required"
+            && s_part2_hcpcs == StatusCode::CONFLICT
+            && part2_hcpcs_v["error"] == "part2_tpo_consent_required"
+            && s_f17_ok == StatusCode::CREATED
+            && s_x12_delim_422 == StatusCode::UNPROCESSABLE_ENTITY
+            && x12_delim_v["error"] == "x12_invalid_identifier"
+            && s_x12_david == StatusCode::OK
+            && isa_seg.len() == 105
+            && isa_fields.get(15) == Some(&"T")
+            && has_billing_npi
+            && has_rendering_npi
+            && has_zip_plus4
+            && clm01_ok
+            && st_to_se_count > 0
+            && se01_parsed == st_to_se_count
+            && s_x12_dep == StatusCode::OK
+            && dep_loop_2000c_ok,
+        &format!(
+            "p2=({},{}) f17={} delim={}/{} isa_len={} isa15={:?} npi=({},{}) zip9={} clm={} se={}/{} dep2000c={}",
+            s_part2_dx,
+            s_part2_hcpcs,
+            s_f17_ok,
+            s_x12_delim_422,
+            x12_delim_v["error"],
+            isa_seg.len(),
+            isa_fields.get(15),
+            has_billing_npi,
+            has_rendering_npi,
+            has_zip_plus4,
+            clm01_ok,
+            se01_parsed,
+            st_to_se_count,
+            dep_loop_2000c_ok
+        ),
+    );
+
+    // =========================================================================
+    // Check 8: Dual-Control Step-Up Admin Shred, Anti-Resurrection Guard (R2-P1-1) & Schema-Driven 0 Residual Meta-Test
+    // =========================================================================
+    let shred_uri = format!("/api/v1/clinician/patients/{}/vault", elena_id);
+    let (s_shred_md, _, _) = g17_http(
+        &app,
+        "DELETE",
+        &shred_uri,
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "confirm_patient_id": elena_id,
+            "reason_code": "verified_patient_request",
+            "second_approver_step_up": "tok"
+        })),
+    )
+    .await;
+    let (s_shred_no_step, _, _) = g17_http(
+        &app,
+        "DELETE",
+        &shred_uri,
+        Some(&admin1_jwt),
+        &[],
+        Some(json!({
+            "confirm_patient_id": elena_id,
+            "reason_code": "verified_patient_request",
+            "second_approver_step_up": "tok"
+        })),
+    )
+    .await;
+    let (s_shred_bad_confirm, _, _) = g17_http(
+        &app,
+        "DELETE",
+        &shred_uri,
+        Some(&admin1_jwt),
+        &[("x-step-up-token", "tok")],
+        Some(json!({
+            "confirm_patient_id": "patient-wrong-id",
+            "reason_code": "verified_patient_request",
+            "second_approver_step_up": "tok2"
+        })),
+    )
+    .await;
+
+    // Same Admin minting both step-up tokens -> 403
+    let same_tok_1 = eval_mint_step_up_token(
+        &app,
+        &admin1_jwt,
+        json!({ "action": "admin_shred", "target_id": elena_id }),
+        "8492",
+    )
+    .await;
+    let same_tok_2 = eval_mint_step_up_token(
+        &app,
+        &admin1_jwt,
+        json!({ "action": "admin_shred", "target_id": elena_id }),
+        "8492",
+    )
+    .await;
+    let (s_shred_same_admin, same_admin_v, _) = g17_http(
+        &app,
+        "DELETE",
+        &shred_uri,
+        Some(&admin1_jwt),
+        &[("x-step-up-token", &same_tok_1)],
+        Some(json!({
+            "confirm_patient_id": elena_id,
+            "reason_code": "verified_patient_request",
+            "second_approver_step_up": same_tok_2
+        })),
+    )
+    .await;
+
+    // Distinct Admin dual-control shred (`admin-demo-1` PIN "8492" + `admin-demo-2` PIN "9513") -> 200 OK
+    let dual_tok_1 = eval_mint_step_up_token(
+        &app,
+        &admin1_jwt,
+        json!({ "action": "admin_shred", "target_id": elena_id }),
+        "8492",
+    )
+    .await;
+    let dual_tok_2 = eval_mint_step_up_token(
+        &app,
+        &admin2_jwt,
+        json!({ "action": "admin_shred", "target_id": elena_id }),
+        "9513",
+    )
+    .await;
+    let (s_shred_ok, shred_ok_v, _) = g17_http(
+        &app,
+        "DELETE",
+        &shred_uri,
+        Some(&admin1_jwt),
+        &[("x-step-up-token", &dual_tok_1)],
+        Some(json!({
+            "confirm_patient_id": elena_id,
+            "reason_code": "verified_patient_request",
+            "second_approver_step_up": dual_tok_2
+        })),
+    )
+    .await;
+
+    // Anti-resurrection attempts with Elena's pre-shred patient JWT & staff JWT (`R2-P1-1`)
+    let (s_post_grant, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/grants", elena_id),
+        Some(&elena_jwt),
+        &[],
+        Some(json!({
+            "client_name": "ResurrectProbe",
+            "non_hipaa_disclosure_ack": true
+        })),
+    )
+    .await;
+    let (s_post_share, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/shares", elena_id),
+        Some(&elena_jwt),
+        &[],
+        Some(json!({ "passcode": "998877" })),
+    )
+    .await;
+    let (s_post_pat_appt, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/patient/appointments/request",
+        Some(&elena_jwt),
+        &[],
+        Some(json!({ "preferred_start_at": (now + Duration::days(30)).to_rfc3339() })),
+    )
+    .await;
+    let (s_post_staff_appt, post_staff_appt_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/clinician/appointments",
+        Some(&clin_jwt),
+        &[("idempotency-key", "post-shred-staff-appt")],
+        Some(json!({
+            "patient_id": elena_id,
+            "clinician_id": "clinician-demo-1",
+            "facility_id": "fac-main",
+            "start_at": (now + Duration::days(31)).to_rfc3339(),
+            "duration_minutes": 30,
+            "appointment_type": "Follow-up"
+        })),
+    )
+    .await;
+    let (s_shred_relogin, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        &[],
+        Some(json!({ "patient_id": elena_id, "passcode": "6420" })),
+    )
+    .await;
+
+    let elena_residual = store
+        .count_patient_residual_rows_for_test(&elena_id)
+        .unwrap_or(-1);
+    let elena_idx_residual = store
+        .count_search_index_rows_for_test(Some(&elena_id))
+        .unwrap_or(-1);
+    let shred_coverage_meta_ok = store.verify_shred_table_coverage_for_test().is_ok();
+    let audit_valid_post_shred = store.verify_audit_chain().is_ok();
+
+    c.check(
+        &format!(
+            "[{}] Check 8: Dual-control Admin shred (distinct step-up PINs), anti-resurrection guard (R2-P1-1), 0 residual rows & schema shred coverage meta-test",
+            tag
+        ),
+        s_shred_md == StatusCode::FORBIDDEN
+            && s_shred_no_step == StatusCode::FORBIDDEN
+            && s_shred_bad_confirm == StatusCode::BAD_REQUEST
+            && s_shred_same_admin == StatusCode::FORBIDDEN
+            && same_admin_v["error"] == "dual_control_distinct_admin_required"
+            && s_shred_ok == StatusCode::OK
+            && shred_ok_v["shredded"] == true
+            && s_post_grant == StatusCode::UNAUTHORIZED
+            && s_post_share == StatusCode::UNAUTHORIZED
+            && s_post_pat_appt == StatusCode::UNAUTHORIZED
+            && s_post_staff_appt == StatusCode::GONE
+            && post_staff_appt_v["error"] == "patient_vault_shredded"
+            && s_shred_relogin == StatusCode::UNAUTHORIZED
+            && elena_residual == 0
+            && elena_idx_residual == 0
+            && shred_coverage_meta_ok
+            && audit_valid_post_shred,
+        &format!(
+            "md={} no_step={} bad_id={} same_adm={} ok={} resurrect=({},{},{},{}) login={} res={} idx={} meta={} aud={}",
+            s_shred_md,
+            s_shred_no_step,
+            s_shred_bad_confirm,
+            s_shred_same_admin,
+            s_shred_ok,
+            s_post_grant,
+            s_post_share,
+            s_post_pat_appt,
+            s_post_staff_appt,
+            s_shred_relogin,
+            elena_residual,
+            elena_idx_residual,
+            shred_coverage_meta_ok,
+            audit_valid_post_shred
+        ),
+    );
+
+    // =========================================================================
+    // Check 9: Secretless KEK Rotation, Store Reopen Durability, Boot Canary Fast-Fail & Core PG16 Concurrency Smoke
+    // =========================================================================
+    let (_, rot_ch_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/step-up/challenge",
+        Some(&admin1_jwt),
+        &[],
+        Some(json!({ "action": "rotate_kek" })),
+    )
+    .await;
+    let (s_login_pin_on_stepup, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/step-up/verify",
+        Some(&admin1_jwt),
+        &[],
+        Some(json!({
+            "challenge_id": rot_ch_v["challenge_id"],
+            "nonce": rot_ch_v["nonce"],
+            "passcode": "4829"
+        })),
+    )
+    .await;
+    let (s_step_pin_ok, rot_ver_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/step-up/verify",
+        Some(&admin1_jwt),
+        &[],
+        Some(json!({
+            "challenge_id": rot_ch_v["challenge_id"],
+            "nonce": rot_ch_v["nonce"],
+            "passcode": "8492"
+        })),
+    )
+    .await;
+    let rot_step_tok = rot_ver_v["step_up_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (s_unprov_kek, unprov_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/system/rotate-kek",
+        Some(&admin1_jwt),
+        &[("x-step-up-token", &rot_step_tok)],
+        Some(json!({ "new_kek_id": "kms-kek-unprovisioned-v99" })),
+    )
+    .await;
+
+    let rot_step_tok2 =
+        eval_mint_step_up_token(&app, &admin1_jwt, json!({ "action": "rotate_kek" }), "8492").await;
+    let (s_rot_ok, rot_ok_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/system/rotate-kek",
+        Some(&admin1_jwt),
+        &[("x-step-up-token", &rot_step_tok2)],
+        Some(json!({ "new_kek_id": "kms-kek-v2" })),
+    )
+    .await;
+
+    // Pass 2 Core PG16 Parity & 50-Way Concurrent Audit Chain Smoke
+    let pg_core_smoke_ok = if expected_engine == "postgres" {
+        // 1) OAuth PKCE issue + single-use consume
+        let verifier = "v10-pg16-pkce-code-verifier-string-0123456789abcdef";
+        let challenge = compute_pkce_s256(verifier);
+        let pkce_rec = issue_pkce_auth_code(
+            &store,
+            AuthorizePkceRequest {
+                patient_id: MARIA_ID.to_string(),
+                client_name: "PG16 PKCE Test".to_string(),
+                client_id: None,
+                redirect_uri: None,
+                code_challenge: challenge,
+                code_challenge_method: "S256".to_string(),
+                resource: "http://127.0.0.1:8080/mcp/patient".to_string(),
+                state: None,
+                scope: None,
+                allowed_sensitivities: None,
+                allow_unstructured_notes: Some(false),
+                non_hipaa_disclosure_ack: true,
+                decision: None,
+            },
+            "http://127.0.0.1:8080/mcp/patient",
+            now,
+        )
+        .unwrap();
+        let pkce_first = store.consume_pkce_code(&pkce_rec.code, now).unwrap();
+        let pkce_second = store.consume_pkce_code(&pkce_rec.code, now).unwrap();
+
+        // 2) Proposal stage + stale-readset 409 rejection
+        let (s_prop, prop_v, _) = g17_http(
+            &app,
+            "POST",
+            "/api/v1/clinician/proposals",
+            Some(&clin_jwt),
+            &[],
+            Some(json!({
+                "patient_id": DAVID_ID,
+                "kind": {
+                    "kind": "draft_note",
+                    "title": "PG16 Parity Note",
+                    "note_text": "Outpatient HFrEF follow-up on PostgreSQL 16.",
+                    "assessment_summary": "Stable HFrEF."
+                }
+            })),
+        )
+        .await;
+        let pg_prop_id = prop_v["proposal_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let pg_prop_sha = prop_v["payload_sha256"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let _ = g17_http(
+            &app,
+            "POST",
+            &format!("/api/v1/clinician/patients/{}/vitals", DAVID_ID),
+            Some(&clin_jwt),
+            &[],
+            Some(json!({ "heart_rate": 68.0 })),
+        )
+        .await;
+        let (s_stale_sign, _, _) = g17_http(
+            &app,
+            "POST",
+            &format!("/api/v1/clinician/proposals/{}/sign", pg_prop_id),
+            Some(&clin_jwt),
+            &[],
+            Some(json!({
+                "sign_off": {
+                    "confirmed_payload_sha256": pg_prop_sha,
+                    "ack_warnings_or_indeterminate": true,
+                    "override_rationale": null,
+                    "override_comment": null
+                }
+            })),
+        )
+        .await;
+
+        // 3) eRx single-claim ON CONFLICT dedupe
+        let erx_first = store
+            .claim_erx_transmission(&pg_prop_id, "1234567", now)
+            .unwrap_or(false);
+        let erx_second = store
+            .claim_erx_transmission(&pg_prop_id, "1234567", now)
+            .unwrap_or(true);
+
+        // 4) Doctor Share link create + redeem
+        let (s_sh_create, sh_v, _) = g17_http(
+            &app,
+            "POST",
+            &format!("/api/v1/patient/{}/shares", MARIA_ID),
+            Some(&maria_jwt),
+            &[],
+            Some(json!({ "passcode": "774411" })),
+        )
+        .await;
+        let sh_id = sh_v["share_id"].as_str().unwrap_or_default();
+        let (s_sh_redeem, sh_red_v, _) = g17_http(
+            &app,
+            "POST",
+            &format!("/api/v1/shares/{}/redeem", sh_id),
+            None,
+            &[],
+            Some(json!({ "passcode": "774411", "clinician_name": "Dr. PG16 Consultant" })),
+        )
+        .await;
+        let sh_tok = sh_red_v["session_token"].as_str().unwrap_or_default();
+        let (s_sh_chart, _, _) = g17_http(
+            &app,
+            "GET",
+            &format!("/api/v1/patients/{}/chart", MARIA_ID),
+            None,
+            &[("x-share-session", sh_tok)],
+            None,
+        )
+        .await;
+
+        // 5) 50 concurrent `append_audit_event` tasks + `verify_audit_chain().is_ok()`
+        let aud_bar = Arc::new(tokio::sync::Barrier::new(50));
+        let mut aud_handles = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let st_c = store.clone();
+            let b_c = aud_bar.clone();
+            aud_handles.push(tokio::spawn(async move {
+                b_c.wait().await;
+                let h = sha256_hex(format!("pg16-concurrent-audit-{}", i).as_bytes());
+                tokio::task::spawn_blocking(move || {
+                    st_c.append_audit_event(
+                        MARIA_ID,
+                        "clinician",
+                        "clinician-demo-1",
+                        "PG16_CONCURRENT_AUDIT_SMOKE",
+                        vec![format!("Patient/{}", MARIA_ID)],
+                        &h,
+                        Utc::now(),
+                    )
+                })
+                .await
+                .unwrap()
+            }));
+        }
+        let mut all_50_appended = true;
+        for ah in aud_handles {
+            if ah.await.unwrap().is_err() {
+                all_50_appended = false;
+            }
+        }
+        let pg_chain_intact = store.verify_audit_chain().is_ok();
+
+        pkce_first.is_some()
+            && pkce_second.is_none()
+            && s_prop == StatusCode::OK
+            && s_stale_sign == StatusCode::CONFLICT
+            && erx_first
+            && !erx_second
+            && s_sh_create == StatusCode::OK
+            && s_sh_redeem == StatusCode::OK
+            && s_sh_chart == StatusCode::OK
+            && all_50_appended
+            && pg_chain_intact
+    } else {
+        true
+    };
+
+    drop(app);
+    drop(store);
+
+    // Reopen with a ring MISSING `kms-kek-v2` -> boot canary MUST fail closed (`Err`)
+    let missing_v2_ring: Arc<dyn KeyProvider> =
+        Arc::new(MultiVersionKeyRing::new("local-kek-v1", kek_secret));
+    let missing_v2_fails_closed = match &reopen_spec {
+        Gate17ReopenSpec::SqliteFile(path) => SqliteFhirStore::open_sqlite_with_key_provider(
+            Some(path),
+            hmac_secret.to_vec(),
+            missing_v2_ring,
+        )
+        .is_err(),
+        Gate17ReopenSpec::PostgresSchema { url, schema } => {
+            SqliteFhirStore::open_postgres_in_schema(
+                url,
+                schema,
+                hmac_secret.to_vec(),
+                missing_v2_ring,
+                DataClass::SyntheticOnly,
+            )
+            .is_err()
+        }
+    };
+
+    // Reopen with active `kms-kek-v2` + previous `local-kek-v1` -> boot canary succeeds & Maria decrypts 200 OK
+    let v2_secret = derive_standby_kek_secret(kek_secret, "kms-kek-v2");
+    let valid_reopen_ring: Arc<dyn KeyProvider> = Arc::new(
+        MultiVersionKeyRing::new("kms-kek-v2", &v2_secret)
+            .with_previous_key("local-kek-v1", kek_secret),
+    );
+    let reopened_store = match &reopen_spec {
+        Gate17ReopenSpec::SqliteFile(path) => SqliteFhirStore::open_sqlite_with_key_provider(
+            Some(path),
+            hmac_secret.to_vec(),
+            valid_reopen_ring,
+        ),
+        Gate17ReopenSpec::PostgresSchema { url, schema } => {
+            SqliteFhirStore::open_postgres_in_schema(
+                url,
+                schema,
+                hmac_secret.to_vec(),
+                valid_reopen_ring,
+                DataClass::SyntheticOnly,
+            )
+        }
+    };
+    let reopen_decrypt_ok = if let Ok(rs) = reopened_store {
+        let chain_ok = rs.verify_audit_chain().is_ok();
+        let active_ok = rs.active_kek_id() == "kms-kek-v2";
+        let re_app = build_router(AppState::with_defaults(
+            rs,
+            Arc::new(lex.clone()),
+            Arc::new(DeterministicMockProvider),
+            DataClass::SyntheticOnly,
+        ));
+        let re_clin = eval_staff_login(&re_app, "clinician-demo-1", "4829").await;
+        let (s_re_maria, re_maria_v, _) = g17_http(
+            &re_app,
+            "GET",
+            &format!("/api/v1/patients/{}/chart", MARIA_ID),
+            Some(&re_clin),
+            &[],
+            None,
+        )
+        .await;
+        chain_ok
+            && active_ok
+            && s_re_maria == StatusCode::OK
+            && re_maria_v["chart"]["safety_banner"]["patient_name"]
+                .as_str()
+                .is_some_and(|n| n.contains("Maria"))
+    } else {
+        false
+    };
+
+    c.check(
+        &format!(
+            "[{}] Check 9: Secretless KEK rotation (local-kek-v1 -> kms-kek-v2), boot canary fast-fail on missing KEK, reopen durability & PG16 50-way concurrent audit smoke",
+            tag
+        ),
+        s_login_pin_on_stepup == StatusCode::UNAUTHORIZED
+            && s_step_pin_ok == StatusCode::OK
+            && s_unprov_kek == StatusCode::UNPROCESSABLE_ENTITY
+            && unprov_v["error"] == "kek_not_provisioned"
+            && s_rot_ok == StatusCode::OK
+            && rot_ok_v["previous_kek_id"] == "local-kek-v1"
+            && rot_ok_v["active_kek_id"] == "kms-kek-v2"
+            && pg_core_smoke_ok
+            && missing_v2_fails_closed
+            && reopen_decrypt_ok,
+        &format!(
+            "pin_4829={} pin_8492={} unprov={}/{} rot={} pg_smoke={} missing_fails={} reopen_ok={}",
+            s_login_pin_on_stepup,
+            s_step_pin_ok,
+            s_unprov_kek,
+            unprov_v["error"],
+            s_rot_ok,
+            pg_core_smoke_ok,
+            missing_v2_fails_closed,
+            reopen_decrypt_ok
+        ),
+    );
 }

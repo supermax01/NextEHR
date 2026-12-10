@@ -3431,7 +3431,7 @@ pub fn hti1_dsi_attributes(
         ContentGovernanceVersion {
             artifact_id: "gov-redflag-lexicon".to_string(),
             title: "Negation-Aware Patient Emergency Red-Flag Triage Lexicon".to_string(),
-            version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+            version: concat!("nextehr-redflag-lexicon-v", env!("CARGO_PKG_VERSION")).to_string(),
             clinical_owner: "NextEHR Ambulatory Triage Safety Board".to_string(),
             source_effective_date: "2026-12-01".to_string(),
         },
@@ -3455,7 +3455,7 @@ pub fn hti1_dsi_attributes(
             title:
                 "CHA₂DS₂-VASc / 2024 ESC CHA₂DS₂-VA, HAS-BLED, CKD-EPI 2021, CG CrCl & 4-Pillar HFrEF Equations"
                     .to_string(),
-            version: "calc-pack-v0.9.0".to_string(),
+            version: concat!("calc-pack-v", env!("CARGO_PKG_VERSION")).to_string(),
             clinical_owner: "NextEHR Cardiology & Nephrology Methodologies Group".to_string(),
             source_effective_date: "2026-11-15".to_string(),
         },
@@ -3493,7 +3493,7 @@ pub fn hti1_dsi_attributes(
             dsi_id: "dsi-clinical-calculators".to_string(),
             title: "Provenance-Cited Clinical Risk Calculators (CHA₂DS₂-VASc / VA, HAS-BLED, KDIGO, Renal Divergence, HFrEF GDMT)".to_string(),
             kind: DsiKind::EvidenceBased,
-            version: "calc-pack-v0.9.0".to_string(),
+            version: concat!("calc-pack-v", env!("CARGO_PKG_VERSION")).to_string(),
             developer_and_funding: "NextEHR Contributors (Apache-2.0; independent clinical informatics implementation)".to_string(),
             intended_use: "Point-of-care risk stratification, renal dosing equation comparison, and HFrEF 4-pillar target-dose tracking.".to_string(),
             target_population: "Adults >= 18 years in ambulatory cardiology, nephrology, and primary care.".to_string(),
@@ -3549,7 +3549,7 @@ pub fn hti1_dsi_attributes(
             dsi_id: "dsi-patient-red-flag-triage".to_string(),
             title: "Negation-Aware Patient Message Emergency Red-Flag Triage".to_string(),
             kind: DsiKind::EvidenceBased,
-            version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+            version: concat!("nextehr-redflag-lexicon-v", env!("CARGO_PKG_VERSION")).to_string(),
             developer_and_funding: "NextEHR Contributors (Apache-2.0)".to_string(),
             intended_use: "Screen asynchronous patient portal messages for acute ACS, stroke, airway, or suicidality phrases to surface immediate 911/988 warning banners and escalate In Basket priority to Stat.".to_string(),
             target_population: "Patients submitting asynchronous messages via the Patient Vault.".to_string(),
@@ -3922,11 +3922,13 @@ mod tests {
         let lex = ClinicalLexicon::default();
         let dsi = hti1_dsi_attributes(
             &lex.manifest(),
-            "nextehr-safety-v0.9.0",
+            concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION")),
             "deterministic-mock",
             false,
             DataClass::SyntheticOnly,
         );
+        assert_eq!(dsi.runtime_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(dsi.policy_engine_version, "nextehr-safety-v1.0.0");
         assert!(dsi.schema_statement.contains("170.315(b)(11)"));
         assert_eq!(dsi.interventions.len(), 6);
         assert!(

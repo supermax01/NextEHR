@@ -244,7 +244,7 @@ pub fn authorize_snapshot(
         let effective_tags = infer_effective_sensitivities(&env, lexicon);
 
         if filter_enabled {
-            let cat = env.category();
+            let cat = effective_resource_category(&env);
             if cat == ResourceCategory::Other
                 || !allowed_categories.contains(&cat)
                 || (cat == ResourceCategory::Document && !allow_unstructured)
@@ -317,6 +317,15 @@ pub fn authorize_snapshot(
     })
 }
 
+/// Maps a stored FHIR resource envelope to its consent `ResourceCategory`, treating
+/// `FamilyMemberHistory` as `ResourceCategory::Condition` (spec §2.1.B).
+pub fn effective_resource_category(env: &StoredResourceEnvelope) -> ResourceCategory {
+    match env.resource_type.as_str() {
+        "FamilyMemberHistory" => ResourceCategory::Condition,
+        _ => env.category(),
+    }
+}
+
 /// Infers sensitive categories from medications/LOINC/narrative markers so hiding a SUD note
 /// cannot silently leak Buprenorphine, PrEP, HIV viral load, or hCG results.
 pub fn infer_effective_sensitivities(
@@ -362,8 +371,23 @@ pub fn infer_effective_sensitivities(
             infer_text_sensitivities(&combined, lexicon, &mut tags);
         }
         "Condition" => {
-            let (_, text) = extract_code_and_text(raw.get("code"), "");
-            infer_text_sensitivities(&text, lexicon, &mut tags);
+            let (sct_code, sct_text) =
+                extract_code_and_text(raw.get("code"), "http://snomed.info/sct");
+            let (any_code, text) = extract_code_and_text(raw.get("code"), "");
+            let combined = format!("{} {}", sct_text, text);
+            if crate::ehr_v10::is_genetic_marker(
+                sct_code.as_deref().or(any_code.as_deref()),
+                &combined,
+            ) {
+                tags.insert(SensitivityTag::Genetic);
+            }
+            if any_code
+                .as_deref()
+                .is_some_and(crate::ehr_v10::is_part2_sud_icd10)
+            {
+                tags.insert(SensitivityTag::SubstanceUsePart2);
+            }
+            infer_text_sensitivities(&combined, lexicon, &mut tags);
         }
         "DocumentReference" | "DiagnosticReport" | "ClinicalImpression" => {
             tags.insert(SensitivityTag::UnstructuredNarrative);
@@ -596,6 +620,62 @@ pub fn infer_effective_sensitivities(
                 tags.insert(SensitivityTag::Genetic);
             }
         }
+        "FamilyMemberHistory" => {
+            let mut fragments = Vec::new();
+            if let Some(conds) = raw.get("condition").and_then(|v| v.as_array()) {
+                for cond in conds {
+                    let (sct_code, sct_text) =
+                        extract_code_and_text(cond.get("code"), "http://snomed.info/sct");
+                    let (any_code, any_text) = extract_code_and_text(cond.get("code"), "");
+                    let combined_cond = format!("{} {}", sct_text, any_text);
+                    if crate::ehr_v10::is_genetic_marker(
+                        sct_code.as_deref().or(any_code.as_deref()),
+                        &combined_cond,
+                    ) {
+                        tags.insert(SensitivityTag::Genetic);
+                    }
+                    if any_code
+                        .as_deref()
+                        .is_some_and(crate::ehr_v10::is_part2_sud_icd10)
+                    {
+                        tags.insert(SensitivityTag::SubstanceUsePart2);
+                    }
+                    if !combined_cond.trim().is_empty() {
+                        fragments.push(combined_cond);
+                    }
+                    if let Some(notes) = cond.get("note").and_then(|v| v.as_array()) {
+                        for n in notes {
+                            if let Some(t) = n.get("text").and_then(|v| v.as_str()) {
+                                fragments.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(reasons) = raw.get("reasonCode").and_then(|v| v.as_array()) {
+                for r in reasons {
+                    let (code, rtext) = extract_code_and_text(Some(r), "");
+                    if crate::ehr_v10::is_genetic_marker(code.as_deref(), &rtext) {
+                        tags.insert(SensitivityTag::Genetic);
+                    }
+                    if !rtext.is_empty() {
+                        fragments.push(rtext);
+                    }
+                }
+            }
+            if let Some(notes) = raw.get("note").and_then(|v| v.as_array()) {
+                for n in notes {
+                    if let Some(t) = n.get("text").and_then(|v| v.as_str()) {
+                        fragments.push(t.to_string());
+                    }
+                }
+            }
+            let joined = fragments.join(" ");
+            if crate::ehr_v10::text_mentions_genetic_marker(&joined) {
+                tags.insert(SensitivityTag::Genetic);
+            }
+            infer_text_sensitivities(&joined, lexicon, &mut tags);
+        }
         _ => {}
     }
 
@@ -641,6 +721,7 @@ fn infer_text_sensitivities(
         || lower.contains("tpmt")
         || lower.contains("nudt15")
         || lower.contains("pharmacogenom")
+        || crate::ehr_v10::text_mentions_genetic_marker(&lower)
     {
         tags.insert(SensitivityTag::Genetic);
     }
@@ -813,5 +894,133 @@ mod tests {
             *snap.completeness(),
             ChartCompleteness::PartialRecordWithheld
         );
+    }
+
+    #[test]
+    fn family_member_history_maps_to_condition_and_gates_genetic_markers() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+
+        let fmh_dm = StoredResourceEnvelope::new(
+            "p-1",
+            "nextehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            crate::ehr_v10::family_member_history_json(
+                "fmh-dm",
+                "p-1",
+                &crate::ehr_v10::CreateFamilyHistoryRequest {
+                    relationship_code: "MTH".into(),
+                    relationship_display: "Mother".into(),
+                    condition_display: "Type 2 diabetes mellitus".into(),
+                    snomed_code: Some("44054006".into()),
+                    onset_age_years: Some(52),
+                    deceased: false,
+                },
+                now,
+            ),
+        )
+        .unwrap();
+
+        let fmh_brca = StoredResourceEnvelope::new(
+            "p-1",
+            "nextehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            crate::ehr_v10::family_member_history_json(
+                "fmh-brca",
+                "p-1",
+                &crate::ehr_v10::CreateFamilyHistoryRequest {
+                    relationship_code: "SIS".into(),
+                    relationship_display: "Sister".into(),
+                    condition_display: "Carrier of BRCA1 mutation".into(),
+                    snomed_code: Some("412734009".into()),
+                    onset_age_years: Some(38),
+                    deceased: false,
+                },
+                now,
+            ),
+        )
+        .unwrap();
+
+        let fmh_huntington = StoredResourceEnvelope::new(
+            "p-1",
+            "nextehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            crate::ehr_v10::family_member_history_json(
+                "fmh-hd",
+                "p-1",
+                &crate::ehr_v10::CreateFamilyHistoryRequest {
+                    relationship_code: "FTH".into(),
+                    relationship_display: "Father".into(),
+                    condition_display: "Huntington's chorea".into(),
+                    snomed_code: None,
+                    onset_age_years: Some(49),
+                    deceased: true,
+                },
+                now,
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            effective_resource_category(&fmh_dm),
+            ResourceCategory::Condition
+        );
+        assert!(infer_effective_sensitivities(&fmh_dm, &lex).is_empty());
+        assert!(infer_effective_sensitivities(&fmh_brca, &lex).contains(&SensitivityTag::Genetic));
+        assert!(
+            infer_effective_sensitivities(&fmh_huntington, &lex).contains(&SensitivityTag::Genetic)
+        );
+
+        let default_grant = ConsentGrant::default_patient_mcp("g-1", "p-1", "MCP", "sha", now, 24);
+        let snap = authorize_snapshot(
+            "p-1",
+            ActorRole::ExternalMcpAgent {
+                grant_id: "g-1".into(),
+                client_name: "MCP".into(),
+            },
+            &PolicyMode::ConsentFilteredGrant(default_grant.clone()),
+            vec![fmh_dm.clone(), fmh_brca.clone(), fmh_huntington.clone()],
+            &lex,
+            now,
+        )
+        .unwrap();
+        let kept_ids: Vec<&str> = snap
+            .envelopes()
+            .iter()
+            .map(|e| e.resource_id.as_str())
+            .collect();
+        assert_eq!(kept_ids, vec!["fmh-dm"]);
+        assert_eq!(
+            *snap.completeness(),
+            ChartCompleteness::PartialRecordWithheld
+        );
+
+        let mut genetic_grant = default_grant;
+        genetic_grant
+            .allowed_sensitivities
+            .push(SensitivityTag::Genetic);
+        let snap_genetic = authorize_snapshot(
+            "p-1",
+            ActorRole::ExternalMcpAgent {
+                grant_id: "g-1".into(),
+                client_name: "MCP".into(),
+            },
+            &PolicyMode::ConsentFilteredGrant(genetic_grant),
+            vec![fmh_dm, fmh_brca, fmh_huntington],
+            &lex,
+            now,
+        )
+        .unwrap();
+        assert_eq!(snap_genetic.envelopes().len(), 3);
+        assert_eq!(*snap_genetic.completeness(), ChartCompleteness::Complete);
     }
 }

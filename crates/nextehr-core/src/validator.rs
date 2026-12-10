@@ -1,3 +1,4 @@
+use crate::ehr_v10::{SMOKING_STATUS_LOINC, US_CORE_SMOKING_STATUS_PROFILE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -191,19 +192,52 @@ pub fn validate_us_core_resource(raw: &Value) -> ValidationResult {
                     message: "US Core Observation requires LOINC Observation.code.".into(),
                 });
             }
-            if raw.get("valueQuantity").is_none()
-                && raw.get("component").is_none()
-                && raw.get("dataAbsentReason").is_none()
-            {
-                issues.push(ValidationIssue {
-                    path: "Observation.value[x]".into(),
-                    code: "US-CORE-OBS-VALUE".into(),
-                    severity: ValidationSeverity::Warning,
-                    message: "Observation lacks valueQuantity, component, or dataAbsentReason."
-                        .into(),
+            let is_smoking_status = raw
+                .pointer("/code/coding")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|c| {
+                        c.get("code")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|code| code.trim() == SMOKING_STATUS_LOINC)
+                    })
                 });
+            if is_smoking_status {
+                if raw.get("subject").is_none() {
+                    issues.push(ValidationIssue {
+                        path: "Observation.subject".into(),
+                        code: "US-CORE-SMOKING-SUBJECT".into(),
+                        severity: ValidationSeverity::Error,
+                        message: "US Core Smoking Status Observation requires subject.".into(),
+                    });
+                }
+                if raw.get("valueCodeableConcept").is_none()
+                    && raw.get("dataAbsentReason").is_none()
+                {
+                    issues.push(ValidationIssue {
+                        path: "Observation.valueCodeableConcept".into(),
+                        code: "US-CORE-SMOKING-VALUE".into(),
+                        severity: ValidationSeverity::Error,
+                        message: "US Core Smoking Status Observation requires valueCodeableConcept or dataAbsentReason.".into(),
+                    });
+                }
+                US_CORE_SMOKING_STATUS_PROFILE
+            } else {
+                if raw.get("valueQuantity").is_none()
+                    && raw.get("valueCodeableConcept").is_none()
+                    && raw.get("component").is_none()
+                    && raw.get("dataAbsentReason").is_none()
+                {
+                    issues.push(ValidationIssue {
+                        path: "Observation.value[x]".into(),
+                        code: "US-CORE-OBS-VALUE".into(),
+                        severity: ValidationSeverity::Warning,
+                        message: "Observation lacks valueQuantity, valueCodeableConcept, component, or dataAbsentReason."
+                            .into(),
+                    });
+                }
+                "http://hl7.org/fhir/us/core/StructureDefinition/us-core-observation-lab"
             }
-            "http://hl7.org/fhir/us/core/StructureDefinition/us-core-observation-lab"
         }
         "DocumentReference" => {
             if raw.get("status").and_then(|v| v.as_str()).is_none() {
@@ -344,6 +378,132 @@ pub fn validate_us_core_resource(raw: &Value) -> ValidationResult {
             }
             "http://hl7.org/fhir/us/core/StructureDefinition/us-core-servicerequest"
         }
+        "FamilyMemberHistory" => {
+            match raw.get("status").and_then(|v| v.as_str()) {
+                Some("partial" | "completed" | "entered-in-error" | "health-unknown") => {}
+                Some(other) => {
+                    issues.push(ValidationIssue {
+                        path: "FamilyMemberHistory.status".into(),
+                        code: "FHIR-FMH-STATUS-INVALID".into(),
+                        severity: ValidationSeverity::Error,
+                        message: format!(
+                            "FamilyMemberHistory status '{}' must be partial, completed, entered-in-error, or health-unknown.",
+                            other
+                        ),
+                    });
+                }
+                None => {
+                    issues.push(ValidationIssue {
+                        path: "FamilyMemberHistory.status".into(),
+                        code: "FHIR-FMH-STATUS".into(),
+                        severity: ValidationSeverity::Error,
+                        message: "FamilyMemberHistory requires status.".into(),
+                    });
+                }
+            }
+            if raw.get("patient").is_none() {
+                issues.push(ValidationIssue {
+                    path: "FamilyMemberHistory.patient".into(),
+                    code: "FHIR-FMH-PATIENT".into(),
+                    severity: ValidationSeverity::Error,
+                    message: "FamilyMemberHistory requires patient reference.".into(),
+                });
+            }
+            if raw.get("relationship").is_none() {
+                issues.push(ValidationIssue {
+                    path: "FamilyMemberHistory.relationship".into(),
+                    code: "FHIR-FMH-RELATIONSHIP".into(),
+                    severity: ValidationSeverity::Error,
+                    message: "FamilyMemberHistory requires relationship.".into(),
+                });
+            }
+            "http://hl7.org/fhir/StructureDefinition/FamilyMemberHistory"
+        }
+        "Coverage" => {
+            match raw.get("status").and_then(|v| v.as_str()) {
+                Some("active" | "cancelled" | "draft" | "entered-in-error") => {}
+                Some(other) => {
+                    issues.push(ValidationIssue {
+                        path: "Coverage.status".into(),
+                        code: "US-CORE-COV-STATUS-INVALID".into(),
+                        severity: ValidationSeverity::Error,
+                        message: format!(
+                            "US Core Coverage status '{}' must be active, cancelled, draft, or entered-in-error.",
+                            other
+                        ),
+                    });
+                }
+                None => {
+                    issues.push(ValidationIssue {
+                        path: "Coverage.status".into(),
+                        code: "US-CORE-COV-STATUS".into(),
+                        severity: ValidationSeverity::Error,
+                        message: "US Core Coverage requires status.".into(),
+                    });
+                }
+            }
+            if raw.get("beneficiary").is_none() {
+                issues.push(ValidationIssue {
+                    path: "Coverage.beneficiary".into(),
+                    code: "US-CORE-COV-BENEFICIARY".into(),
+                    severity: ValidationSeverity::Error,
+                    message: "US Core Coverage requires beneficiary reference.".into(),
+                });
+            }
+            if !raw
+                .get("payor")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
+                issues.push(ValidationIssue {
+                    path: "Coverage.payor".into(),
+                    code: "US-CORE-COV-PAYOR".into(),
+                    severity: ValidationSeverity::Error,
+                    message: "US Core Coverage requires at least one payor.".into(),
+                });
+            }
+            "http://hl7.org/fhir/us/core/StructureDefinition/us-core-coverage"
+        }
+        "Appointment" => {
+            match raw.get("status").and_then(|v| v.as_str()) {
+                Some(
+                    "proposed" | "pending" | "booked" | "arrived" | "fulfilled" | "cancelled"
+                    | "noshow" | "entered-in-error" | "checked-in" | "waitlist",
+                ) => {}
+                Some(other) => {
+                    issues.push(ValidationIssue {
+                        path: "Appointment.status".into(),
+                        code: "FHIR-APPT-STATUS-INVALID".into(),
+                        severity: ValidationSeverity::Error,
+                        message: format!(
+                            "Appointment status '{}' is not a valid FHIR R4 AppointmentStatus.",
+                            other
+                        ),
+                    });
+                }
+                None => {
+                    issues.push(ValidationIssue {
+                        path: "Appointment.status".into(),
+                        code: "FHIR-APPT-STATUS".into(),
+                        severity: ValidationSeverity::Error,
+                        message: "Appointment requires status.".into(),
+                    });
+                }
+            }
+            if !raw
+                .get("participant")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
+                issues.push(ValidationIssue {
+                    path: "Appointment.participant".into(),
+                    code: "FHIR-APPT-PARTICIPANT".into(),
+                    severity: ValidationSeverity::Error,
+                    message: "Appointment requires at least one participant.".into(),
+                });
+            }
+            "http://hl7.org/fhir/StructureDefinition/Appointment"
+        }
         _ => "http://hl7.org/fhir/StructureDefinition/DomainResource",
     };
 
@@ -412,5 +572,114 @@ mod tests {
             "status": "bogus"
         });
         assert!(!validate_us_core_resource(&invalid_sr).valid);
+    }
+
+    #[test]
+    fn validates_smoking_observation_family_history_coverage_and_appointment() {
+        let now = chrono::Utc::now();
+        let smoking = crate::ehr_v10::smoking_observation_json("obs-smk", "p-1", "8517006", now)
+            .expect("valid smoking obs");
+        let r_smk = validate_us_core_resource(&smoking);
+        assert!(r_smk.valid);
+        assert!(
+            r_smk.issues.is_empty(),
+            "expected 0 issues: {:?}",
+            r_smk.issues
+        );
+        assert_eq!(r_smk.profile, US_CORE_SMOKING_STATUS_PROFILE);
+
+        let bad_smoking = json!({
+            "resourceType": "Observation",
+            "id": "obs-smk-bad",
+            "status": "final",
+            "code": { "coding": [{ "system": "http://loinc.org", "code": "72166-2" }] }
+        });
+        assert!(!validate_us_core_resource(&bad_smoking).valid);
+
+        let coded_obs = json!({
+            "resourceType": "Observation",
+            "id": "obs-cc",
+            "status": "final",
+            "code": { "coding": [{ "system": "http://loinc.org", "code": "57132-3" }] },
+            "valueCodeableConcept": { "text": "*2/*2 Poor Metabolizer" }
+        });
+        let r_cc = validate_us_core_resource(&coded_obs);
+        assert!(r_cc.valid);
+        assert!(r_cc.issues.is_empty());
+
+        let fmh = crate::ehr_v10::family_member_history_json(
+            "fmh-1",
+            "p-1",
+            &crate::ehr_v10::CreateFamilyHistoryRequest {
+                relationship_code: "MTH".into(),
+                relationship_display: "Mother".into(),
+                condition_display: "Type 2 diabetes mellitus".into(),
+                snomed_code: Some("44054006".into()),
+                onset_age_years: Some(52),
+                deceased: false,
+            },
+            now,
+        );
+        let r_fmh = validate_us_core_resource(&fmh);
+        assert!(r_fmh.valid);
+        assert_eq!(
+            r_fmh.profile,
+            "http://hl7.org/fhir/StructureDefinition/FamilyMemberHistory"
+        );
+        assert!(
+            !validate_us_core_resource(&json!({
+                "resourceType": "FamilyMemberHistory",
+                "id": "fmh-bad",
+                "status": "invalid"
+            }))
+            .valid
+        );
+
+        let valid_cov = json!({
+            "resourceType": "Coverage",
+            "id": "cov-1",
+            "status": "active",
+            "beneficiary": { "reference": "Patient/p-1" },
+            "payor": [{ "display": "Blue Cross Blue Shield of MA" }]
+        });
+        let r_cov = validate_us_core_resource(&valid_cov);
+        assert!(r_cov.valid);
+        assert_eq!(
+            r_cov.profile,
+            "http://hl7.org/fhir/us/core/StructureDefinition/us-core-coverage"
+        );
+        assert!(
+            !validate_us_core_resource(&json!({
+                "resourceType": "Coverage",
+                "id": "cov-bad",
+                "status": "active"
+            }))
+            .valid
+        );
+
+        let valid_appt = json!({
+            "resourceType": "Appointment",
+            "id": "appt-1",
+            "status": "booked",
+            "participant": [{
+                "actor": { "reference": "Patient/p-1" },
+                "status": "accepted"
+            }]
+        });
+        let r_appt = validate_us_core_resource(&valid_appt);
+        assert!(r_appt.valid);
+        assert_eq!(
+            r_appt.profile,
+            "http://hl7.org/fhir/StructureDefinition/Appointment"
+        );
+        assert!(
+            !validate_us_core_resource(&json!({
+                "resourceType": "Appointment",
+                "id": "appt-bad",
+                "status": "scheduled",
+                "participant": []
+            }))
+            .valid
+        );
     }
 }

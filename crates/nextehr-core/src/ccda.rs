@@ -710,6 +710,9 @@ mod tests {
             pgx_markers: Vec::new(),
             immunizations: Vec::new(),
             service_requests: Vec::new(),
+            demographics: None,
+            smoking_status: None,
+            family_history: Vec::new(),
         };
 
         let xml = export_chart_to_ccda_xml(&chart);

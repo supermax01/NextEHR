@@ -8,6 +8,7 @@
   .ws-root > .ss { position: sticky; top: var(--topbar-h); z-index: 30; }
 
   .ws-grid { display: grid; grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--pane-w); align-items: start; }
+  .ws-grid > * { min-width: 0; }
 
   /* rail */
   .ws-rail { position: sticky; top: var(--ws-top); height: calc(100vh - var(--ws-top)); overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 20px;
@@ -31,6 +32,10 @@
   .ws-rail-footer { margin-top: auto; padding-top: 14px; border-top: 1px solid var(--hairline); display: grid; gap: 4px; }
   .ws-user { font: 600 13px/18px var(--font-sans); color: var(--ink); }
   .ws-user-id { color: var(--ink-muted); font-size: 11px; }
+  .ws-actor-meta { display: grid; gap: 6px; margin: 4px 0 2px; min-width: 0; }
+  .ws-actor-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .ws-facility-field { display: grid; gap: 3px; min-width: 0; }
+  .ws-facility-label { font: 600 10.5px/14px var(--font-sans); letter-spacing: 0.05em; text-transform: uppercase; color: var(--ink-muted); }
   .ws-rail-footer-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; margin: 6px 0 0 -10px; }
   .ws-rail-footer-links { display: grid; gap: 2px; margin: 4px -8px 0; justify-items: start; }
   .ws-rail-footer-actions .link { padding: 0 10px; }
@@ -40,9 +45,10 @@
   .ws-kbd-hint:hover { color: var(--ink); }
   .ws-kbd-hint:focus-visible { box-shadow: var(--focus-ring); }
 
-  /* canvas */
+  /* canvas — R2-P1-11: preserve overflow-x: clip on .ws-canvas for sticky SafetyStrip/banners;
+     define named @container ehr-canvas on padded inner .ws-canvas-inner (~596px at 1280x800). */
   .ws-canvas { min-width: 0; overflow-x: clip; padding: 24px 24px 64px; }
-  .ws-canvas-inner { width: 100%; min-width: 0; max-width: 920px; margin: 0 auto; }
+  .ws-canvas-inner { container-type: inline-size; container-name: ehr-canvas; width: 100%; min-width: 0; max-width: 920px; margin: 0 auto; }
   .ws-canvas-inner.is-wide { max-width: 1180px; }
   .ws-canvas-inner > * { min-width: 0; max-width: 100%; }
   .ws-view-head { margin: 4px 0 20px; }
@@ -129,7 +135,17 @@
   .ws-soap { white-space: pre-wrap; font: 400 14.5px/22px var(--font-serif); color: var(--ink-secondary); margin: 0; }
 
   /* login (pre-auth) screens */
-  .ws-auth { max-width: 440px; margin: 0 auto; padding: 72px 24px; }
+  .ws-auth { max-width: 500px; margin: 0 auto; padding: 56px 24px 72px; }
+  .ws-role-presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0 14px; }
+  .ws-role-preset { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 8px 10px; border-radius: var(--r-control);
+                    border: 1px solid var(--hairline-strong); background: var(--surface-warm); cursor: pointer; min-width: 0;
+                    transition: border-color 0.12s ease, background-color 0.12s ease; }
+  .ws-role-preset:hover { border-color: var(--ink-muted); background: var(--canvas); }
+  .ws-role-preset.is-active { border-color: var(--accent); background: var(--accent-soft); }
+  .ws-role-preset:focus-visible { box-shadow: var(--focus-ring); }
+  .ws-role-preset-title { font: 600 12.5px/16px var(--font-sans); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ws-role-preset-sub { font: 500 11px/15px var(--font-mono); color: var(--ink-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 480px) { .ws-role-presets { grid-template-columns: minmax(0, 1fr); } }
 
   /* patient vault (single column) helpers */
   .pv-stack { display: grid; gap: 10px; }
@@ -157,7 +173,7 @@
   @media (max-width: 1179px) {
     .ws-grid { grid-template-columns: 64px minmax(0, 1fr) 340px; }
     .ws-rail { padding: 16px 8px; align-items: center; }
-    .ws-rail-patient, .ws-rail-time, .ws-rail-section .eyebrow, .ws-rail-nav-group > .eyebrow, .ws-user-id, .ws-user { display: none; }
+    .ws-rail-patient, .ws-rail-time, .ws-rail-section .eyebrow, .ws-rail-nav-group > .eyebrow, .ws-user-id, .ws-user, .ws-actor-meta { display: none; }
     .ws-rail-actions { display: grid; }
     .ws-nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     .ws-nav, .ws-action { margin: 0; }

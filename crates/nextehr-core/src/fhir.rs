@@ -27,7 +27,7 @@ impl ResourceCategory {
             "Patient" => Self::Demographics,
             "AllergyIntolerance" => Self::Allergy,
             "MedicationRequest" | "MedicationStatement" => Self::Medication,
-            "Condition" => Self::Condition,
+            "Condition" | "FamilyMemberHistory" => Self::Condition,
             "Observation" => Self::Observation,
             "Encounter" => Self::Encounter,
             "DocumentReference" | "DiagnosticReport" | "ClinicalImpression" => Self::Document,
@@ -249,12 +249,42 @@ pub fn detect_explicit_sensitivity(raw: &Value) -> (Vec<SensitivityTag>, bool) {
     (tags, is_part2)
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum StoreError {
     #[error("patient not found: {0}")]
     PatientNotFound(String),
     #[error("storage backend error: {0}")]
     Backend(String),
+    /// The backend could not confirm whether the operation committed (e.g. a
+    /// Postgres round-trip exceeded the 30 s bridge budget). Callers map this
+    /// to HTTP `503 Service Unavailable` + `Retry-After: 2` and clients retry
+    /// with the same `Idempotency-Key`.
+    #[error("storage outcome unknown (timeout): {0}")]
+    UnknownOutcome(String),
+    /// Patient vault was crypto-shredded (`HTTP 410 Gone` `patient_vault_shredded`).
+    #[error("Patient vault was crypto-shredded: {0}")]
+    VaultShredded(String),
+    /// Overlapping blocking appointment slot (`HTTP 409 Conflict` `slot_conflict`).
+    #[error("appointment slot conflict: {0}")]
+    SlotConflict(String),
+    /// Optimistic version precondition failed (`HTTP 412 Precondition Failed`).
+    #[error("version precondition failed: {0}")]
+    PreconditionFailed(String),
+    /// Client request failed domain validation (`HTTP 400 Bad Request`).
+    #[error("invalid request: {0}")]
+    InvalidInput(String),
+    /// 42 CFR Part 2 TPO consent attestation required (`HTTP 409 Conflict` `part2_tpo_consent_required`).
+    #[error("42 CFR Part 2 TPO consent attestation required: {0}")]
+    Part2ConsentRequired(String),
+    /// Sensitive code rejected from population cohort query (`HTTP 422` `sensitive_code_cohort_unsupported`).
+    #[error("sensitive code excluded from population cohort search: {0}")]
+    SensitiveCohortCode(String),
+    /// Target KEK ID is not pre-provisioned in `MultiVersionKeyRing` (`HTTP 422` `kek_not_provisioned`).
+    #[error("KEK ID not pre-provisioned in MultiVersionKeyRing: {0}")]
+    KekNotProvisioned(String),
+    /// Structured X12 identifier/code contains delimiters or invalid chars (`HTTP 422` `x12_invalid_identifier`).
+    #[error("invalid X12 identifier: {0}")]
+    X12InvalidIdentifier(String),
 }
 
 /// Read boundary trait so Phase 2 HTTP/SMART FHIR adapters can swap cleanly beneath

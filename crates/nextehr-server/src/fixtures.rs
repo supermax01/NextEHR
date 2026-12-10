@@ -4,7 +4,13 @@ use crate::store::{
 };
 use chrono::{DateTime, Duration, Utc};
 use nextehr_core::consent::ConsentGrant;
+use nextehr_core::ehr_v10::{
+    AppointmentRecord, AppointmentStatus, CoverageRecord, FacilityRecord, SuperbillDiagnosis,
+    SuperbillLineItem, SuperbillRecord, US_CORE_ETHNICITY_EXTENSION_URL,
+    US_CORE_RACE_EXTENSION_URL, day_truncate, mrn_identifier_json,
+};
 use nextehr_core::fhir::{StoreError, StoredResourceEnvelope, sha256_hex};
+use nextehr_core::lexicon::ClinicalLexicon;
 use nextehr_core::trust::TrustTier;
 use serde_json::json;
 
@@ -46,6 +52,7 @@ pub fn seed_synthetic_patients(
     for item in default_v09_inbasket_items(now) {
         store.save_inbasket_item(&item, None, now)?;
     }
+    seed_v10_non_fhir_demo_tables(store, now)?;
     Ok(())
 }
 
@@ -108,6 +115,254 @@ pub fn ensure_v09_demo_fixtures(
             store.save_inbasket_item(&item, None, now)?;
         }
     }
+    Ok(())
+}
+
+/// Idempotent v1.0 fixture top-up (`P1-11`, `R2-P0-2`): seeds facilities, 5 multi-role staff
+/// accounts with distinct step-up PINs & facility memberships, patient-facility links,
+/// appointments, coverages, and David's superbill (`sb-david-hf-1`) without adding any FHIR
+/// resources to the 3 pinned patients or rewriting existing `Patient` `v1` records.
+pub fn ensure_v10_demo_fixtures(
+    store: &SqliteFhirStore,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    ensure_v09_demo_fixtures(store, now)?;
+    seed_v10_non_fhir_demo_tables(store, now)?;
+    store.ensure_search_index_current(&ClinicalLexicon::default())?;
+    Ok(())
+}
+
+fn seed_v10_non_fhir_demo_tables(
+    store: &SqliteFhirStore,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    // 1. Facilities (Verified Luhn NPIs & 9-digit ZIP+4 for X12 2010AA N403, R2-P1-3)
+    for fac in [
+        FacilityRecord {
+            facility_id: "fac-main".to_string(),
+            name: "NextEHR Main Outpatient Clinic".to_string(),
+            npi: "1992701239".to_string(),
+            pos_code: "11".to_string(),
+            address_line: "450 Brookline Ave".to_string(),
+            city: "Boston".to_string(),
+            state: "MA".to_string(),
+            postal_code: "02215-1234".to_string(),
+            phone: "617-555-0100".to_string(),
+            active: true,
+            created_at: now - Duration::days(365),
+        },
+        FacilityRecord {
+            facility_id: "fac-west".to_string(),
+            name: "NextEHR Westside Cardiology & Nephrology".to_string(),
+            npi: "1245319599".to_string(),
+            pos_code: "11".to_string(),
+            address_line: "820 Huntington Ave".to_string(),
+            city: "Boston".to_string(),
+            state: "MA".to_string(),
+            postal_code: "02115-5678".to_string(),
+            phone: "617-555-0199".to_string(),
+            active: true,
+            created_at: now - Duration::days(365),
+        },
+    ] {
+        store.upsert_facility_seed(&fac)?;
+    }
+
+    // 2. 5 Staff accounts + facility memberships
+    store.seed_demo_accounts(now)?;
+
+    let maria_active = !store.is_patient_shredded(MARIA_ID)?
+        && store.has_resource(MARIA_ID, "Patient", MARIA_ID)?;
+    let marcus_active = !store.is_patient_shredded(MARCUS_ID)?
+        && store.has_resource(MARCUS_ID, "Patient", MARCUS_ID)?;
+    let david_active = !store.is_patient_shredded(DAVID_ID)?
+        && store.has_resource(DAVID_ID, "Patient", DAVID_ID)?;
+
+    // 3. Patient-facility links (§2.3.5)
+    if maria_active {
+        store.link_patient_to_facility(MARIA_ID, "fac-main")?;
+    }
+    if marcus_active {
+        store.link_patient_to_facility(MARCUS_ID, "fac-main")?;
+    }
+    if david_active {
+        store.link_patient_to_facility(DAVID_ID, "fac-main")?;
+        store.link_patient_to_facility(DAVID_ID, "fac-west")?;
+    }
+
+    // 4. Clinic appointments (`appointments` table ONLY, `encounter_id: None`, R2-P0-2)
+    if maria_active {
+        store.upsert_appointment_seed(&AppointmentRecord {
+            appointment_id: "appt-maria-ckd-followup".to_string(),
+            patient_id: MARIA_ID.to_string(),
+            patient_name: String::new(),
+            clinician_id: "clinician-demo-1".to_string(),
+            clinician_name: "Dr. Elena Rostova, MD".to_string(),
+            facility_id: "fac-main".to_string(),
+            start_at: now + Duration::hours(2),
+            end_at: now + Duration::hours(2) + Duration::minutes(30),
+            duration_minutes: 30,
+            status: AppointmentStatus::CheckedIn,
+            appointment_type: "follow_up".to_string(),
+            reason: Some("CKD stage 3b & potassium 5.2 follow-up".to_string()),
+            notes: None,
+            is_part2_service: false,
+            encounter_id: None,
+            created_at: now - Duration::days(2),
+            updated_at: now - Duration::minutes(15),
+        })?;
+        store.upsert_coverage_seed(&CoverageRecord {
+            coverage_id: "cov-maria-primary".to_string(),
+            patient_id: MARIA_ID.to_string(),
+            priority_order: 1,
+            status: "active".to_string(),
+            payer_id: "BCBSMA".to_string(),
+            payer_name: "Blue Cross Blue Shield of MA".to_string(),
+            plan_name: "Medicare Advantage PPO".to_string(),
+            member_id: "BCB-88492011".to_string(),
+            group_number: Some("GRP-MA-100".to_string()),
+            subscriber_name: "Maria Elena Garcia".to_string(),
+            subscriber_relationship: "self".to_string(),
+            copay_cents: Some(2500),
+            created_at: now - Duration::days(180),
+            updated_at: now - Duration::days(30),
+        })?;
+    }
+
+    if marcus_active {
+        store.upsert_appointment_seed(&AppointmentRecord {
+            appointment_id: "appt-marcus-bp-check".to_string(),
+            patient_id: MARCUS_ID.to_string(),
+            patient_name: String::new(),
+            clinician_id: "clinician-demo-1".to_string(),
+            clinician_name: "Dr. Elena Rostova, MD".to_string(),
+            facility_id: "fac-main".to_string(),
+            start_at: now + Duration::hours(3),
+            end_at: now + Duration::hours(3) + Duration::minutes(30),
+            duration_minutes: 30,
+            status: AppointmentStatus::Scheduled,
+            appointment_type: "follow_up".to_string(),
+            reason: Some("Hypertension clinic BP verification & allergy confirmation".to_string()),
+            notes: None,
+            is_part2_service: false,
+            encounter_id: None,
+            created_at: now - Duration::days(3),
+            updated_at: now - Duration::days(1),
+        })?;
+        store.upsert_coverage_seed(&CoverageRecord {
+            coverage_id: "cov-marcus-primary".to_string(),
+            patient_id: MARCUS_ID.to_string(),
+            priority_order: 1,
+            status: "active".to_string(),
+            payer_id: "UHC01".to_string(),
+            payer_name: "UnitedHealthcare".to_string(),
+            plan_name: "Choice Plus PPO".to_string(),
+            member_id: "UHC-55103948".to_string(),
+            group_number: Some("GRP-UHC-220".to_string()),
+            subscriber_name: "Marcus Vance".to_string(),
+            subscriber_relationship: "self".to_string(),
+            copay_cents: Some(3000),
+            created_at: now - Duration::days(150),
+            updated_at: now - Duration::days(20),
+        })?;
+    }
+
+    if david_active {
+        store.upsert_appointment_seed(&AppointmentRecord {
+            appointment_id: "appt-david-hf-gdmt".to_string(),
+            patient_id: DAVID_ID.to_string(),
+            patient_name: String::new(),
+            clinician_id: "clinician-demo-1".to_string(),
+            clinician_name: "Dr. Elena Rostova, MD".to_string(),
+            facility_id: "fac-west".to_string(),
+            start_at: now + Duration::hours(4),
+            end_at: now + Duration::hours(4) + Duration::minutes(30),
+            duration_minutes: 30,
+            status: AppointmentStatus::Roomed,
+            appointment_type: "follow_up".to_string(),
+            reason: Some("HFrEF GDMT titration & CYP2C19 antiplatelet switch".to_string()),
+            notes: None,
+            is_part2_service: false,
+            encounter_id: None,
+            created_at: now - Duration::days(2),
+            updated_at: now - Duration::minutes(10),
+        })?;
+        store.upsert_coverage_seed(&CoverageRecord {
+            coverage_id: "cov-david-primary".to_string(),
+            patient_id: DAVID_ID.to_string(),
+            priority_order: 1,
+            status: "active".to_string(),
+            payer_id: "AETNA".to_string(),
+            payer_name: "Aetna Commercial".to_string(),
+            plan_name: "Open Access Elect Choice".to_string(),
+            member_id: "AET-77319024".to_string(),
+            group_number: Some("GRP-AET-410".to_string()),
+            subscriber_name: "David Chen".to_string(),
+            subscriber_relationship: "self".to_string(),
+            copay_cents: Some(2000),
+            created_at: now - Duration::days(240),
+            updated_at: now - Duration::days(14),
+        })?;
+        store.upsert_superbill_seed(&SuperbillRecord {
+            superbill_id: "sb-david-hf-1".to_string(),
+            claim_control_id: "SBDAVIDHF1".to_string(),
+            patient_id: DAVID_ID.to_string(),
+            encounter_id: Some("enc-david-hf-followup".to_string()),
+            facility_id: "fac-main".to_string(),
+            rendering_clinician_id: "clinician-demo-1".to_string(),
+            rendering_clinician_name: "Dr. Elena Rostova, MD".to_string(),
+            rendering_npi: "1234567890".to_string(),
+            coverage_id: Some("cov-david-primary".to_string()),
+            service_date: day_truncate(now - Duration::days(3)),
+            place_of_service: "11".to_string(),
+            status: "ready_for_claim".to_string(),
+            diagnoses: vec![
+                SuperbillDiagnosis {
+                    pointer: 1,
+                    icd10_code: "I50.22".to_string(),
+                    description: "Chronic systolic (congestive) heart failure".to_string(),
+                },
+                SuperbillDiagnosis {
+                    pointer: 2,
+                    icd10_code: "I25.10".to_string(),
+                    description: "Atherosclerotic heart disease of native coronary artery"
+                        .to_string(),
+                },
+                SuperbillDiagnosis {
+                    pointer: 3,
+                    icd10_code: "E11.9".to_string(),
+                    description: "Type 2 diabetes mellitus without complications".to_string(),
+                },
+            ],
+            line_items: vec![
+                SuperbillLineItem {
+                    line_num: 1,
+                    cpt_hcpcs_code: "99214".to_string(),
+                    modifiers: Vec::new(),
+                    description: "Office/outpatient visit est, moderate MDM".to_string(),
+                    units: 1,
+                    unit_charge_cents: 18500,
+                    diagnosis_pointers: vec![1, 2, 3],
+                },
+                SuperbillLineItem {
+                    line_num: 2,
+                    cpt_hcpcs_code: "93000".to_string(),
+                    modifiers: Vec::new(),
+                    description: "Electrocardiogram, routine ECG with at least 12 leads"
+                        .to_string(),
+                    units: 1,
+                    unit_charge_cents: 4500,
+                    diagnosis_pointers: vec![1, 2],
+                },
+            ],
+            total_charge_cents: 23000,
+            part2_tpo_consent_attested: false,
+            created_at: now - Duration::days(3),
+            updated_at: now - Duration::days(3),
+        })?;
+    }
+
+    store.ensure_search_index_current(&ClinicalLexicon::default())?;
     Ok(())
 }
 
@@ -322,7 +577,8 @@ fn default_v09_inbasket_items(now: DateTime<Utc>) -> Vec<InBasketItem> {
             acknowledged_by: None,
             resolved_by: None,
             staged_proposal_id: None,
-            lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+            lexicon_version: concat!("nextehr-redflag-lexicon-v", env!("CARGO_PKG_VERSION"))
+                .to_string(),
         },
         InBasketItem {
             item_id: "ib-maria-metformin-refill".to_string(),
@@ -349,7 +605,8 @@ fn default_v09_inbasket_items(now: DateTime<Utc>) -> Vec<InBasketItem> {
             acknowledged_by: None,
             resolved_by: None,
             staged_proposal_id: None,
-            lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+            lexicon_version: concat!("nextehr-redflag-lexicon-v", env!("CARGO_PKG_VERSION"))
+                .to_string(),
         },
         InBasketItem {
             item_id: "ib-david-pgx-result".to_string(),
@@ -371,7 +628,8 @@ fn default_v09_inbasket_items(now: DateTime<Utc>) -> Vec<InBasketItem> {
             acknowledged_by: None,
             resolved_by: None,
             staged_proposal_id: None,
-            lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+            lexicon_version: concat!("nextehr-redflag-lexicon-v", env!("CARGO_PKG_VERSION"))
+                .to_string(),
         },
         InBasketItem {
             item_id: "ib-marcus-bp-msg".to_string(),
@@ -391,7 +649,8 @@ fn default_v09_inbasket_items(now: DateTime<Utc>) -> Vec<InBasketItem> {
             acknowledged_by: None,
             resolved_by: None,
             staged_proposal_id: None,
-            lexicon_version: "nextehr-redflag-lexicon-v0.9.0".to_string(),
+            lexicon_version: concat!("nextehr-redflag-lexicon-v", env!("CARGO_PKG_VERSION"))
+                .to_string(),
         },
     ]
 }
@@ -468,10 +727,36 @@ fn seed_maria(store: &SqliteFhirStore, now: DateTime<Utc>) -> Result<(), StoreEr
             json!({
                 "resourceType": "Patient",
                 "id": MARIA_ID,
-                "name": [{ "text": "Maria Elena Garcia", "family": "Garcia", "given": ["Maria", "Elena"] }],
+                "identifier": [mrn_identifier_json("MRN-100421")],
+                "name": [{ "use": "official", "text": "Maria Elena Garcia", "family": "Garcia", "given": ["Maria", "Elena"] }],
                 "gender": "female",
                 "birthDate": "1958-04-12",
-                "codeStatus": "Full Code"
+                "codeStatus": "Full Code",
+                "telecom": [
+                    { "system": "phone", "use": "mobile", "value": "617-555-0142" },
+                    { "system": "email", "value": "maria.garcia.demo@example.org" }
+                ],
+                "address": [{
+                    "use": "home",
+                    "line": ["184 Boylston St Apt 4B"],
+                    "city": "Boston",
+                    "state": "MA",
+                    "postalCode": "02116-4608"
+                }],
+                "communication": [{
+                    "language": { "text": "Spanish" },
+                    "preferred": true
+                }],
+                "extension": [
+                    {
+                        "url": US_CORE_RACE_EXTENSION_URL,
+                        "extension": [{ "url": "text", "valueString": "White" }]
+                    },
+                    {
+                        "url": US_CORE_ETHNICITY_EXTENSION_URL,
+                        "extension": [{ "url": "text", "valueString": "Hispanic or Latino" }]
+                    }
+                ]
             }),
         )
         .unwrap(),
@@ -883,10 +1168,36 @@ fn seed_marcus(store: &SqliteFhirStore, now: DateTime<Utc>) -> Result<(), StoreE
             json!({
                 "resourceType": "Patient",
                 "id": MARCUS_ID,
-                "name": [{ "text": "Marcus Vance", "family": "Vance", "given": ["Marcus"] }],
+                "identifier": [mrn_identifier_json("MRN-100422")],
+                "name": [{ "use": "official", "text": "Marcus Vance", "family": "Vance", "given": ["Marcus"] }],
                 "gender": "male",
                 "birthDate": "1972-09-03",
-                "codeStatus": "Full Code"
+                "codeStatus": "Full Code",
+                "telecom": [
+                    { "system": "phone", "use": "mobile", "value": "617-555-0188" },
+                    { "system": "email", "value": "marcus.vance.demo@example.org" }
+                ],
+                "address": [{
+                    "use": "home",
+                    "line": ["77 Massachusetts Ave"],
+                    "city": "Cambridge",
+                    "state": "MA",
+                    "postalCode": "02139-4307"
+                }],
+                "communication": [{
+                    "language": { "text": "English" },
+                    "preferred": true
+                }],
+                "extension": [
+                    {
+                        "url": US_CORE_RACE_EXTENSION_URL,
+                        "extension": [{ "url": "text", "valueString": "Black or African American" }]
+                    },
+                    {
+                        "url": US_CORE_ETHNICITY_EXTENSION_URL,
+                        "extension": [{ "url": "text", "valueString": "Not Hispanic or Latino" }]
+                    }
+                ]
             }),
         )
         .unwrap(),
@@ -1013,10 +1324,36 @@ fn seed_david(store: &SqliteFhirStore, now: DateTime<Utc>) -> Result<(), StoreEr
             json!({
                 "resourceType": "Patient",
                 "id": DAVID_ID,
-                "name": [{ "text": "David Chen", "family": "Chen", "given": ["David"] }],
+                "identifier": [mrn_identifier_json("MRN-100423")],
+                "name": [{ "use": "official", "text": "David Chen", "family": "Chen", "given": ["David"] }],
                 "gender": "male",
                 "birthDate": "1972-03-18",
-                "codeStatus": "Full Code"
+                "codeStatus": "Full Code",
+                "telecom": [
+                    { "system": "phone", "use": "mobile", "value": "617-555-0193" },
+                    { "system": "email", "value": "david.chen.demo@example.org" }
+                ],
+                "address": [{
+                    "use": "home",
+                    "line": ["312 Beacon St"],
+                    "city": "Boston",
+                    "state": "MA",
+                    "postalCode": "02116-1104"
+                }],
+                "communication": [{
+                    "language": { "text": "English" },
+                    "preferred": true
+                }],
+                "extension": [
+                    {
+                        "url": US_CORE_RACE_EXTENSION_URL,
+                        "extension": [{ "url": "text", "valueString": "Asian" }]
+                    },
+                    {
+                        "url": US_CORE_ETHNICITY_EXTENSION_URL,
+                        "extension": [{ "url": "text", "valueString": "Not Hispanic or Latino" }]
+                    }
+                ]
             }),
         )
         .unwrap(),
@@ -2017,5 +2354,57 @@ mod tests {
             0
         );
         assert!(store.verify_audit_chain().is_ok());
+    }
+
+    #[tokio::test]
+    async fn v10_fixtures_idempotent_zero_sensitive_index_and_x12_valid() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let store = SqliteFhirStore::open_in_memory(b"fixtures-v10-test-key-32bytes-01").unwrap();
+        seed_synthetic_patients(&store, now).unwrap();
+        ensure_v10_demo_fixtures(&store, now).unwrap();
+        ensure_v10_demo_fixtures(&store, now).unwrap();
+
+        let db_status = store.get_db_engine_status().unwrap();
+        assert_eq!(db_status.migrations.len(), 3);
+        assert_eq!(db_status.facility_count, 2);
+        assert!(db_status.search_index_row_count > 0);
+        assert_eq!(
+            store.count_sensitive_search_index_rows_for_test().unwrap(),
+            0
+        );
+
+        let maria_envs = store.fetch_patient_envelopes(MARIA_ID).await.unwrap();
+        let maria_snap = authorize_snapshot(
+            MARIA_ID,
+            ActorRole::Clinician {
+                clinician_id: "clinician-demo-1".into(),
+                display_name: "Dr. Elena Rostova, MD".into(),
+            },
+            &PolicyMode::FullClinician,
+            maria_envs,
+            &lex,
+            now,
+        )
+        .unwrap();
+        let maria_chart = compile_chart(&maria_snap, &lex, now);
+        assert_eq!(maria_chart.encounters.len(), 1);
+        assert_eq!(maria_chart.documents.len(), 1);
+        assert_eq!(maria_chart.unprocessed_quarantine.len(), 1);
+        assert_eq!(
+            maria_chart
+                .demographics
+                .as_ref()
+                .and_then(|d| d.mrn.as_deref()),
+            Some("MRN-100421")
+        );
+
+        // Verify seeded David superbill produces a 105+1-char ISA conformant X12 837P preview
+        let x12 = store.preview_superbill_x12("sb-david-hf-1", now).unwrap();
+        assert_eq!(x12.implementation_guide, "005010X222A1");
+        assert_eq!(x12.usage_indicator, "T");
+        assert_eq!(x12.total_charge_cents, 23000);
+        assert_eq!(x12.formatted_total, "230.00");
+        assert_eq!(x12.segments[0].len(), 105);
     }
 }

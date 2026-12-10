@@ -4,11 +4,12 @@ export function HomePage() {
   return (
     <div className="home">
       <div className="home-hero">
-        <span className="eyebrow">Headless Clinical OS · Rust kernel + MCP</span>
+        <span className="eyebrow">Clinical OS · v1.0.0 · Rust kernel + MCP</span>
         <h1 className="home-title">NextEHR</h1>
         <p className="home-lede">
           A patient-owned, consent-firewalled Personal Health Vault (App + Streamable HTTP MCP)
-          bridged into a Visual Clinical Cockpit backed by a deterministic Rust write-gate.
+          paired with a multi-role Standard EHR &amp; Visual Clinical Cockpit on a dual-engine
+          PostgreSQL 16 + SQLite encrypted vault and deterministic Rust write-gate.
         </p>
       </div>
 
@@ -17,22 +18,22 @@ export function HomePage() {
           <span className="eyebrow">Patient · App + MCP</span>
           <h2 className="home-entry-title">Patient Personal Health Vault</h2>
           <p>
-            Talk to a grounded non-SaMD health companion, review your plain-language After-Visit
-            Summary and immunization record, message your care team with deterministic red-flag
-            triage, mint scoped MCP tokens, inspect your HMAC-signed audit log, and create
-            passcode-protected Doctor Share Links.
+            Talk to a grounded non-SaMD health companion, request &amp; track clinic appointments,
+            review your plain-language After-Visit Summary and immunizations, inspect resource
+            version history &amp; submit ONC §170.315(d)(4) chart amendment requests, message your
+            care team with red-flag triage, mint scoped MCP tokens, and create Doctor Share Links.
           </p>
           <span className="link">Open vault</span>
         </Link>
 
         <Link to="/clinician" className="home-entry">
-          <span className="eyebrow">Clinician · 2-phase write gate</span>
+          <span className="eyebrow">Clinician · 4-role RBAC &amp; 2-phase write gate</span>
           <h2 className="home-entry-title">Visual Clinical Cockpit</h2>
           <p>
-            In Basket triage, governed SmartSets &amp; ServiceRequest CPOE, medication
-            reconciliation, verified-input clinical calculators, 2021+ AMA E/M MDM &amp; Prior Auth
-            readiness, I-PASS handoff, pre-draft Safety Simulator, ONC HTI-1 DSI transparency, and
-            unforgeable two-phase human sign-off.
+            Multi-facility Clinic Schedule &amp; patient registration, USCDI demographics &amp;
+            insurance coverage, In Basket triage, UCUM-normalized external results, HMAC-chained
+            chart amendments, governed SmartSets &amp; CPOE, population Cohort Registry, Superbill
+            &amp; ANSI X12 837P EDI preview, ONC HTI-1 DSI transparency, and two-phase sign-off.
           </p>
           <span className="link">Open cockpit</span>
         </Link>
@@ -40,10 +41,15 @@ export function HomePage() {
 
       <dl className="home-proof" aria-label="Rust kernel invariants">
         <dt>Eval gates</dt>
-        <dd>16/16 (109/109 checks)</dd>
+        <dd>17/17 verification gates (dual-engine SQLite + PostgreSQL 16)</dd>
+        <dt>Storage &amp; RBAC</dt>
+        <dd>
+          per-patient AES-256-GCM DEKs · 4×14 staff RBAC + multi-facility ABAC (
+          <code>X-Facility-Id</code>)
+        </dd>
         <dt>Consent</dt>
         <dd>
-          precedes compilation (<code>AuthorizedSnapshot</code>)
+          precedes compilation (<code>AuthorizedSnapshot</code>) + general-sensitivity search index
         </dd>
         <dt>Trust</dt>
         <dd>
@@ -62,11 +68,14 @@ export function HomePage() {
         <dd>
           chart-wide <code>safety_readset_sha256</code>
         </dd>
-        <dt>Audit</dt>
-        <dd>HMAC-chained, zero-PHI ledger</dd>
+        <dt>Audit &amp; EDI</dt>
+        <dd>
+          HMAC-chained zero-PHI ledger, amendment chain &amp; X12 837P (<code>005010X222A1</code>)
+        </dd>
         <dt>Interop</dt>
         <dd>
-          read-only Clinician MCP (<code>/mcp/clinician</code>) &amp; ES256 SMART Backend Services
+          audience-bound Clinician MCP (<code>/mcp/clinician</code>) &amp; ES256 SMART Backend
+          Services
         </dd>
       </dl>
     </div>

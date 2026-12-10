@@ -7,6 +7,10 @@ import {
   PatientAvsAndVaccinesPanel,
   PatientCareTeamMessagesPanel,
 } from "../components/ClinicalSuiteV09";
+import {
+  ChartHistoryAndAmendmentsPanel,
+  PatientAppointmentsPanel,
+} from "../components/ClinicalSuiteV10";
 import { ConsentMatrix } from "../components/ConsentMatrix";
 import {
   AuditEventRecord,
@@ -20,10 +24,11 @@ import {
 import { LogOut, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import "../styles/workspace.css";
 
-type VaultTab = "companion" | "avs" | "messages" | "notes" | "vault" | "mcp";
+type VaultTab = "companion" | "appointments" | "avs" | "messages" | "notes" | "vault" | "mcp";
 
 const VAULT_TABS: { id: VaultTab; label: string }[] = [
   { id: "companion", label: "Health companion" },
+  { id: "appointments", label: "Appointments" },
   { id: "avs", label: "After-visit & vaccines" },
   { id: "messages", label: "Message care team" },
   { id: "notes", label: "Visits & notes" },
@@ -746,6 +751,12 @@ export function PatientPage() {
           </div>
         )}
 
+        {tab === "appointments" && (
+          <div>
+            <PatientAppointmentsPanel patientId={patientId} patientJwt={patientJwt} />
+          </div>
+        )}
+
         {tab === "avs" && (
           <div>
             {chart ? (
@@ -787,6 +798,12 @@ export function PatientPage() {
                   readOnly
                   audience="patient"
                   onCiteClick={inspectCite}
+                />
+                <ChartHistoryAndAmendmentsPanel
+                  patientJwt={patientJwt}
+                  patientId={patientId}
+                  chart={chart}
+                  readOnly={false}
                 />
                 <ClinicalFlowsheet
                   chart={chart}

@@ -195,6 +195,9 @@ export interface CompiledChart {
   pgx_markers?: CompiledPgxMarker[];
   immunizations?: CompiledImmunization[];
   service_requests?: CompiledServiceRequest[];
+  demographics?: CompiledDemographicsExt | null;
+  smoking_status?: CompiledSmokingStatus | null;
+  family_history?: CompiledFamilyMemberHistory[];
 }
 
 export interface SafetyFinding {
@@ -274,11 +277,37 @@ export interface RemoteFhirStatus {
   };
 }
 
+export interface DemoStaffPreset {
+  clinician_id: string;
+  user_id?: string;
+  display_name: string;
+  role: StaffRole;
+  npi?: string | null;
+  facility_id: string;
+  facilities?: string[];
+  login_pin?: string;
+  step_up_pin?: string;
+  permissions?: Permission[];
+}
+
 export interface DemoAccountsInfo {
   enabled: boolean;
-  clinicians: { clinician_id: string; display_name: string; npi: string }[];
+  clinicians: {
+    clinician_id: string;
+    display_name: string;
+    npi: string;
+    role?: StaffRole;
+    facility_id?: string;
+    facilities?: string[];
+    login_pin?: string;
+    step_up_pin?: string;
+  }[];
   patients: { patient_id: string; display_name: string }[];
+  staff_presets?: DemoStaffPreset[];
+  facilities?: FacilityRecord[];
 }
+
+export type DemoAccountsResponse = DemoAccountsInfo;
 
 export interface CardRef {
   card_type:
@@ -394,6 +423,7 @@ export interface VerifiedOAuthClient {
 export interface SecurityPosture {
   version: string;
   data_class: string;
+  db_engine?: DbEngineKind | (string & {});
   active_kek_id: string;
   terminology_manifest: {
     pack_id: string;
@@ -571,7 +601,7 @@ export interface AssistantTurn {
 }
 
 // ===========================================================================
-// NextEHR v0.9.0 — Modern EHR Clinical & Regulatory Contracts
+// NextEHR Modern EHR Clinical & Regulatory Contracts (v0.9+)
 // ===========================================================================
 
 export type DataClass = "synthetic_only" | "live_phi";
@@ -1023,4 +1053,703 @@ export interface Hti1DsiAttributesResponse {
   data_class: DataClass;
   content_governance: ContentGovernanceVersion[];
   interventions: DsiInterventionCard[];
+}
+
+// ===========================================================================
+// NextEHR v1.0.0 — Standard EHR, Dual-Engine PostgreSQL 16 & RBAC Contracts
+// ===========================================================================
+
+export type DbEngineKind = "sqlite" | "postgres";
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  db_engine?: DbEngineKind | (string & {});
+  llm_provider: string;
+  data_class: DataClass | (string & {});
+  remote_fhir_configured: boolean;
+}
+
+// 1. Deterministic RBAC, Multi-Facility ABAC, Auth & Step-Up
+export type StaffRole = "physician" | "nurse_ma" | "front_desk" | "admin";
+
+export type Permission =
+  | "view_demographics"
+  | "edit_demographics"
+  | "manage_appointments"
+  | "view_clinical_chart"
+  | "sign_encounter_note"
+  | "place_orders"
+  | "prescribe_meds"
+  | "enter_external_results"
+  | "amend_chart"
+  | "manage_billing"
+  | "run_cohort_query"
+  | "manage_admin"
+  | "shred_vault"
+  | "manage_consent";
+
+export type V10ApiErrorCode =
+  | "insufficient_role_permission"
+  | "facility_not_permitted"
+  | "slot_conflict"
+  | "sensitive_code_cohort_unsupported"
+  | "part2_tpo_consent_required"
+  | "kek_not_provisioned"
+  | "patient_vault_shredded"
+  | "x12_invalid_identifier";
+
+export interface ClinicianLoginResponse {
+  access_token: string;
+  token_type?: string;
+  clinician_id: string;
+  actor_id?: string;
+  display_name: string;
+  npi: string;
+  role?: StaffRole;
+  facility_id?: string;
+  permitted_facilities?: string[];
+  facilities?: string[];
+  permissions?: Permission[];
+}
+
+export interface ClinicianMcpTokenResponse {
+  access_token: string;
+  mcp_token?: string;
+  token_type?: string;
+  audience?: string;
+  aud?: string;
+  role?: StaffRole;
+  clinician_id?: string;
+  facility_id?: string;
+  expires_in?: number;
+  expires_at?: string;
+}
+
+export type StepUpActionScope =
+  | "proposal_override"
+  | "rotate_kek"
+  | "admin_shred"
+  | "bulk_fhir";
+
+export interface StepUpChallengeRequest {
+  proposal_id?: string | null;
+  action?: StepUpActionScope | (string & {}) | null;
+  target_id?: string | null;
+}
+
+export interface StepUpChallengeResponse {
+  challenge_id: string;
+  nonce: string;
+  proposal_id: string;
+  action?: string | null;
+  action_scope?: string | null;
+  target_id?: string | null;
+  payload_sha256: string;
+  expires_at: string;
+}
+
+export interface StepUpVerifyResponse {
+  step_up_token: string;
+  expires_at: string;
+}
+
+export interface PilotRotateKekRequest {
+  new_kek_id: string;
+}
+
+export interface PilotRotateKekResponse {
+  previous_kek_id: string;
+  active_kek_id: string;
+  rotated_patients: number;
+  audit_chain_valid: boolean;
+}
+
+export type AdminShredReasonCode =
+  | "duplicate_registration"
+  | "test_record"
+  | "verified_patient_request";
+
+export interface AdminShredRequest {
+  confirm_patient_id: string;
+  reason_code: AdminShredReasonCode | (string & {});
+  second_approver_step_up: string;
+}
+
+export interface AdminShredResponse {
+  shredded: boolean;
+  patient_id: string;
+  shredded_by?: string;
+  second_approver?: string;
+  reason_code?: string;
+  legal_hold_tombstones_retained?: number;
+  audit_chain_preserved: boolean;
+  audit_id?: string;
+}
+
+export interface SchemaMigrationRecord {
+  version: string;
+  description: string;
+  applied_at: string;
+  checksum_sha256: string;
+}
+
+export interface DbEngineStatus {
+  engine: DbEngineKind | (string & {});
+  engine_version: string;
+  migrations: SchemaMigrationRecord[];
+  search_index_row_count: number;
+  facility_count: number;
+  active_kek_id: string;
+}
+
+export type DbStatusResponse = DbEngineStatus;
+export type DbEngineStatusResponse = DbEngineStatus;
+
+export interface FacilityRecord {
+  facility_id: string;
+  name: string;
+  npi: string;
+  pos_code: string;
+  address_line: string;
+  city: string;
+  state: string;
+  postal_code: string;
+  phone: string;
+  active: boolean;
+  created_at: string;
+}
+
+export interface CreateFacilityRequest {
+  facility_id?: string | null;
+  name: string;
+  npi: string;
+  pos_code?: string;
+  address_line: string;
+  city: string;
+  state: string;
+  postal_code: string;
+  phone: string;
+}
+
+export interface RbacRoleMatrixEntry {
+  role: StaffRole;
+  label: string;
+  permissions: Permission[];
+}
+
+export interface RbacMatrixResponse {
+  roles: RbacRoleMatrixEntry[];
+  all_permissions: Permission[];
+}
+
+export interface RbacDeniedBody {
+  error: V10ApiErrorCode | (string & {});
+  required_permission?: Permission | string;
+  facility_id?: string;
+  actor_role: StaffRole | string;
+  message?: string;
+}
+
+// 2. Clinic Scheduling & Visit Start
+export type AppointmentStatus =
+  | "requested"
+  | "scheduled"
+  | "checked_in"
+  | "roomed"
+  | "in_progress"
+  | "completed"
+  | "cancelled"
+  | "no_show";
+
+export interface AppointmentRecord {
+  appointment_id: string;
+  patient_id: string;
+  patient_name: string;
+  clinician_id: string;
+  clinician_name: string;
+  facility_id: string;
+  start_at: string;
+  end_at: string;
+  duration_minutes: number;
+  status: AppointmentStatus;
+  appointment_type: string;
+  /** Masked to `null` for callers without `view_clinical_chart` (`front_desk`, `admin`). */
+  reason?: string | null;
+  notes?: string | null;
+  is_part2_service?: boolean;
+  encounter_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AppointmentListQuery {
+  facility_id?: string;
+  clinician_id?: string;
+  patient_id?: string;
+  date?: string;
+}
+
+export interface CreateAppointmentRequest {
+  patient_id: string;
+  clinician_id?: string | null;
+  facility_id?: string | null;
+  start_at: string;
+  duration_minutes: number;
+  appointment_type: string;
+  reason?: string | null;
+  notes?: string | null;
+  is_part2_service?: boolean;
+  status?: AppointmentStatus;
+}
+
+export interface UpdateAppointmentStatusRequest {
+  status: AppointmentStatus;
+  notes?: string | null;
+}
+
+export interface PatientAppointmentRequest {
+  facility_id?: string | null;
+  preferred_clinician_id?: string | null;
+  clinician_id?: string | null;
+  preferred_start_at: string;
+  duration_minutes?: number | null;
+  appointment_type?: string | null;
+  reason?: string;
+}
+
+export interface StartVisitResponse {
+  appointment: AppointmentRecord;
+  encounter_id: string;
+  created: boolean;
+  already_started: boolean;
+  chart: CompiledChart;
+}
+
+// 3. Patient Registration, USCDI Demographics, Insurance Coverage, Smoking & Family History
+export interface CompiledDemographicsExt {
+  mrn?: string | null;
+  preferred_language?: string | null;
+  race_text?: string | null;
+  ethnicity_text?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  address_line?: string | null;
+  city?: string | null;
+  state?: string | null;
+  postal_code?: string | null;
+  patient_version_id: string;
+}
+
+export type SmokingSnomedCode =
+  | "266919005"
+  | "8517006"
+  | "449868002"
+  | "428041000124106"
+  | "77176002"
+  | "266927001";
+
+export interface SmokingStatusInput {
+  snomed_code: SmokingSnomedCode | (string & {});
+  display?: string | null;
+  effective_time?: string | null;
+}
+
+export interface CompiledSmokingStatus {
+  snomed_code: string;
+  display: string;
+  recorded_at: string;
+  provenance: ProvenanceRef;
+}
+
+export interface CompiledFamilyMemberHistory {
+  id: string;
+  relationship_code: string;
+  relationship_display: string;
+  condition_display: string;
+  snomed_code?: string | null;
+  onset_age_years?: number | null;
+  deceased: boolean;
+  provenance: ProvenanceRef;
+}
+
+export type FamilyHistoryRecord = CompiledFamilyMemberHistory;
+
+export interface CreateFamilyHistoryRequest {
+  relationship_code: string;
+  relationship_display: string;
+  condition_display: string;
+  snomed_code?: string | null;
+  onset_age_years?: number | null;
+  deceased?: boolean;
+}
+
+export type RecordFamilyHistoryRequest = CreateFamilyHistoryRequest;
+
+export interface FamilyHistoryWriteResponse {
+  patient_id: string;
+  family_history_id: string;
+  chart: CompiledChart;
+  audit_id: string;
+}
+
+export type SubscriberRelationship = "self" | "spouse" | "child" | "other";
+
+export interface CoverageRecord {
+  coverage_id: string;
+  patient_id: string;
+  priority_order: number;
+  status: "active" | "cancelled" | (string & {});
+  payer_id: string;
+  payer_name: string;
+  plan_name: string;
+  member_id: string;
+  group_number?: string | null;
+  subscriber_name: string;
+  subscriber_relationship: SubscriberRelationship | (string & {});
+  copay_cents?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateCoverageRequest {
+  priority_order: number;
+  payer_id: string;
+  payer_name: string;
+  plan_name: string;
+  member_id: string;
+  group_number?: string | null;
+  subscriber_name: string;
+  subscriber_relationship: SubscriberRelationship | (string & {});
+  copay_cents?: number | null;
+}
+
+export type CreateCoverageInput = CreateCoverageRequest;
+
+export interface PatientRegistrationRequest {
+  given_name: string;
+  family_name: string;
+  birth_date: string;
+  gender: "female" | "male" | "other" | "unknown" | (string & {});
+  code_status?: string | null;
+  mrn?: string | null;
+  preferred_language?: string | null;
+  race_text?: string | null;
+  ethnicity_text?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  address_line?: string | null;
+  city?: string | null;
+  state?: string | null;
+  postal_code?: string | null;
+  smoking_snomed_code?: SmokingSnomedCode | (string & {}) | null;
+  initial_coverage?: CreateCoverageRequest | null;
+  portal_passcode?: string | null;
+}
+
+export type RegisterPatientRequest = PatientRegistrationRequest;
+
+export interface PatientRegistrationResponse {
+  patient_id: string;
+  display_name?: string;
+  mrn: string;
+  patient_version_id?: string;
+  active_kek_id?: string;
+  default_consent_posture?: string;
+  coverage?: CoverageRecord | null;
+  coverage_id?: string | null;
+  smoking_observation_id?: string | null;
+  portal_login_created?: boolean;
+  audit_id: string;
+}
+
+export type RegisterPatientResponse = PatientRegistrationResponse;
+
+export interface DemographicsPatchRequest {
+  expected_version_id?: string | null;
+  given_name?: string | null;
+  family_name?: string | null;
+  birth_date?: string | null;
+  gender?: string | null;
+  preferred_language?: string | null;
+  race_text?: string | null;
+  ethnicity_text?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  address_line?: string | null;
+  city?: string | null;
+  state?: string | null;
+  postal_code?: string | null;
+  mrn?: string | null;
+  code_status?: string | null;
+  smoking_snomed_code?: SmokingSnomedCode | (string & {}) | null;
+}
+
+export type UpdateDemographicsRequest = DemographicsPatchRequest;
+
+export interface DemographicsPatchResponse {
+  patient_id: string;
+  version_id: string;
+  demographics: CompiledDemographicsExt;
+  smoking_status?: CompiledSmokingStatus | null;
+  chart?: CompiledChart | null;
+  audit_id: string;
+}
+
+// 4. General-Sensitivity Population Cohort Query (P0-3: zero count leakage)
+export type CohortPurposeOfUse = "treatment" | "operations";
+
+export type CohortComparator = "eq" | "gt" | "gte" | "lt" | "lte";
+
+export type CohortWithheldBucket = "0" | "<11" | ">=11";
+
+export interface CohortQueryRequest {
+  resource_type?: string | null;
+  code_system?: string | null;
+  code_value: string;
+  comparator?: CohortComparator | null;
+  threshold_value?: number | null;
+  status?: string | null;
+  purpose_of_use: CohortPurposeOfUse;
+  require_active_grant?: boolean;
+  lookback_days?: number | null;
+}
+
+export interface CohortMatchItem {
+  patient_id: string;
+  display_name: string;
+  age_years?: number | null;
+  biological_sex?: string | null;
+  matched_resource_type: string;
+  matched_resource_id: string;
+  code_system: string;
+  code_value: string;
+  latest_numeric_val?: number | null;
+  unit?: string | null;
+  recorded_at: string;
+}
+
+export type CohortPatientMatch = CohortMatchItem;
+
+export interface CohortQueryResponse {
+  executed_at: string;
+  db_engine: DbEngineKind | (string & {});
+  purpose_of_use: CohortPurposeOfUse;
+  facility_id: string;
+  total_matched: number;
+  withheld_bucket?: CohortWithheldBucket | (string & {}) | null;
+  matches: CohortMatchItem[];
+  audit_id: string;
+}
+
+// 5. Atomic UCUM-Normalized External Diagnostic Results
+export type ResultSeverity = "normal" | "abnormal" | "critical";
+
+export type ResultInterpretationCode =
+  | "N"
+  | "H"
+  | "L"
+  | "HH"
+  | "LL"
+  | "critical"
+  | "abnormal";
+
+export interface ExternalResultRequest {
+  loinc_code: string;
+  display: string;
+  value?: number | null;
+  unit?: string | null;
+  value_text?: string | null;
+  source_lab: string;
+  interpretation?: ResultInterpretationCode | (string & {}) | null;
+  effective_time?: string | null;
+  notes?: string | null;
+}
+
+export type RecordExternalResultRequest = ExternalResultRequest;
+
+export interface ExternalResultResponse {
+  patient_id: string;
+  observation_id: string;
+  normalized_value?: number | null;
+  normalized_unit?: string | null;
+  severity: ResultSeverity;
+  is_abnormal: boolean;
+  inbasket_item_id?: string | null;
+  routed_inbasket_item?: InBasketItem | null;
+  chart: CompiledChart;
+  safety_report?: SafetyReport;
+  care_gaps?: CareGapItem[];
+  audit_id: string;
+}
+
+export type ExternalResultWriteResponse = ExternalResultResponse;
+
+// 6. Resource Version History & Immutable ONC §170.315(d)(4) Chart Amendments
+export type AmendmentStatus = "accepted" | "appended" | "denied";
+
+export interface ResourceVersionEntry {
+  resource_type: string;
+  resource_id: string;
+  version_id: string;
+  content_sha256: string;
+  source_system: string;
+  trust_tier: TrustTier;
+  recorded_at: string;
+  summary: string;
+}
+
+export type ResourceVersionHistoryItem = ResourceVersionEntry;
+
+export interface ChartAmendmentRecord {
+  amendment_id: string;
+  patient_id: string;
+  target_resource_type: string;
+  target_resource_id: string;
+  version_num: number;
+  amendment_status: AmendmentStatus | (string & {});
+  author_id: string;
+  author_display: string;
+  requested_by: string;
+  reason: string;
+  addendum_text: string;
+  denial_reason?: string | null;
+  prev_hash: string;
+  entry_hash: string;
+  created_at: string;
+  chain_valid?: boolean;
+  audit_id?: string;
+}
+
+export type ChartAmendmentView = ChartAmendmentRecord;
+
+export interface CreateAmendmentRequest {
+  target_resource_type: string;
+  target_resource_id: string;
+  addendum_text: string;
+  reason: string;
+  requested_by?: "clinician" | "patient" | (string & {}) | null;
+  amendment_status?: AmendmentStatus | (string & {}) | null;
+  denial_reason?: string | null;
+}
+
+export type CreateChartAmendmentRequest = CreateAmendmentRequest;
+
+export interface PatientAmendmentRequest {
+  target_resource_type: string;
+  target_resource_id: string;
+  reason: string;
+  addendum_text?: string | null;
+  requested_amendment_text?: string | null;
+}
+
+export interface AmendmentRequestRecord {
+  request_id: string;
+  patient_id: string;
+  target_resource_type: string;
+  target_resource_id: string;
+  reason: string;
+  requested_text: string;
+  status: "pending" | "accepted" | "denied" | "appended" | (string & {});
+  created_at: string;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  denial_reason?: string | null;
+  amendment_id?: string | null;
+}
+
+export interface ReviewAmendmentRequestInput {
+  target_resource_type: string;
+  target_resource_id: string;
+  decision: AmendmentStatus;
+  addendum_text: string;
+  reason: string;
+  denial_reason?: string | null;
+}
+
+export interface PatientHistoryResponse {
+  patient_id: string;
+  amendment_chain_valid: boolean;
+  amendment_count: number;
+  resource_versions: ResourceVersionEntry[];
+  amendments: ChartAmendmentRecord[];
+  amendment_requests?: AmendmentRequestRecord[];
+}
+
+// 7. Superbill / Fee Sheet & ANSI X12 837P (005010X222A1) EDI Preview
+export interface SuperbillDiagnosis {
+  pointer: number;
+  icd10_code: string;
+  description: string;
+}
+
+export interface SuperbillDiagnosisInput {
+  pointer?: number;
+  icd10_code: string;
+  description: string;
+}
+
+export interface SuperbillLineItem {
+  line_num: number;
+  cpt_hcpcs_code: string;
+  modifiers: string[];
+  description: string;
+  units: number;
+  unit_charge_cents: number;
+  diagnosis_pointers: number[];
+}
+
+export interface SuperbillLineItemInput {
+  line_num?: number;
+  cpt_hcpcs_code: string;
+  modifiers?: string[];
+  description: string;
+  units: number;
+  unit_charge_cents: number;
+  diagnosis_pointers: number[];
+}
+
+export interface SuperbillRecord {
+  superbill_id: string;
+  claim_control_id: string;
+  patient_id: string;
+  encounter_id?: string | null;
+  facility_id: string;
+  rendering_clinician_id: string;
+  rendering_clinician_name: string;
+  rendering_npi: string;
+  coverage_id?: string | null;
+  service_date: string;
+  place_of_service: string;
+  status: "draft" | "ready_for_claim" | "submitted" | (string & {});
+  diagnoses: SuperbillDiagnosis[];
+  line_items: SuperbillLineItem[];
+  total_charge_cents: number;
+  part2_tpo_consent_attested: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateSuperbillRequest {
+  encounter_id?: string | null;
+  facility_id?: string | null;
+  coverage_id?: string | null;
+  service_date?: string;
+  place_of_service?: string;
+  status?: "draft" | "ready_for_claim" | "submitted" | (string & {});
+  diagnoses: SuperbillDiagnosisInput[];
+  line_items: SuperbillLineItemInput[];
+  part2_tpo_consent_attested?: boolean;
+}
+
+export interface X12PreviewResponse {
+  superbill_id: string;
+  claim_control_id: string;
+  implementation_guide: string;
+  usage_indicator: string;
+  segment_count: number;
+  total_charge_cents: number;
+  formatted_total: string;
+  edi_837p: string;
+  segments: string[];
 }

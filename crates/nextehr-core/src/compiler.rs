@@ -1,6 +1,13 @@
 use crate::consent::{
     AuthorizedSnapshot, ChartCompleteness, DisclosureNotice, extract_code_and_text,
 };
+pub use crate::ehr_v10::{
+    CompiledDemographicsExt, CompiledFamilyMemberHistory, CompiledSmokingStatus,
+};
+use crate::ehr_v10::{
+    SMOKING_STATUS_LOINC, US_CORE_ETHNICITY_EXTENSION_URL, US_CORE_RACE_EXTENSION_URL,
+    is_mrn_identifier, smoking_status_display,
+};
 use crate::fhir::{QuarantineReason, StoredResourceEnvelope, sha256_hex};
 use crate::lexicon::{
     AnalyteKind, BiologicalSex, ClinicalLexicon, calc_crcl_cockcroft_gault, calc_egfr_ckd_epi_2021,
@@ -222,6 +229,12 @@ pub struct CompiledChart {
     pub immunizations: Vec<CompiledImmunization>,
     #[serde(default)]
     pub service_requests: Vec<CompiledServiceRequest>,
+    #[serde(default)]
+    pub demographics: Option<CompiledDemographicsExt>,
+    #[serde(default)]
+    pub smoking_status: Option<CompiledSmokingStatus>,
+    #[serde(default)]
+    pub family_history: Vec<CompiledFamilyMemberHistory>,
 }
 
 /// Shared deterministic read-set digest across all non-quarantined safety-relevant envelopes.
@@ -294,6 +307,12 @@ impl CompiledChart {
         for sr in &self.service_requests {
             candidates.push(&sr.provenance);
         }
+        if let Some(sm) = &self.smoking_status {
+            candidates.push(&sm.provenance);
+        }
+        for fh in &self.family_history {
+            candidates.push(&fh.provenance);
+        }
 
         candidates.into_iter().find(|p| {
             p.citation_tag() == ref_key
@@ -340,6 +359,10 @@ pub fn compile_chart(
     let mut pgx_markers: Vec<CompiledPgxMarker> = Vec::new();
     let mut immunizations: Vec<CompiledImmunization> = Vec::new();
     let mut service_requests: Vec<CompiledServiceRequest> = Vec::new();
+    let mut demographics: Option<CompiledDemographicsExt> = None;
+    let mut patient_demographics_is_verified = false;
+    let mut smoking_status: Option<CompiledSmokingStatus> = None;
+    let mut family_history: Vec<CompiledFamilyMemberHistory> = Vec::new();
     let mut readset_entries: Vec<String> = Vec::new();
 
     for env in sorted_envs {
@@ -423,6 +446,14 @@ pub fn compile_chart(
                     }
                     if let Some(cs) = raw.get("codeStatus").and_then(|v| v.as_str()) {
                         code_status = cs.to_string();
+                    }
+                }
+                if env.trust_tier.is_clinician_verified()
+                    || (!patient_demographics_is_verified && demographics.is_none())
+                {
+                    demographics = Some(extract_patient_demographics_ext(raw, &env.version_id));
+                    if env.trust_tier.is_clinician_verified() {
+                        patient_demographics_is_verified = true;
                     }
                 }
             }
@@ -673,6 +704,58 @@ pub fn compile_chart(
                     continue;
                 }
                 let (loinc, text) = extract_code_and_text(raw.get("code"), "http://loinc.org");
+                if loinc.as_deref().map(str::trim) == Some(SMOKING_STATUS_LOINC) {
+                    if let Some((snomed_code, display)) = extract_smoking_status_value(raw) {
+                        let recorded_at = env
+                            .effective_time
+                            .or_else(|| {
+                                parse_fhir_datetime_opt(
+                                    raw.get("effectiveDateTime").and_then(|v| v.as_str()),
+                                )
+                            })
+                            .unwrap_or(env.recorded_at);
+                        let candidate = CompiledSmokingStatus {
+                            snomed_code,
+                            display,
+                            recorded_at,
+                            provenance: prov,
+                        };
+                        let replace = match &smoking_status {
+                            None => true,
+                            Some(curr) => {
+                                let cand_ver =
+                                    candidate.provenance.trust_tier.is_clinician_verified();
+                                let curr_ver = curr.provenance.trust_tier.is_clinician_verified();
+                                (
+                                    cand_ver,
+                                    candidate.recorded_at,
+                                    &candidate.provenance.resource_id,
+                                    &candidate.provenance.version_id,
+                                ) > (
+                                    curr_ver,
+                                    curr.recorded_at,
+                                    &curr.provenance.resource_id,
+                                    &curr.provenance.version_id,
+                                )
+                            }
+                        };
+                        if replace {
+                            smoking_status = Some(candidate);
+                        }
+                    } else {
+                        quarantine.push(QuarantinedResource {
+                            resource_type: env.resource_type.clone(),
+                            resource_id: env.resource_id.clone(),
+                            version_id: env.version_id.clone(),
+                            reason: QuarantineReason::MalformedRequiredField(
+                                "Smoking status Observation (72166-2) missing valueCodeableConcept"
+                                    .to_string(),
+                            ),
+                            detail: text,
+                        });
+                    }
+                    continue;
+                }
                 if let Some((raw_val, raw_unit)) = extract_observation_quantity(raw) {
                     if let Some(analyte) = lexicon.lookup_analyte(loinc.as_deref(), &text) {
                         if let Some((norm_val, norm_unit)) =
@@ -1051,6 +1134,109 @@ pub fn compile_chart(
                     provenance: prov,
                 });
             }
+            "FamilyMemberHistory" => {
+                let (rel_code_opt, rel_text) = extract_code_and_text(
+                    raw.get("relationship"),
+                    "http://terminology.hl7.org/CodeSystem/v3-RoleCode",
+                );
+                let (any_rel_code, any_rel_text) =
+                    extract_code_and_text(raw.get("relationship"), "");
+                let relationship_code = rel_code_opt
+                    .or(any_rel_code)
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| "FAMMEMB".to_string());
+                let relationship_display = if !rel_text.trim().is_empty() {
+                    rel_text.trim().to_string()
+                } else if !any_rel_text.trim().is_empty() {
+                    any_rel_text.trim().to_string()
+                } else {
+                    relationship_code.clone()
+                };
+                let deceased = raw
+                    .get("deceasedBoolean")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| {
+                        raw.get("deceasedAge").is_some()
+                            || raw.get("deceasedDate").is_some()
+                            || raw.get("deceasedRange").is_some()
+                            || raw.get("deceasedString").is_some()
+                    });
+                if let Some(conds) = raw
+                    .get("condition")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| !a.is_empty())
+                {
+                    let mut pushed_any = false;
+                    for (idx, cond) in conds.iter().enumerate() {
+                        let (sct_code, sct_text) =
+                            extract_code_and_text(cond.get("code"), "http://snomed.info/sct");
+                        let (any_code, any_text) = extract_code_and_text(cond.get("code"), "");
+                        let snomed_code = sct_code
+                            .or(any_code)
+                            .map(|c| c.trim().to_string())
+                            .filter(|c| !c.is_empty());
+                        let disp_raw = if !sct_text.trim().is_empty() {
+                            sct_text.trim().to_string()
+                        } else {
+                            any_text.trim().to_string()
+                        };
+                        if disp_raw.is_empty() && snomed_code.is_none() {
+                            continue;
+                        }
+                        let condition_display = if disp_raw.is_empty() {
+                            format!("SNOMED {}", snomed_code.as_deref().unwrap_or("unknown"))
+                        } else {
+                            disp_raw
+                        };
+                        let onset_age_years = cond
+                            .pointer("/onsetAge/value")
+                            .and_then(|v| {
+                                v.as_u64().or_else(|| {
+                                    v.as_f64().filter(|f| *f >= 0.0).map(|f| f.round() as u64)
+                                })
+                            })
+                            .and_then(|v| u32::try_from(v).ok());
+                        let id = if idx == 0 {
+                            env.resource_id.clone()
+                        } else {
+                            format!("{}#{}", env.resource_id, idx + 1)
+                        };
+                        family_history.push(CompiledFamilyMemberHistory {
+                            id,
+                            relationship_code: relationship_code.clone(),
+                            relationship_display: relationship_display.clone(),
+                            condition_display,
+                            snomed_code,
+                            onset_age_years,
+                            deceased,
+                            provenance: prov.clone(),
+                        });
+                        pushed_any = true;
+                    }
+                    if !pushed_any {
+                        quarantine.push(QuarantinedResource {
+                            resource_type: env.resource_type.clone(),
+                            resource_id: env.resource_id.clone(),
+                            version_id: env.version_id.clone(),
+                            reason: QuarantineReason::MalformedRequiredField(
+                                "FamilyMemberHistory condition missing code".to_string(),
+                            ),
+                            detail: "FamilyMemberHistory condition missing code".to_string(),
+                        });
+                    }
+                } else {
+                    quarantine.push(QuarantinedResource {
+                        resource_type: env.resource_type.clone(),
+                        resource_id: env.resource_id.clone(),
+                        version_id: env.version_id.clone(),
+                        reason: QuarantineReason::MalformedRequiredField(
+                            "FamilyMemberHistory missing condition".to_string(),
+                        ),
+                        detail: "FamilyMemberHistory missing condition".to_string(),
+                    });
+                }
+            }
             _ => {
                 quarantine.push(QuarantinedResource {
                     resource_type: env.resource_type.clone(),
@@ -1337,6 +1523,7 @@ pub fn compile_chart(
             .cmp(&a.authored_on)
             .then_with(|| a.id.cmp(&b.id))
     });
+    family_history.sort_by(|a, b| a.id.cmp(&b.id));
 
     let completeness = snapshot.completeness().clone();
     CompiledChart {
@@ -1375,6 +1562,9 @@ pub fn compile_chart(
         pgx_markers,
         immunizations,
         service_requests,
+        demographics,
+        smoking_status,
+        family_history,
     }
 }
 
@@ -1438,6 +1628,202 @@ fn extract_patient_name(raw: &Value) -> Option<String> {
         .unwrap_or_default();
     let full = format!("{} {}", given.join(" "), family).trim().to_string();
     if full.is_empty() { None } else { Some(full) }
+}
+
+fn extract_us_core_extension_text(raw: &Value, url: &str, url_suffix: &str) -> Option<String> {
+    let exts = raw.get("extension")?.as_array()?;
+    for ext in exts {
+        let ext_url = ext.get("url").and_then(|u| u.as_str()).unwrap_or_default();
+        if ext_url != url && !ext_url.ends_with(url_suffix) {
+            continue;
+        }
+        if let Some(s) = ext
+            .get("valueString")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+        if let Some(subs) = ext.get("extension").and_then(|v| v.as_array()) {
+            for sub in subs {
+                if sub.get("url").and_then(|u| u.as_str()) == Some("text")
+                    && let Some(s) = sub
+                        .get("valueString")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+            for sub in subs {
+                if let Some(disp) = sub
+                    .pointer("/valueCoding/display")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(disp.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_patient_demographics_ext(raw: &Value, version_id: &str) -> CompiledDemographicsExt {
+    let trimmed_opt = |v: Option<&Value>| -> Option<String> {
+        v.and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let mut mrn: Option<String> = None;
+    if let Some(ids) = raw.get("identifier").and_then(|v| v.as_array()) {
+        for id in ids {
+            let sys_lower = id
+                .get("system")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let type_text_lower = id
+                .pointer("/type/text")
+                .and_then(|t| t.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if (is_mrn_identifier(id)
+                || sys_lower.contains("mrn")
+                || type_text_lower.contains("mrn")
+                || type_text_lower.contains("medical record"))
+                && let Some(val) = trimmed_opt(id.get("value"))
+            {
+                mrn = Some(val);
+                break;
+            }
+        }
+        if mrn.is_none() {
+            for id in ids {
+                if id.get("use").and_then(|u| u.as_str()) == Some("usual")
+                    && let Some(val) = trimmed_opt(id.get("value"))
+                {
+                    mrn = Some(val);
+                    break;
+                }
+            }
+        }
+    }
+
+    let preferred_language = raw
+        .get("communication")
+        .and_then(|v| v.as_array())
+        .and_then(|comms| {
+            comms
+                .iter()
+                .find(|c| c.get("preferred").and_then(|p| p.as_bool()) == Some(true))
+                .or_else(|| comms.first())
+        })
+        .and_then(|comm| {
+            trimmed_opt(comm.pointer("/language/text"))
+                .or_else(|| trimmed_opt(comm.pointer("/language/coding/0/display")))
+                .or_else(|| trimmed_opt(comm.pointer("/language/coding/0/code")))
+        });
+
+    let mut phone: Option<String> = None;
+    let mut email: Option<String> = None;
+    if let Some(telecoms) = raw.get("telecom").and_then(|v| v.as_array()) {
+        for t in telecoms {
+            let sys = t.get("system").and_then(|s| s.as_str()).unwrap_or_default();
+            if sys == "phone" && phone.is_none() {
+                phone = trimmed_opt(t.get("value"));
+            } else if sys == "email" && email.is_none() {
+                email = trimmed_opt(t.get("value"));
+            }
+        }
+    }
+
+    let addr = raw
+        .get("address")
+        .and_then(|v| v.as_array())
+        .and_then(|addrs| {
+            addrs
+                .iter()
+                .find(|a| a.get("use").and_then(|u| u.as_str()) == Some("home"))
+                .or_else(|| addrs.first())
+        });
+    let address_line = addr.and_then(|a| {
+        a.get("line")
+            .and_then(|l| l.as_array())
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| trimmed_opt(a.get("text")))
+    });
+    let city = addr.and_then(|a| trimmed_opt(a.get("city")));
+    let state = addr.and_then(|a| trimmed_opt(a.get("state")));
+    let postal_code = addr.and_then(|a| trimmed_opt(a.get("postalCode")));
+
+    let race_text = extract_us_core_extension_text(raw, US_CORE_RACE_EXTENSION_URL, "us-core-race");
+    let ethnicity_text =
+        extract_us_core_extension_text(raw, US_CORE_ETHNICITY_EXTENSION_URL, "us-core-ethnicity");
+
+    CompiledDemographicsExt {
+        mrn,
+        preferred_language,
+        race_text,
+        ethnicity_text,
+        phone,
+        email,
+        address_line,
+        city,
+        state,
+        postal_code,
+        patient_version_id: version_id.to_string(),
+    }
+}
+
+fn extract_smoking_status_value(raw: &Value) -> Option<(String, String)> {
+    if let Some(vcc) = raw.get("valueCodeableConcept") {
+        let (sct_code, sct_text) = extract_code_and_text(Some(vcc), "http://snomed.info/sct");
+        let (any_code, any_text) = extract_code_and_text(Some(vcc), "");
+        let code = sct_code
+            .or(any_code)
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        let text = if !sct_text.trim().is_empty() {
+            sct_text.trim().to_string()
+        } else {
+            any_text.trim().to_string()
+        };
+        if let Some(snomed) = code {
+            let display = if !text.is_empty() {
+                text
+            } else if let Some(canon) = smoking_status_display(&snomed) {
+                canon.to_string()
+            } else {
+                format!("SNOMED {}", snomed)
+            };
+            return Some((snomed, display));
+        }
+        if !text.is_empty() {
+            return Some(("266927001".to_string(), text));
+        }
+    }
+    if let Some(vs) = raw
+        .get("valueString")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(("266927001".to_string(), vs.to_string()));
+    }
+    None
 }
 
 fn extract_dosage(raw: &Value) -> (Option<f64>, Option<f64>, String) {
@@ -2103,6 +2489,228 @@ mod tests {
         assert_eq!(
             chart.stopped_medications[0].hold_resume_date.as_deref(),
             Some("2026-12-15")
+        );
+    }
+
+    #[test]
+    fn compiles_uscdi_demographics_smoking_72166_2_and_family_history_deterministically() {
+        let now = Utc::now();
+        let lex = ClinicalLexicon::default();
+        let p = StoredResourceEnvelope::new(
+            "p-v10",
+            "nextehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v3",
+            now,
+            None,
+            json!({
+                "resourceType": "Patient",
+                "id": "p-v10",
+                "name": [{ "use": "official", "family": "Peña", "given": ["Ana"] }],
+                "gender": "female",
+                "birthDate": "1982-06-15",
+                "identifier": [crate::ehr_v10::mrn_identifier_json("MRN-200101")],
+                "communication": [{
+                    "language": { "text": "Spanish" },
+                    "preferred": true
+                }],
+                "telecom": [
+                    { "system": "phone", "value": "617-555-0142" },
+                    { "system": "email", "value": "ana@example.org" }
+                ],
+                "address": [{
+                    "use": "home",
+                    "line": ["450 Brookline Ave", "Suite 4"],
+                    "city": "Boston",
+                    "state": "MA",
+                    "postalCode": "02215-1234"
+                }],
+                "extension": [
+                    {
+                        "url": crate::ehr_v10::US_CORE_RACE_EXTENSION_URL,
+                        "extension": [{ "url": "text", "valueString": "White" }]
+                    },
+                    {
+                        "url": crate::ehr_v10::US_CORE_ETHNICITY_EXTENSION_URL,
+                        "extension": [{ "url": "text", "valueString": "Hispanic or Latino" }]
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        let obs_smoking_old = StoredResourceEnvelope::new(
+            "p-v10",
+            "nextehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now - chrono::Duration::days(180),
+            Some(now - chrono::Duration::days(180)),
+            crate::ehr_v10::smoking_observation_json(
+                "obs-smk-old",
+                "p-v10",
+                "449868002",
+                now - chrono::Duration::days(180),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let obs_smoking_new = StoredResourceEnvelope::new(
+            "p-v10",
+            "nextehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now - chrono::Duration::days(10),
+            Some(now - chrono::Duration::days(10)),
+            crate::ehr_v10::smoking_observation_json(
+                "obs-smk-new",
+                "p-v10",
+                "8517006",
+                now - chrono::Duration::days(10),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let fmh_mother = StoredResourceEnvelope::new(
+            "p-v10",
+            "nextehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            crate::ehr_v10::family_member_history_json(
+                "fmh-mother-dm",
+                "p-v10",
+                &crate::ehr_v10::CreateFamilyHistoryRequest {
+                    relationship_code: "MTH".into(),
+                    relationship_display: "Mother".into(),
+                    condition_display: "Type 2 diabetes mellitus".into(),
+                    snomed_code: Some("44054006".into()),
+                    onset_age_years: Some(52),
+                    deceased: false,
+                },
+                now,
+            ),
+        )
+        .unwrap();
+
+        let fmh_father = StoredResourceEnvelope::new(
+            "p-v10",
+            "nextehr",
+            TrustTier::ClinicianVerifiedEhr,
+            "v1",
+            now,
+            Some(now),
+            crate::ehr_v10::family_member_history_json(
+                "fmh-father-cad",
+                "p-v10",
+                &crate::ehr_v10::CreateFamilyHistoryRequest {
+                    relationship_code: "FTH".into(),
+                    relationship_display: "Father".into(),
+                    condition_display: "Coronary arteriosclerosis".into(),
+                    snomed_code: Some("53741008".into()),
+                    onset_age_years: Some(54),
+                    deceased: true,
+                },
+                now,
+            ),
+        )
+        .unwrap();
+
+        // FamilyMemberHistory does not mutate safety_readset_sha256
+        assert_eq!(
+            compute_safety_readset_sha256([&p, &fmh_mother, &fmh_father]),
+            compute_safety_readset_sha256([&p])
+        );
+
+        let snap_a = authorize_snapshot(
+            "p-v10",
+            ActorRole::Clinician {
+                clinician_id: "c1".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            vec![
+                p.clone(),
+                obs_smoking_old.clone(),
+                obs_smoking_new.clone(),
+                fmh_mother.clone(),
+                fmh_father.clone(),
+            ],
+            &lex,
+            now,
+        )
+        .unwrap();
+        let snap_b = authorize_snapshot(
+            "p-v10",
+            ActorRole::Clinician {
+                clinician_id: "c1".into(),
+                display_name: "Dr".into(),
+            },
+            &PolicyMode::FullClinician,
+            vec![fmh_father, obs_smoking_new, p, fmh_mother, obs_smoking_old],
+            &lex,
+            now,
+        )
+        .unwrap();
+
+        let chart_a = compile_chart(&snap_a, &lex, now);
+        let chart_b = compile_chart(&snap_b, &lex, now);
+        assert_eq!(
+            serde_json::to_string(&chart_a).unwrap(),
+            serde_json::to_string(&chart_b).unwrap()
+        );
+
+        assert!(chart_a.lab_trends.is_empty());
+        assert!(chart_a.unprocessed_quarantine.is_empty());
+
+        let demo = chart_a
+            .demographics
+            .as_ref()
+            .expect("demographics populated");
+        assert_eq!(demo.mrn.as_deref(), Some("MRN-200101"));
+        assert_eq!(demo.preferred_language.as_deref(), Some("Spanish"));
+        assert_eq!(demo.race_text.as_deref(), Some("White"));
+        assert_eq!(demo.ethnicity_text.as_deref(), Some("Hispanic or Latino"));
+        assert_eq!(demo.phone.as_deref(), Some("617-555-0142"));
+        assert_eq!(demo.email.as_deref(), Some("ana@example.org"));
+        assert_eq!(
+            demo.address_line.as_deref(),
+            Some("450 Brookline Ave, Suite 4")
+        );
+        assert_eq!(demo.city.as_deref(), Some("Boston"));
+        assert_eq!(demo.state.as_deref(), Some("MA"));
+        assert_eq!(demo.postal_code.as_deref(), Some("02215-1234"));
+        assert_eq!(demo.patient_version_id, "v3");
+
+        let smk = chart_a
+            .smoking_status
+            .as_ref()
+            .expect("smoking_status populated");
+        assert_eq!(smk.snomed_code, "8517006");
+        assert_eq!(smk.display, "Former smoker");
+        assert!(
+            chart_a
+                .find_provenance("Observation/obs-smk-new#v1")
+                .is_some()
+        );
+
+        assert_eq!(chart_a.family_history.len(), 2);
+        assert_eq!(chart_a.family_history[0].id, "fmh-father-cad");
+        assert!(chart_a.family_history[0].deceased);
+        assert_eq!(chart_a.family_history[1].id, "fmh-mother-dm");
+        assert_eq!(chart_a.family_history[1].onset_age_years, Some(52));
+        assert!(
+            chart_a
+                .find_provenance("FamilyMemberHistory/fmh-mother-dm#v1")
+                .is_some()
+        );
+        assert!(
+            chart_a
+                .find_provenance("FamilyMemberHistory/fmh-father-cad#v1")
+                .is_some()
         );
     }
 }

@@ -1,4 +1,4 @@
-use crate::auth::{ClinicianClaims, verify_clinician_token};
+use crate::auth::{StaffClaims, clinician_mcp_audience, verify_clinician_mcp_token};
 use crate::fhir_http::HttpFhirStore;
 use crate::store::SqliteFhirStore;
 use axum::extract::State;
@@ -10,6 +10,7 @@ use nextehr_core::compiler::{CompiledChart, compile_chart};
 use nextehr_core::consent::{
     ActorRole, AuthorizedSnapshot, ConsentGrant, PolicyMode, authorize_snapshot,
 };
+use nextehr_core::ehr_v10::{Permission, RbacDeniedBody, StaffRole};
 use nextehr_core::fhir::{ClinicalReadStore, StoredResourceEnvelope, sha256_hex};
 use nextehr_core::ips::{CountryPack, generate_ips_bundle};
 use nextehr_core::lexicon::ClinicalLexicon;
@@ -493,8 +494,11 @@ impl ServerHandler for PatientMcpServer {
     }
 }
 
-#[derive(Clone)]
-pub struct VerifiedClinicianMcp(pub ClinicianClaims);
+#[derive(Debug, Clone)]
+pub struct VerifiedClinicianMcp {
+    pub claims: StaffClaims,
+    pub role: StaffRole,
+}
 
 #[derive(Clone)]
 pub struct ClinicianMcpState {
@@ -505,9 +509,57 @@ pub struct ClinicianMcpState {
     pub data_class: DataClass,
 }
 
+/// Canonical ordered list of `/mcp/clinician` read-only tools.
+pub const ALL_CLINICIAN_MCP_TOOLS: [&str; 4] = [
+    "list_patients",
+    "get_patient_chart",
+    "evaluate_medication_order",
+    "get_security_posture",
+];
+
+/// Evaluates whether `role` is permitted to invoke `tool_name` on `/mcp/clinician` (`P1-13`):
+/// - `list_patients` & `get_patient_chart`: require [`Permission::ViewClinicalChart`]
+/// - `evaluate_medication_order`: require [`Permission::PrescribeMeds`]
+/// - `get_security_posture`: require [`Permission::ManageAdmin`] OR [`StaffRole::Physician`]
+pub fn clinician_mcp_tool_allowed(role: StaffRole, tool_name: &str) -> Result<(), Permission> {
+    match tool_name {
+        "list_patients" | "get_patient_chart" => {
+            if role.has_permission(Permission::ViewClinicalChart) {
+                Ok(())
+            } else {
+                Err(Permission::ViewClinicalChart)
+            }
+        }
+        "evaluate_medication_order" => {
+            if role.has_permission(Permission::PrescribeMeds) {
+                Ok(())
+            } else {
+                Err(Permission::PrescribeMeds)
+            }
+        }
+        "get_security_posture" => {
+            if role.has_permission(Permission::ManageAdmin) || role == StaffRole::Physician {
+                Ok(())
+            } else {
+                Err(Permission::ManageAdmin)
+            }
+        }
+        _ => Err(Permission::ManageAdmin),
+    }
+}
+
+/// Pure helper returning the `/mcp/clinician` tool names advertised and permitted for `role`.
+pub fn clinician_mcp_tools_for_role(role: StaffRole) -> Vec<&'static str> {
+    ALL_CLINICIAN_MCP_TOOLS
+        .into_iter()
+        .filter(|name| clinician_mcp_tool_allowed(role, name).is_ok())
+        .collect()
+}
+
 /// Live Policy Decision Point (PDP) middleware executed on EVERY request to `/mcp/clinician`.
-/// Enforces strict `Origin` checks and verifies a signed clinician JWT (rejecting missing,
-/// invalid, expired, or patient-scoped JWTs with 401).
+/// Enforces strict `Origin` checks and verifies a dedicated `/mcp/clinician` audience-bound JWT
+/// (`aud == clinician_mcp_audience(&state.public_base_url)`), rejecting web session tokens
+/// (`aud == "nextehr-clinician"`), patient JWTs, expired tokens, and missing/invalid tokens with 401.
 pub async fn clinician_mcp_pdp_middleware(
     State(state): State<ClinicianMcpState>,
     headers: HeaderMap,
@@ -520,13 +572,16 @@ pub async fn clinician_mcp_pdp_middleware(
         return Ok(unauthorized_mcp_response());
     };
 
-    let Ok(claims) = verify_clinician_token(token, &state.jwt_secret, Utc::now()) else {
+    let expected_aud = clinician_mcp_audience(&state.public_base_url);
+    let Ok((claims, role)) =
+        verify_clinician_mcp_token(token, &state.jwt_secret, &expected_aud, Utc::now())
+    else {
         return Ok(unauthorized_mcp_response());
     };
 
     request
         .extensions_mut()
-        .insert(VerifiedClinicianMcp(claims));
+        .insert(VerifiedClinicianMcp { claims, role });
     Ok(next.run(request).await)
 }
 
@@ -568,21 +623,40 @@ impl ClinicianMcpServer {
         }
     }
 
-    fn require_claims(parts: &http::request::Parts) -> Result<&ClinicianClaims, McpError> {
-        parts
+    fn require_tool_access<'a>(
+        parts: &'a http::request::Parts,
+        tool_name: &str,
+    ) -> Result<&'a VerifiedClinicianMcp, McpError> {
+        let verified = parts
             .extensions
             .get::<VerifiedClinicianMcp>()
-            .map(|v| &v.0)
-            .ok_or_else(|| McpError::invalid_request("Missing verified clinician JWT", None))
+            .ok_or_else(|| {
+                McpError::invalid_request("Missing verified clinician MCP token", None)
+            })?;
+        if let Err(required_perm) = clinician_mcp_tool_allowed(verified.role, tool_name) {
+            let body = RbacDeniedBody::insufficient(required_perm, verified.role);
+            return Err(McpError::invalid_request(
+                format!(
+                    "{}: tool '{}' requires '{}' (actor_role='{}')",
+                    body.error,
+                    tool_name,
+                    required_perm.as_str(),
+                    verified.role.as_str()
+                ),
+                serde_json::to_value(body).ok(),
+            ));
+        }
+        Ok(verified)
     }
 
     async fn compile_clinician_chart(
         &self,
-        claims: &ClinicianClaims,
+        verified: &VerifiedClinicianMcp,
         patient_id: &str,
         as_of: Option<&str>,
         action: &str,
     ) -> Result<CompiledChart, McpError> {
+        let claims = &verified.claims;
         let pid = patient_id.trim();
         if !HttpFhirStore::is_valid_fhir_id(pid) {
             return Err(McpError::invalid_request("Invalid patient_id", None));
@@ -630,7 +704,7 @@ impl ClinicianMcpServer {
             .store
             .append_audit_event(
                 pid,
-                "clinician",
+                verified.role.as_str(),
                 &claims.sub,
                 action,
                 vec![format!("Patient/{}", pid)],
@@ -653,7 +727,7 @@ impl ClinicianMcpServer {
         &self,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<String, McpError> {
-        let claims = Self::require_claims(&parts)?;
+        let verified = Self::require_tool_access(&parts, "list_patients")?;
         let patients = self
             .state
             .store
@@ -667,8 +741,8 @@ impl ClinicianMcpServer {
             .store
             .append_audit_event(
                 "SYSTEM",
-                "clinician",
-                &claims.sub,
+                verified.role.as_str(),
+                &verified.claims.sub,
                 "CLINICIAN_MCP_LIST_PATIENTS",
                 refs,
                 &sha256_hex(format!("list_patients:{}", patients.len()).as_bytes()),
@@ -687,10 +761,10 @@ impl ClinicianMcpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<GetPatientChartInput>,
     ) -> Result<String, McpError> {
-        let claims = Self::require_claims(&parts)?;
+        let verified = Self::require_tool_access(&parts, "get_patient_chart")?;
         let chart = self
             .compile_clinician_chart(
-                claims,
+                verified,
                 &input.patient_id,
                 input.as_of.as_deref(),
                 "CLINICIAN_MCP_READ_CHART",
@@ -713,10 +787,10 @@ impl ClinicianMcpServer {
         Extension(parts): Extension<http::request::Parts>,
         Parameters(input): Parameters<EvaluateMedicationOrderInput>,
     ) -> Result<String, McpError> {
-        let claims = Self::require_claims(&parts)?;
+        let verified = Self::require_tool_access(&parts, "evaluate_medication_order")?;
         let chart = self
             .compile_clinician_chart(
-                claims,
+                verified,
                 &input.patient_id,
                 None,
                 "CLINICIAN_MCP_EVALUATE_ORDER",
@@ -747,7 +821,7 @@ impl ClinicianMcpServer {
         &self,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<String, McpError> {
-        let _claims = Self::require_claims(&parts)?;
+        let _verified = Self::require_tool_access(&parts, "get_security_posture")?;
         let (chain_valid, chain_len) = match self.state.store.verify_audit_chain() {
             Ok(len) => (true, len),
             Err(_) => (false, 0),
@@ -770,5 +844,353 @@ impl ServerHandler for ClinicianMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
             Implementation::new("nextehr-clinician-mcp", env!("CARGO_PKG_VERSION")),
         )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        let verified = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<VerifiedClinicianMcp>())
+            .ok_or_else(|| {
+                McpError::invalid_request("Missing verified clinician MCP token", None)
+            })?;
+        let allowed = clinician_mcp_tools_for_role(verified.role);
+        let tools = allowed
+            .into_iter()
+            .filter_map(|name| self.tool_router.get(name).cloned())
+            .collect();
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Private),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{
+        issue_clinician_mcp_token, issue_clinician_token, issue_patient_token, issue_staff_token,
+        verify_staff_token,
+    };
+    use crate::fixtures::{MARIA_ID, seed_synthetic_patients};
+    use axum::Router;
+    use axum::body::Body;
+    use axum::middleware::from_fn_with_state;
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    #[test]
+    fn clinician_mcp_tools_for_role_matches_locked_rbac_rules() {
+        assert_eq!(
+            clinician_mcp_tools_for_role(StaffRole::Physician),
+            vec![
+                "list_patients",
+                "get_patient_chart",
+                "evaluate_medication_order",
+                "get_security_posture",
+            ]
+        );
+        assert_eq!(
+            clinician_mcp_tools_for_role(StaffRole::NurseMa),
+            vec!["list_patients", "get_patient_chart"]
+        );
+        assert_eq!(
+            clinician_mcp_tools_for_role(StaffRole::Admin),
+            vec!["get_security_posture"]
+        );
+        assert!(clinician_mcp_tools_for_role(StaffRole::FrontDesk).is_empty());
+    }
+
+    fn build_test_clinician_mcp_router() -> (Router, Vec<u8>, String) {
+        let store = SqliteFhirStore::open_in_memory(b"mcp-test-audit-hmac-key".to_vec()).unwrap();
+        seed_synthetic_patients(&store, Utc::now()).unwrap();
+        let lexicon = Arc::new(ClinicalLexicon::default());
+        let jwt_secret = b"mcp-unit-test-secret-key-0000001".to_vec();
+        let public_base_url = "http://127.0.0.1:8080".to_string();
+        let state = ClinicianMcpState {
+            store,
+            lexicon,
+            jwt_secret: jwt_secret.clone(),
+            public_base_url: public_base_url.clone(),
+            data_class: DataClass::SyntheticOnly,
+        };
+        let svc_state = state.clone();
+        let svc: StreamableHttpService<ClinicianMcpServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(ClinicianMcpServer::new(svc_state.clone())),
+                Arc::new(LocalSessionManager::default()),
+                StreamableHttpServerConfig::default(),
+            );
+        let router = Router::new()
+            .route_service("/mcp/clinician", svc)
+            .route_layer(from_fn_with_state(state, clinician_mcp_pdp_middleware));
+        (router, jwt_secret, public_base_url)
+    }
+
+    fn mint_mcp_token_for_role(
+        role: StaffRole,
+        jwt_secret: &[u8],
+        public_base_url: &str,
+    ) -> String {
+        let now = Utc::now();
+        let web = issue_staff_token(
+            &format!("{}-demo", role.as_str()),
+            "Test Staff",
+            "1234567893",
+            role,
+            "fac-main",
+            jwt_secret,
+            now,
+            12,
+        );
+        let (claims, _) = verify_staff_token(&web, jwt_secret, now).unwrap();
+        let aud = clinician_mcp_audience(public_base_url);
+        issue_clinician_mcp_token(&claims, &aud, jwt_secret, now)
+    }
+
+    async fn post_mcp(
+        app: &Router,
+        bearer: Option<&str>,
+        session_id: Option<&str>,
+        payload: Value,
+    ) -> (StatusCode, Option<String>, String) {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/mcp/clinician")
+            .header("host", "127.0.0.1:8080")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some(tok) = bearer {
+            builder = builder.header("authorization", format!("Bearer {}", tok));
+        }
+        if let Some(sid) = session_id {
+            builder = builder.header("mcp-session-id", sid);
+        }
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = String::from_utf8_lossy(
+            &axum::body::to_bytes(resp.into_body(), 262_144)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        (status, sid, body)
+    }
+
+    fn extract_jsonrpc_body(raw: &str) -> Value {
+        if let Ok(v) = serde_json::from_str::<Value>(raw) {
+            return v;
+        }
+        for line in raw.lines() {
+            if let Some(data) = line.strip_prefix("data:")
+                && let Ok(v) = serde_json::from_str::<Value>(data.trim())
+            {
+                return v;
+            }
+        }
+        panic!("could not parse JSON-RPC response from: {raw}");
+    }
+
+    #[tokio::test]
+    async fn pdp_middleware_rejects_web_session_patient_and_wrong_audience_tokens() {
+        let (app, secret, base_url) = build_test_clinician_mcp_router();
+        let now = Utc::now();
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0.0" }
+            }
+        });
+
+        // Missing token -> 401
+        let (st, _, _) = post_mcp(&app, None, None, init.clone()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Web session staff token (aud == "nextehr-clinician") -> 401
+        let web_phys = issue_staff_token(
+            "clinician-demo-1",
+            "Dr. Rostova",
+            "1234567893",
+            StaffRole::Physician,
+            "fac-main",
+            &secret,
+            now,
+            12,
+        );
+        let (st, _, _) = post_mcp(&app, Some(&web_phys), None, init.clone()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Legacy clinician token (aud == "nextehr-clinician") -> 401
+        let legacy_clin = issue_clinician_token(
+            "clinician-demo-1",
+            "Dr. Rostova",
+            "1234567890",
+            "attending_physician",
+            &secret,
+            now,
+            12,
+        );
+        let (st, _, _) = post_mcp(&app, Some(&legacy_clin), None, init.clone()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Patient token -> 401
+        let pat = issue_patient_token(MARIA_ID, "Maria Garcia", &secret, now, 12);
+        let (st, _, _) = post_mcp(&app, Some(&pat), None, init.clone()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Wrong-audience MCP token -> 401
+        let (claims, _) = verify_staff_token(&web_phys, &secret, now).unwrap();
+        let wrong_aud_mcp = issue_clinician_mcp_token(
+            &claims,
+            "https://evil.example.org/mcp/clinician",
+            &secret,
+            now,
+        );
+        let (st, _, _) = post_mcp(&app, Some(&wrong_aud_mcp), None, init.clone()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Valid audience-bound MCP token -> 200
+        let valid_mcp = mint_mcp_token_for_role(StaffRole::Physician, &secret, &base_url);
+        let (st, _, _) = post_mcp(&app, Some(&valid_mcp), None, init).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn tools_list_and_per_tool_guards_enforce_role_permissions() {
+        let (app, secret, base_url) = build_test_clinician_mcp_router();
+
+        for role in StaffRole::ALL {
+            let tok = mint_mcp_token_for_role(role, &secret, &base_url);
+            let (st, sid, _) = post_mcp(
+                &app,
+                Some(&tok),
+                None,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": { "name": "rbac-test", "version": "1.0.0" }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let _ = post_mcp(
+                &app,
+                Some(&tok),
+                sid.as_deref(),
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            )
+            .await;
+
+            // tools/list must match clinician_mcp_tools_for_role(role) 1:1
+            let (st, _, list_raw) = post_mcp(
+                &app,
+                Some(&tok),
+                sid.as_deref(),
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let list_json = extract_jsonrpc_body(&list_raw);
+            let advertised: Vec<String> = list_json["result"]["tools"]
+                .as_array()
+                .expect("tools array")
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect();
+            let expected: Vec<String> = clinician_mcp_tools_for_role(role)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(advertised, expected, "tools/list mismatch for {:?}", role);
+
+            // Direct tools/call probes (including unadvertised tools!) must enforce guards.
+            let probes = [
+                ("list_patients", json!({})),
+                ("get_patient_chart", json!({ "patient_id": MARIA_ID })),
+                (
+                    "evaluate_medication_order",
+                    json!({
+                        "patient_id": MARIA_ID,
+                        "medication_name": "Amoxicillin 500 MG",
+                        "rxnorm_code": "723",
+                        "dose_mg": 500.0,
+                        "daily_frequency": 3.0
+                    }),
+                ),
+                ("get_security_posture", json!({})),
+            ];
+
+            for (idx, (tool_name, args)) in probes.into_iter().enumerate() {
+                let (call_st, _, call_raw) = post_mcp(
+                    &app,
+                    Some(&tok),
+                    sid.as_deref(),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 10 + idx,
+                        "method": "tools/call",
+                        "params": { "name": tool_name, "arguments": args }
+                    }),
+                )
+                .await;
+                assert_eq!(call_st, StatusCode::OK);
+                let call_json = extract_jsonrpc_body(&call_raw);
+                if expected.iter().any(|t| t == tool_name) {
+                    assert!(
+                        call_json.get("result").is_some() && call_json.get("error").is_none(),
+                        "expected {:?} to succeed on {}, got: {}",
+                        role,
+                        tool_name,
+                        call_json
+                    );
+                } else {
+                    assert!(
+                        call_json.get("error").is_some() && call_json.get("result").is_none(),
+                        "expected {:?} to be DENIED on {}, got: {}",
+                        role,
+                        tool_name,
+                        call_json
+                    );
+                    assert!(
+                        call_raw.contains("insufficient_role_permission"),
+                        "denial must report insufficient_role_permission: {}",
+                        call_raw
+                    );
+                }
+            }
+        }
     }
 }

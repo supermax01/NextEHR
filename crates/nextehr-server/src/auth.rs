@@ -5,6 +5,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac};
 use nextehr_core::consent::ConsentGrant;
+use nextehr_core::ehr_v10::StaffRole;
 use nextehr_core::fhir::{ResourceCategory, SensitivityTag, sha256_hex};
 use nextehr_core::redacted::DataClass;
 use reqwest::Url;
@@ -23,6 +24,27 @@ pub struct ClinicianClaims {
     pub display_name: String,
     pub npi: String,
     pub role: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+fn default_staff_facility_id() -> String {
+    "fac-main".to_string()
+}
+
+/// v1.0.0 RBAC + multi-facility staff JWT claims (`aud == "nextehr-clinician"` for web session
+/// tokens; `aud == clinician_mcp_audience(public_base_url)` for dedicated `/mcp/clinician` tokens).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaffClaims {
+    pub iss: String,
+    pub aud: String,
+    pub sub: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub npi: String,
+    pub role: String,
+    #[serde(default = "default_staff_facility_id")]
+    pub facility_id: String,
     pub iat: i64,
     pub exp: i64,
 }
@@ -128,6 +150,130 @@ pub fn verify_clinician_token(
         return Err("invalid clinician role".to_string());
     }
     Ok(claims)
+}
+
+/// Lifetime (in hours) of dedicated `/mcp/clinician` audience-bound tokens (`P1-13`).
+pub const CLINICIAN_MCP_TOKEN_TTL_HOURS: i64 = 4;
+
+fn parse_staff_token_role(role: &str) -> Option<StaffRole> {
+    if let Some(r) = StaffRole::from_role_str(role) {
+        return Some(r);
+    }
+    match role {
+        "attending_physician" | "clinician" | "nurse_practitioner" | "np" | "pa" => {
+            Some(StaffRole::Physician)
+        }
+        _ => None,
+    }
+}
+
+/// Issues a signed HS256 staff session token (`aud: "nextehr-clinician"`).
+/// Physician tokens carry `role: "physician"`, so they also satisfy legacy [`verify_clinician_token`],
+/// whereas `NurseMa`, `FrontDesk`, and `Admin` tokens fail closed on legacy Physician-only guards.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_staff_token(
+    user_id: &str,
+    display_name: &str,
+    npi: &str,
+    role: StaffRole,
+    facility_id: &str,
+    signing_key: &[u8],
+    now: DateTime<Utc>,
+    ttl_hours: i64,
+) -> String {
+    let claims = StaffClaims {
+        iss: "nextehr".to_string(),
+        aud: "nextehr-clinician".to_string(),
+        sub: user_id.to_string(),
+        display_name: display_name.to_string(),
+        npi: npi.to_string(),
+        role: role.as_str().to_string(),
+        facility_id: facility_id.to_string(),
+        iat: now.timestamp(),
+        exp: (now + Duration::hours(ttl_hours)).timestamp(),
+    };
+    sign_jwt_hs256(&claims, signing_key)
+}
+
+/// Verifies a signed HS256 staff session token (`iss == "nextehr"`, `aud == "nextehr-clinician"`),
+/// rejecting patient tokens, `/mcp/clinician` tokens, expired tokens, and unknown roles.
+/// Legacy clinician role strings (`attending_physician`, `clinician`, `nurse_practitioner`, `np`, `pa`)
+/// map to [`StaffRole::Physician`].
+pub fn verify_staff_token(
+    token: &str,
+    signing_key: &[u8],
+    now: DateTime<Utc>,
+) -> Result<(StaffClaims, StaffRole), String> {
+    let claims: StaffClaims = verify_jwt_hs256(token, signing_key)?;
+    if claims.iss != "nextehr" || claims.aud != "nextehr-clinician" {
+        return Err("invalid staff token issuer or audience".to_string());
+    }
+    if now.timestamp() >= claims.exp {
+        return Err("staff token expired".to_string());
+    }
+    if claims.sub.trim().is_empty() {
+        return Err("invalid staff token subject".to_string());
+    }
+    let staff_role = parse_staff_token_role(&claims.role)
+        .ok_or_else(|| format!("invalid staff role '{}'", claims.role))?;
+    Ok((claims, staff_role))
+}
+
+/// Canonical RFC 8707 audience URI for `/mcp/clinician` (`P1-13`).
+pub fn clinician_mcp_audience(public_base_url: &str) -> String {
+    format!("{}/mcp/clinician", public_base_url.trim_end_matches('/'))
+}
+
+/// Issues a short-lived (4h) HS256 JWT bound strictly to the `/mcp/clinician` resource audience.
+pub fn issue_clinician_mcp_token(
+    claims: &StaffClaims,
+    audience: &str,
+    signing_key: &[u8],
+    now: DateTime<Utc>,
+) -> String {
+    let canonical_role = parse_staff_token_role(&claims.role)
+        .map(|r| r.as_str().to_string())
+        .unwrap_or_else(|| claims.role.clone());
+    let mcp_claims = StaffClaims {
+        iss: "nextehr".to_string(),
+        aud: audience.trim_end_matches('/').to_string(),
+        sub: claims.sub.clone(),
+        display_name: claims.display_name.clone(),
+        npi: claims.npi.clone(),
+        role: canonical_role,
+        facility_id: claims.facility_id.clone(),
+        iat: now.timestamp(),
+        exp: (now + Duration::hours(CLINICIAN_MCP_TOKEN_TTL_HOURS)).timestamp(),
+    };
+    sign_jwt_hs256(&mcp_claims, signing_key)
+}
+
+/// Verifies a dedicated `/mcp/clinician` JWT against `expected_aud` (`P1-13`).
+/// Rejects web session tokens (`aud == "nextehr-clinician"`), patient tokens, wrong-origin tokens,
+/// expired tokens, and unknown staff roles.
+pub fn verify_clinician_mcp_token(
+    token: &str,
+    signing_key: &[u8],
+    expected_aud: &str,
+    now: DateTime<Utc>,
+) -> Result<(StaffClaims, StaffRole), String> {
+    let expected = expected_aud.trim_end_matches('/');
+    if expected.is_empty() || expected == "nextehr-clinician" || expected == "nextehr-patient" {
+        return Err("invalid expected clinician MCP audience".to_string());
+    }
+    let claims: StaffClaims = verify_jwt_hs256(token, signing_key)?;
+    if claims.iss != "nextehr" || claims.aud != expected {
+        return Err("invalid clinician MCP token issuer or audience".to_string());
+    }
+    if now.timestamp() >= claims.exp {
+        return Err("clinician MCP token expired".to_string());
+    }
+    if claims.sub.trim().is_empty() {
+        return Err("invalid clinician MCP token subject".to_string());
+    }
+    let staff_role = parse_staff_token_role(&claims.role)
+        .ok_or_else(|| format!("invalid staff role '{}'", claims.role))?;
+    Ok((claims, staff_role))
 }
 
 /// Issues a signed HS256 JWT session token for an authenticated patient portal user.
@@ -656,4 +802,204 @@ fn url_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_verify_clinician_token_accepts_only_physician_staff_tokens() {
+        let key = b"test-jwt-signing-secret-00000001";
+        let now = Utc::now();
+
+        let phys_tok = issue_staff_token(
+            "clinician-demo-1",
+            "Dr. Elena Rostova, MD",
+            "1234567893",
+            StaffRole::Physician,
+            "fac-main",
+            key,
+            now,
+            12,
+        );
+        let clin_claims = verify_clinician_token(&phys_tok, key, now).unwrap();
+        assert_eq!(clin_claims.sub, "clinician-demo-1");
+        assert_eq!(clin_claims.role, "physician");
+
+        for non_physician in [StaffRole::NurseMa, StaffRole::FrontDesk, StaffRole::Admin] {
+            let tok = issue_staff_token(
+                "staff-1",
+                "Non-Physician Staff",
+                "",
+                non_physician,
+                "fac-main",
+                key,
+                now,
+                12,
+            );
+            assert!(
+                verify_clinician_token(&tok, key, now).is_err(),
+                "verify_clinician_token MUST stay frozen and reject {:?}",
+                non_physician
+            );
+        }
+    }
+
+    #[test]
+    fn verify_staff_token_handles_all_roles_legacy_aliases_and_rejections() {
+        let key = b"test-jwt-signing-secret-00000001";
+        let now = Utc::now();
+
+        for role in StaffRole::ALL {
+            let tok = issue_staff_token(
+                "user-1",
+                "Staff Member",
+                "1992701239",
+                role,
+                "fac-west",
+                key,
+                now,
+                8,
+            );
+            let (claims, parsed_role) = verify_staff_token(&tok, key, now).unwrap();
+            assert_eq!(parsed_role, role);
+            assert_eq!(claims.facility_id, "fac-west");
+            assert_eq!(claims.aud, "nextehr-clinician");
+            assert_eq!(claims.role, role.as_str());
+        }
+
+        // Legacy clinician tokens map to Physician and default omitted facility_id to fac-main.
+        for legacy_role in [
+            "attending_physician",
+            "clinician",
+            "physician",
+            "nurse_practitioner",
+            "np",
+            "pa",
+        ] {
+            let legacy_tok = issue_clinician_token(
+                "clinician-demo-1",
+                "Dr. Rostova",
+                "1234567890",
+                legacy_role,
+                key,
+                now,
+                12,
+            );
+            let (claims, role) = verify_staff_token(&legacy_tok, key, now).unwrap();
+            assert_eq!(role, StaffRole::Physician);
+            assert_eq!(claims.facility_id, "fac-main");
+        }
+
+        // Reject patient tokens, forged unknown roles, expired tokens, and wrong keys.
+        let pat_tok = issue_patient_token("patient-1", "Maria Garcia", key, now, 12);
+        assert!(verify_staff_token(&pat_tok, key, now).is_err());
+
+        let forged_patient_on_clinician_aud =
+            issue_clinician_token("patient-1", "Maria", "", "patient", key, now, 12);
+        assert!(verify_staff_token(&forged_patient_on_clinician_aud, key, now).is_err());
+
+        let forged_unknown_role =
+            issue_clinician_token("u1", "Unknown", "", "super_root", key, now, 12);
+        assert!(verify_staff_token(&forged_unknown_role, key, now).is_err());
+
+        let empty_sub = issue_staff_token(
+            "   ",
+            "Blank",
+            "",
+            StaffRole::Admin,
+            "fac-main",
+            key,
+            now,
+            4,
+        );
+        assert!(verify_staff_token(&empty_sub, key, now).is_err());
+
+        let valid_tok = issue_staff_token(
+            "admin-demo-1",
+            "Sam Patel",
+            "",
+            StaffRole::Admin,
+            "fac-main",
+            key,
+            now,
+            2,
+        );
+        assert!(verify_staff_token(&valid_tok, b"wrong-key", now).is_err());
+        assert!(verify_staff_token(&valid_tok, key, now + Duration::hours(2)).is_err());
+    }
+
+    #[test]
+    fn clinician_mcp_tokens_enforce_dedicated_audience_and_4h_ttl() {
+        let key = b"test-jwt-signing-secret-00000001";
+        let now = Utc::now();
+
+        assert_eq!(
+            clinician_mcp_audience("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080/mcp/clinician"
+        );
+        assert_eq!(
+            clinician_mcp_audience("https://ehr.example.org///"),
+            "https://ehr.example.org/mcp/clinician"
+        );
+
+        let aud = clinician_mcp_audience("http://127.0.0.1:8080/");
+        let web_tok = issue_staff_token(
+            "nurse-demo-1",
+            "Maya Lin, RN",
+            "",
+            StaffRole::NurseMa,
+            "fac-main",
+            key,
+            now,
+            12,
+        );
+        let (staff_claims, _) = verify_staff_token(&web_tok, key, now).unwrap();
+
+        // Web session token (aud == "nextehr-clinician") MUST fail verify_clinician_mcp_token!
+        assert!(verify_clinician_mcp_token(&web_tok, key, &aud, now).is_err());
+
+        // Legacy clinician token MUST fail verify_clinician_mcp_token!
+        let legacy_tok = issue_clinician_token(
+            "clinician-demo-1",
+            "Dr. Rostova",
+            "1234567890",
+            "attending_physician",
+            key,
+            now,
+            12,
+        );
+        assert!(verify_clinician_mcp_token(&legacy_tok, key, &aud, now).is_err());
+
+        // Patient token MUST fail verify_clinician_mcp_token!
+        let pat_tok = issue_patient_token("patient-1", "Maria", key, now, 12);
+        assert!(verify_clinician_mcp_token(&pat_tok, key, &aud, now).is_err());
+
+        // Dedicated MCP token succeeds on exact audience, has 4h TTL, and cannot be used as web token.
+        let mcp_tok = issue_clinician_mcp_token(&staff_claims, &aud, key, now);
+        let (mcp_claims, mcp_role) = verify_clinician_mcp_token(&mcp_tok, key, &aud, now).unwrap();
+        assert_eq!(mcp_role, StaffRole::NurseMa);
+        assert_eq!(mcp_claims.aud, "http://127.0.0.1:8080/mcp/clinician");
+        assert_eq!(mcp_claims.exp - mcp_claims.iat, 4 * 3600);
+        assert_eq!(mcp_claims.facility_id, "fac-main");
+
+        // Reject replay against web session verifier or another server's MCP audience.
+        assert!(verify_staff_token(&mcp_tok, key, now).is_err());
+        assert!(verify_clinician_token(&mcp_tok, key, now).is_err());
+        assert!(
+            verify_clinician_mcp_token(
+                &mcp_tok,
+                key,
+                "https://other.example.org/mcp/clinician",
+                now
+            )
+            .is_err()
+        );
+        // Expires at +4h.
+        assert!(verify_clinician_mcp_token(&mcp_tok, key, &aud, now + Duration::hours(4)).is_err());
+        // Misconfigured expected_aud fails closed.
+        assert!(verify_clinician_mcp_token(&mcp_tok, key, "nextehr-clinician", now).is_err());
+        assert!(verify_clinician_mcp_token(&mcp_tok, key, "", now).is_err());
+    }
 }

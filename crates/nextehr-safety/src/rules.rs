@@ -12,7 +12,7 @@ use nextehr_core::lexicon::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const POLICY_ENGINE_VERSION: &str = "nextehr-safety-v0.9.0";
+pub const POLICY_ENGINE_VERSION: &str = concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"));
 
 /// 4-valued (+ Info) clinical safety lattice.
 /// Missing or uncoded critical clinical data returns `Indeterminate` (never silently `Pass`).
@@ -2583,6 +2583,9 @@ mod tests {
             pgx_markers: Vec::new(),
             immunizations: Vec::new(),
             service_requests: Vec::new(),
+            demographics: None,
+            smoking_status: None,
+            family_history: Vec::new(),
         }
     }
 
@@ -2633,7 +2636,7 @@ mod tests {
 
     #[test]
     fn policy_engine_version_is_v0_9_0() {
-        assert_eq!(POLICY_ENGINE_VERSION, "nextehr-safety-v0.9.0");
+        assert_eq!(POLICY_ENGINE_VERSION, "nextehr-safety-v1.0.0");
         assert_eq!(
             POLICY_ENGINE_VERSION,
             concat!("nextehr-safety-v", env!("CARGO_PKG_VERSION"))

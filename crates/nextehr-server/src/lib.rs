@@ -6,6 +6,7 @@ pub mod fhir_http;
 pub mod fixtures;
 pub mod llm;
 pub mod mcp;
+pub mod pg_store;
 pub mod pilot;
 pub mod rails;
 pub mod smart_backend;

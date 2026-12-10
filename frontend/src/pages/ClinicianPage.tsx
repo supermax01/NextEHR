@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { ApiError, api } from "../api";
 import {
   CitedText,
@@ -37,6 +37,16 @@ import {
   MedicationReconciliationPanel,
   OrderSetsAndOrdersView,
 } from "../components/ClinicalSuiteV09";
+import {
+  ChartHistoryAndAmendmentsPanel,
+  ClinicScheduleView,
+  CohortRegistryView,
+  DemographicsAndCoveragePanel,
+  ExternalResultsEntryPanel,
+  PatientRegistrationModal,
+  SuperbillAndX12View,
+  type V10ActorContext,
+} from "../components/ClinicalSuiteV10";
 import { SafetySimulator } from "../components/SafetySimulator";
 import {
   AmbientExtraction,
@@ -51,6 +61,7 @@ import {
   CompiledMedication,
   CreateServiceRequestsRequest,
   DemoAccountsInfo,
+  FacilityRecord,
   HandoffSummaryResponse,
   Hti1DsiAttributesResponse,
   InBasketActionRequest,
@@ -60,10 +71,12 @@ import {
   OrganLens,
   PatientListEntry,
   PendedDraftOrderKind,
+  Permission,
   RecordImmunizationRequest,
   RejectProposalResponse,
   RemoteFhirStatus,
   SafetyReport,
+  StaffRole,
   UpdateMedicationStatusRequest,
   WorklistResponse,
 } from "../types";
@@ -71,11 +84,13 @@ import {
   Activity,
   ArrowUp,
   AudioLines,
+  Calendar,
   ChartLine,
   Check,
   ClipboardCheck,
   ClipboardList,
   Copy,
+  Database,
   FileText,
   Inbox,
   KeyRound,
@@ -86,30 +101,37 @@ import {
   Mic,
   Pill,
   Plus,
+  Receipt,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  UserPlus,
   Users,
   X,
 } from "lucide-react";
 import "../styles/workspace.css";
 
 type CanvasView =
+  | "schedule"
   | "worklist"
   | "inbasket"
+  | "cohort"
   | "overview"
   | "trends"
   | "medications"
   | "notes"
   | "orders_cpoe"
   | "care_gaps"
+  | "billing"
   | "simulator"
   | "assistant";
 type PaneTab = "assistant" | "evidence" | "orders";
 type OrdersFilter = "pending" | "history";
-type TrendsMode = "charts" | "flowsheet";
-type NotesSubTab = "visits" | "coding";
+type OverviewSubTab = "clinical" | "demographics";
+type TrendsMode = "charts" | "flowsheet" | "external_result";
+type NotesSubTab = "visits" | "history" | "coding";
 type OrdersSubTab = "smartsets" | "simulator";
 type CareGapsSubTab = "gaps" | "scores";
 
@@ -117,6 +139,12 @@ const VIEW_META: Record<
   CanvasView,
   { label: string; eyebrow: string; title: string; Icon: typeof LayoutDashboard }
 > = {
+  schedule: {
+    label: "Schedule",
+    eyebrow: "Multi-facility clinic schedule",
+    title: "Appointments & visit check-in",
+    Icon: Calendar,
+  },
   worklist: {
     label: "Worklist",
     eyebrow: "Clinic worklist",
@@ -129,15 +157,21 @@ const VIEW_META: Record<
     title: "Results, renewals & patient messages",
     Icon: Inbox,
   },
+  cohort: {
+    label: "Registry & Cohort",
+    eyebrow: "General-sensitivity population registry",
+    title: "Cohort search & disclosure audit",
+    Icon: Database,
+  },
   overview: {
     label: "Overview",
-    eyebrow: "Clinical overview",
+    eyebrow: "Clinical overview & USCDI intake",
     title: "At a glance",
     Icon: LayoutDashboard,
   },
   trends: {
     label: "Labs & trends",
-    eyebrow: "Labs & trends",
+    eyebrow: "Labs, vitals & external results",
     title: "Longitudinal labs & vitals",
     Icon: ChartLine,
   },
@@ -149,8 +183,8 @@ const VIEW_META: Record<
   },
   notes: {
     label: "Notes & visits",
-    eyebrow: "Encounters, E/M MDM & Prior Auth",
-    title: "Visits, notes & documentation readiness",
+    eyebrow: "Encounters, amendments & E/M MDM",
+    title: "Visits, notes & chart amendments",
     Icon: FileText,
   },
   orders_cpoe: {
@@ -164,6 +198,12 @@ const VIEW_META: Record<
     eyebrow: "Care gaps, clinical calculators & vaccines",
     title: "Care gaps, risk calculators & vaccines",
     Icon: ListChecks,
+  },
+  billing: {
+    label: "Billing / X12",
+    eyebrow: "Encounter superbill & ANSI X12 837P",
+    title: "Fee sheet & 005010X222A1 EDI preview",
+    Icon: Receipt,
   },
   simulator: {
     label: "Safety simulator",
@@ -180,26 +220,229 @@ const VIEW_META: Record<
 };
 
 const VIEW_CHORD_HINTS: Partial<Record<CanvasView, string>> = {
+  schedule: "G then A",
   worklist: "G then W",
   inbasket: "G then I",
+  cohort: "G then R",
   overview: "G then O",
   trends: "G then T",
   medications: "G then M",
   notes: "G then N",
   orders_cpoe: "G then S",
   care_gaps: "G then C",
+  billing: "G then B",
 };
 
 const CHORD_KEY_TO_VIEW: Record<string, CanvasView | undefined> = {
+  a: "schedule",
   w: "worklist",
   i: "inbasket",
+  r: "cohort",
   o: "overview",
   t: "trends",
   m: "medications",
   n: "notes",
   s: "orders_cpoe",
   c: "care_gaps",
+  b: "billing",
 };
+
+const ROLE_PERMISSIONS: Record<StaffRole, Permission[]> = {
+  physician: [
+    "view_demographics",
+    "edit_demographics",
+    "manage_appointments",
+    "view_clinical_chart",
+    "sign_encounter_note",
+    "place_orders",
+    "prescribe_meds",
+    "enter_external_results",
+    "amend_chart",
+    "manage_billing",
+    "run_cohort_query",
+    "manage_consent",
+  ],
+  nurse_ma: [
+    "view_demographics",
+    "edit_demographics",
+    "manage_appointments",
+    "view_clinical_chart",
+    "place_orders",
+    "enter_external_results",
+  ],
+  front_desk: [
+    "view_demographics",
+    "edit_demographics",
+    "manage_appointments",
+    "manage_consent",
+  ],
+  admin: [
+    "view_demographics",
+    "manage_admin",
+    "shred_vault",
+    "manage_consent",
+  ],
+};
+
+const ROLE_LABELS: Record<StaffRole, string> = {
+  physician: "Physician",
+  nurse_ma: "Nurse / MA",
+  front_desk: "Front Desk",
+  admin: "Admin",
+};
+
+const DEMO_STAFF_PRESETS: {
+  id: string;
+  pillLabel: string;
+  displayName: string;
+  role: StaffRole;
+  defaultFacility: string;
+  facilities: string[];
+  loginPin: string;
+  stepUpHint: string;
+}[] = [
+  {
+    id: "clinician-demo-1",
+    pillLabel: "Dr. Elena Rostova (Physician)",
+    displayName: "Dr. Elena Rostova, MD",
+    role: "physician",
+    defaultFacility: "fac-main",
+    facilities: ["fac-main", "fac-west"],
+    loginPin: "4829",
+    stepUpHint: "Step-up 7391",
+  },
+  {
+    id: "nurse-demo-1",
+    pillLabel: "Maya Lin, RN (Nurse/MA)",
+    displayName: "Maya Lin, RN",
+    role: "nurse_ma",
+    defaultFacility: "fac-main",
+    facilities: ["fac-main"],
+    loginPin: "4829",
+    stepUpHint: "Step-up 6284",
+  },
+  {
+    id: "frontdesk-demo-1",
+    pillLabel: "Jordan Diaz (Front Desk)",
+    displayName: "Jordan Diaz",
+    role: "front_desk",
+    defaultFacility: "fac-main",
+    facilities: ["fac-main"],
+    loginPin: "4829",
+    stepUpHint: "Step-up 5173",
+  },
+  {
+    id: "admin-demo-1",
+    pillLabel: "Sam Patel, MHA (Admin)",
+    displayName: "Sam Patel, MHA",
+    role: "admin",
+    defaultFacility: "fac-main",
+    facilities: ["fac-main", "fac-west"],
+    loginPin: "4829",
+    stepUpHint: "Step-up 8492",
+  },
+];
+
+const SESSION_STAFF_KEYS = [
+  "nextehr_clinician_id",
+  "nextehr_clinician_name",
+  "nextehr_clinician_role",
+  "nextehr_clinician_facility_id",
+  "nextehr_clinician_permitted_facilities",
+];
+
+function normalizeStaffRole(raw?: string | null): StaffRole {
+  switch (raw) {
+    case "nurse_ma":
+      return "nurse_ma";
+    case "front_desk":
+      return "front_desk";
+    case "admin":
+      return "admin";
+    case "physician":
+    case "attending_physician":
+    case "clinician":
+    case "nurse_practitioner":
+    case "np":
+    case "pa":
+    default:
+      return "physician";
+  }
+}
+
+function decodeStaffJwtClaims(tok?: string): {
+  sub?: string;
+  displayName?: string;
+  role: StaffRole;
+  facilityId: string;
+} {
+  const storedRole = normalizeStaffRole(sessionStorage.getItem("nextehr_clinician_role"));
+  const storedFac = sessionStorage.getItem("nextehr_clinician_facility_id") ?? "fac-main";
+  if (!tok) {
+    return { role: storedRole, facilityId: storedFac };
+  }
+  try {
+    const part = tok.split(".")[1];
+    if (!part) throw new Error("malformed");
+    const payload = JSON.parse(atob(part.replace(/-/g, "+").replace(/_/g, "/"))) as {
+      sub?: string;
+      display_name?: string;
+      role?: string;
+      facility_id?: string;
+    };
+    return {
+      sub: payload.sub,
+      displayName: payload.display_name,
+      role: normalizeStaffRole(payload.role ?? sessionStorage.getItem("nextehr_clinician_role")),
+      facilityId:
+        sessionStorage.getItem("nextehr_clinician_facility_id") ??
+        payload.facility_id ??
+        "fac-main",
+    };
+  } catch {
+    return { role: storedRole, facilityId: storedFac };
+  }
+}
+
+function readStoredPermittedFacilities(): string[] | null {
+  const raw = sessionStorage.getItem("nextehr_clinician_permitted_facilities");
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
+      return parsed;
+    }
+  } catch {
+    // ignore malformed storage
+  }
+  return null;
+}
+
+function defaultViewForRole(role: StaffRole): CanvasView {
+  return ROLE_PERMISSIONS[role].includes("view_clinical_chart") ? "overview" : "schedule";
+}
+
+function requiredPermissionForView(v: CanvasView): Permission | null {
+  switch (v) {
+    case "schedule":
+      return "view_demographics";
+    case "cohort":
+      return "run_cohort_query";
+    case "billing":
+      return "manage_billing";
+    case "worklist":
+    case "inbasket":
+    case "overview":
+    case "trends":
+    case "medications":
+    case "notes":
+    case "orders_cpoe":
+    case "care_gaps":
+    case "simulator":
+    case "assistant":
+      return "view_clinical_chart";
+  }
+}
 
 const QUICK_COMMANDS = [
   "Show renal function, creatinine, and eGFR",
@@ -265,14 +508,30 @@ export function ClinicianPage() {
   const [redeemErr, setRedeemErr] = useState<string | null>(null);
 
   const [clinicianJwt, setClinicianJwt] = useState<string | undefined>(() =>
-    readStoredJwt("nextehr_clinician_jwt", ["nextehr_clinician_id", "nextehr_clinician_name"])
+    readStoredJwt("nextehr_clinician_jwt", SESSION_STAFF_KEYS)
   );
+  const initialClaims = useMemo(() => decodeStaffJwtClaims(clinicianJwt), []);
   // True once the stored/issued JWT has been accepted by the single auth probe (listPatients) or a fresh login.
   const [sessionVerified, setSessionVerified] = useState(false);
   const [loginId, setLoginId] = useState(
-    () => sessionStorage.getItem("nextehr_clinician_id") ?? "clinician-demo-1"
+    () => initialClaims.sub ?? sessionStorage.getItem("nextehr_clinician_id") ?? "clinician-demo-1"
   );
-  const [loginName, setLoginName] = useState("Dr. Elena Rostova, MD");
+  const [loginName, setLoginName] = useState(
+    () =>
+      initialClaims.displayName ??
+      sessionStorage.getItem("nextehr_clinician_name") ??
+      "Dr. Elena Rostova, MD"
+  );
+  const [actorRole, setActorRole] = useState<StaffRole>(() => initialClaims.role);
+  const [activeFacilityId, setActiveFacilityId] = useState<string>(
+    () => initialClaims.facilityId
+  );
+  const [explicitPermissions, setExplicitPermissions] = useState<Permission[] | null>(null);
+  const [permittedFacilityIds, setPermittedFacilityIds] = useState<string[] | null>(() =>
+    readStoredPermittedFacilities()
+  );
+  const [facilities, setFacilities] = useState<FacilityRecord[]>([]);
+  const [showRegistrationModal, setShowRegistrationModal] = useState(false);
   const [loginPasscode, setLoginPasscode] = useState("");
   const [loginErr, setLoginErr] = useState<string | null>(null);
   const [demoInfo, setDemoInfo] = useState<DemoAccountsInfo | null>(null);
@@ -331,17 +590,23 @@ export function ClinicianPage() {
   const [confirmedReadBacks, setConfirmedReadBacks] = useState<Record<number, boolean>>({});
   const [labBanner, setLabBanner] = useState<string | null>(null);
   const [showDevDrawer, setShowDevDrawer] = useState(false);
+  const [mcpToken, setMcpToken] = useState<string | null>(null);
+  const [mcpIssuing, setMcpIssuing] = useState(false);
+  const [mcpErr, setMcpErr] = useState<string | null>(null);
   const [mcpCopied, setMcpCopied] = useState(false);
 
   // Workspace layout state
-  const [view, setView] = useState<CanvasView>("overview");
+  const [view, setView] = useState<CanvasView>(() =>
+    shareId ? "overview" : defaultViewForRole(initialClaims.role)
+  );
   const [paneTab, setPaneTab] = useState<PaneTab>("assistant");
   const [organLens, setOrganLens] = useState<OrganLens>("all");
+  const [overviewSubTab, setOverviewSubTab] = useState<OverviewSubTab>("clinical");
   const [notesSubTab, setNotesSubTab] = useState<NotesSubTab>("visits");
   const [ordersSubTab, setOrdersSubTab] = useState<OrdersSubTab>("smartsets");
   const [careGapsSubTab, setCareGapsSubTab] = useState<CareGapsSubTab>("gaps");
 
-  // v0.9.0 In Basket, SmartSets, Medication Lifecycle, Clinical Scores, Coding, Handoff/AVS & HTI-1 DSI
+  // In Basket, SmartSets, Medication Lifecycle, Clinical Scores, Coding, Handoff/AVS & HTI-1 DSI
   const [inBasket, setInBasket] = useState<InBasketListResponse | null>(null);
   const [inBasketLoading, setInBasketLoading] = useState(false);
   const [inBasketErr, setInBasketErr] = useState<string | null>(null);
@@ -387,6 +652,72 @@ export function ClinicianPage() {
   const readOnlyMode = isShare || replayMode;
   const isAuthedWorkspace = isShare ? Boolean(activeShareSession) : Boolean(clinicianJwt);
 
+  const actorPermissions: Permission[] = useMemo(
+    () => explicitPermissions ?? ROLE_PERMISSIONS[actorRole],
+    [explicitPermissions, actorRole]
+  );
+
+  const hasPerm = (perm: Permission): boolean => actorPermissions.includes(perm);
+  const canViewClinicalChart = isShare || actorPermissions.includes("view_clinical_chart");
+
+  const actor: V10ActorContext | undefined = useMemo(() => {
+    if (!clinicianJwt) return undefined;
+    return {
+      clinicianJwt,
+      actorId: loginId,
+      displayName: clinicianName,
+      role: actorRole,
+      facilityId: activeFacilityId,
+      permissions: actorPermissions,
+    };
+  }, [clinicianJwt, loginId, clinicianName, actorRole, activeFacilityId, actorPermissions]);
+
+  const effectivePermittedFacilityIds: string[] | null = useMemo(() => {
+    if (permittedFacilityIds && permittedFacilityIds.length > 0) {
+      return permittedFacilityIds;
+    }
+    const demoPreset =
+      demoInfo?.staff_presets?.find((p) => (p.clinician_id || p.user_id) === loginId) ??
+      demoInfo?.clinicians?.find((c) => c.clinician_id === loginId);
+    if (demoPreset?.facilities && demoPreset.facilities.length > 0) {
+      return demoPreset.facilities;
+    }
+    const hardcodedPreset = DEMO_STAFF_PRESETS.find((p) => p.id === loginId);
+    if (hardcodedPreset && (loginId === "nurse-demo-1" || loginId === "frontdesk-demo-1")) {
+      return hardcodedPreset.facilities;
+    }
+    return null;
+  }, [permittedFacilityIds, demoInfo, loginId]);
+
+  const permittedFacilities: FacilityRecord[] = useMemo(() => {
+    const filtered = effectivePermittedFacilityIds
+      ? facilities.filter((f) => effectivePermittedFacilityIds.includes(f.facility_id))
+      : facilities;
+    if (filtered.some((f) => f.facility_id === activeFacilityId)) {
+      return filtered;
+    }
+    const fallbackRecord: FacilityRecord =
+      facilities.find((f) => f.facility_id === activeFacilityId) ?? {
+        facility_id: activeFacilityId,
+        name:
+          activeFacilityId === "fac-west"
+            ? "NextEHR Westside Cardiology & Nephrology"
+            : activeFacilityId === "fac-main"
+              ? "NextEHR Main Outpatient Clinic"
+              : activeFacilityId,
+        npi: activeFacilityId === "fac-west" ? "1245319599" : "1992701239",
+        pos_code: "11",
+        address_line: "",
+        city: "Boston",
+        state: "MA",
+        postal_code: activeFacilityId === "fac-west" ? "02115-5678" : "02215-1234",
+        phone: "",
+        active: true,
+        created_at: "",
+      };
+    return [fallbackRecord, ...filtered];
+  }, [facilities, effectivePermittedFacilityIds, activeFacilityId]);
+
   // Latest assistant turn drives materialized cards & Evidence citations per §5.2
   const latestTurn = thread.length > 0 ? thread[thread.length - 1] : null;
   const workspace = latestTurn?.workspace ?? null;
@@ -394,7 +725,7 @@ export function ClinicianPage() {
   const visibleCards: CardRef[] = workspace?.cards ?? [];
 
   const clinicViewIds: CanvasView[] = useMemo(
-    () => (isShare ? [] : ["worklist", "inbasket"]),
+    () => (isShare ? [] : ["schedule", "worklist", "inbasket", "cohort"]),
     [isShare]
   );
 
@@ -406,6 +737,7 @@ export function ClinicianPage() {
       "notes",
       "orders_cpoe",
       "care_gaps",
+      ...(!isShare ? (["billing"] as CanvasView[]) : []),
       ...(!isShare && visibleCards.length > 0 ? (["assistant"] as CanvasView[]) : []),
     ],
     [isShare, visibleCards.length]
@@ -456,17 +788,32 @@ export function ClinicianPage() {
   }, [clinicianJwt]);
 
   useEffect(() => {
-    if (shareId || !clinicianJwt || !sessionVerified) {
+    if (shareId || !clinicianJwt || !sessionVerified || !actorPermissions.includes("place_orders")) {
       setRemoteStatus(null);
       return;
     }
     const controller = new AbortController();
     api
-      .remoteFhirStatus(clinicianJwt, controller.signal)
+      .remoteFhirStatus(clinicianJwt, controller.signal, activeFacilityId)
       .then(setRemoteStatus)
       .catch(() => null);
     return () => controller.abort();
-  }, [shareId, clinicianJwt, sessionVerified]);
+  }, [shareId, clinicianJwt, sessionVerified, actorPermissions, activeFacilityId]);
+
+  useEffect(() => {
+    if (shareId || !clinicianJwt || !sessionVerified) {
+      setFacilities([]);
+      return;
+    }
+    const controller = new AbortController();
+    api
+      .getFacilities(clinicianJwt, activeFacilityId, controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setFacilities(list);
+      })
+      .catch(() => null);
+    return () => controller.abort();
+  }, [shareId, clinicianJwt, sessionVerified, activeFacilityId]);
 
   // Composer auto-grow
   useEffect(() => {
@@ -537,6 +884,10 @@ export function ClinicianPage() {
     setAmbientResult(null);
     setShowAmbient(false);
     setShowDevDrawer(false);
+    setShowRegistrationModal(false);
+    setMcpToken(null);
+    setMcpIssuing(false);
+    setMcpErr(null);
     setMcpCopied(false);
     setProvenanceJson(null);
     setProvenanceTitle("");
@@ -547,7 +898,8 @@ export function ClinicianPage() {
     setActiveAsOf(undefined);
     setAsOfInput("");
     setAsOfOpen(false);
-    setView("overview");
+    setView(shareId ? "overview" : defaultViewForRole(actorRole));
+    setOverviewSubTab("clinical");
     setNotesSubTab("visits");
     setOrdersSubTab("smartsets");
     setCareGapsSubTab("gaps");
@@ -558,9 +910,13 @@ export function ClinicianPage() {
   // Single auth probe for a stored JWT: everything else waits for sessionVerified.
   useEffect(() => {
     if (shareId || !clinicianJwt) return;
+    const claims = decodeStaffJwtClaims(clinicianJwt);
+    setActorRole(claims.role);
+    if (claims.sub) setLoginId(claims.sub);
+    if (claims.displayName) setClinicianName(claims.displayName);
     const controller = new AbortController();
     api
-      .listPatients(clinicianJwt, controller.signal)
+      .listPatients(clinicianJwt, controller.signal, activeFacilityId)
       .then((list) => {
         if (controller.signal.aborted) return;
         setPatients(list);
@@ -576,18 +932,21 @@ export function ClinicianPage() {
         }
       });
     return () => controller.abort();
-  }, [shareId, clinicianJwt]);
+  }, [shareId, clinicianJwt, activeFacilityId]);
 
-  function refreshWorklist(jwtOverride?: string) {
+  function refreshWorklist(jwtOverride?: string, facilityOverride?: string) {
     const tok = jwtOverride ?? clinicianJwt;
-    if (shareId || !tok || !sessionVerified) return;
+    const fac = facilityOverride ?? activeFacilityId;
+    if (shareId || !tok || !sessionVerified || !actorPermissions.includes("view_clinical_chart")) {
+      return;
+    }
     worklistAbortRef.current?.abort();
     const controller = new AbortController();
     worklistAbortRef.current = controller;
     setWorklistLoading(true);
     setWorklistErr(null);
     api
-      .getWorklist(tok, controller.signal)
+      .getWorklist(tok, controller.signal, fac)
       .then((res) => {
         if (controller.signal.aborted) return;
         setWorklist(res);
@@ -607,25 +966,36 @@ export function ClinicianPage() {
       });
   }
 
-  // Load worklist whenever worklist view is active (clinician only)
+  // Load worklist whenever worklist view is active (clinical staff only)
   useEffect(() => {
-    if (shareId || !clinicianJwt || !sessionVerified || view !== "worklist") return;
-    refreshWorklist(clinicianJwt);
+    if (
+      shareId ||
+      !clinicianJwt ||
+      !sessionVerified ||
+      view !== "worklist" ||
+      !actorPermissions.includes("view_clinical_chart")
+    ) {
+      return;
+    }
+    refreshWorklist(clinicianJwt, activeFacilityId);
     return () => {
       worklistAbortRef.current?.abort();
     };
-  }, [shareId, clinicianJwt, sessionVerified, view]);
+  }, [shareId, clinicianJwt, sessionVerified, view, actorPermissions, activeFacilityId]);
 
-  function refreshInBasket(jwtOverride?: string) {
+  function refreshInBasket(jwtOverride?: string, facilityOverride?: string) {
     const tok = jwtOverride ?? clinicianJwt;
-    if (shareId || !tok || !sessionVerified) return;
+    const fac = facilityOverride ?? activeFacilityId;
+    if (shareId || !tok || !sessionVerified || !actorPermissions.includes("view_clinical_chart")) {
+      return;
+    }
     inBasketAbortRef.current?.abort();
     const controller = new AbortController();
     inBasketAbortRef.current = controller;
     setInBasketLoading(true);
     setInBasketErr(null);
     api
-      .listInBasket(tok, undefined, controller.signal)
+      .listInBasket(tok, { facilityId: fac }, controller.signal, fac)
       .then((res) => {
         if (controller.signal.aborted) return;
         setInBasket(res);
@@ -647,21 +1017,37 @@ export function ClinicianPage() {
 
   // Populate In Basket unread badge on session verification & refresh when opening In Basket view
   useEffect(() => {
-    if (shareId || !clinicianJwt || !sessionVerified) return;
-    refreshInBasket(clinicianJwt);
+    if (
+      shareId ||
+      !clinicianJwt ||
+      !sessionVerified ||
+      !actorPermissions.includes("view_clinical_chart")
+    ) {
+      setInBasket(null);
+      return;
+    }
+    refreshInBasket(clinicianJwt, activeFacilityId);
     return () => {
       inBasketAbortRef.current?.abort();
     };
-  }, [shareId, clinicianJwt, sessionVerified]);
+  }, [shareId, clinicianJwt, sessionVerified, actorPermissions, activeFacilityId]);
 
   useEffect(() => {
-    if (shareId || !clinicianJwt || !sessionVerified || view !== "inbasket") return;
-    refreshInBasket(clinicianJwt);
+    if (
+      shareId ||
+      !clinicianJwt ||
+      !sessionVerified ||
+      view !== "inbasket" ||
+      !actorPermissions.includes("view_clinical_chart")
+    ) {
+      return;
+    }
+    refreshInBasket(clinicianJwt, activeFacilityId);
   }, [view]);
 
-  // Load governed SmartSets catalog once clinician session is verified
+  // Load governed SmartSets catalog once clinician session is verified (PlaceOrders roles only)
   useEffect(() => {
-    if (shareId || !clinicianJwt || !sessionVerified) {
+    if (shareId || !clinicianJwt || !sessionVerified || !actorPermissions.includes("place_orders")) {
       setOrderSets([]);
       setOrderSetsLoading(false);
       return;
@@ -669,7 +1055,7 @@ export function ClinicianPage() {
     const controller = new AbortController();
     setOrderSetsLoading(true);
     api
-      .getOrderSets(clinicianJwt, controller.signal)
+      .getOrderSets(clinicianJwt, controller.signal, activeFacilityId)
       .then((sets) => {
         if (controller.signal.aborted) return;
         setOrderSets(sets);
@@ -686,14 +1072,18 @@ export function ClinicianPage() {
         }
       });
     return () => controller.abort();
-  }, [shareId, clinicianJwt, sessionVerified]);
+  }, [shareId, clinicianJwt, sessionVerified, actorPermissions, activeFacilityId]);
 
-  // Load clinical scores & immunization advisories when Calculators & vaccines sub-tab is active (works in Clinician, Replay & Share)
+  // Load clinical scores & immunization advisories when Calculators & vaccines sub-tab is active
   useEffect(() => {
     if (view !== "care_gaps" || careGapsSubTab !== "scores") return;
     if (shareId) {
       if (!activeShareSession) return;
-    } else if (!clinicianJwt || !sessionVerified) {
+    } else if (
+      !clinicianJwt ||
+      !sessionVerified ||
+      !actorPermissions.includes("view_clinical_chart")
+    ) {
       return;
     }
     const controller = new AbortController();
@@ -705,7 +1095,8 @@ export function ClinicianPage() {
         activeShareSession,
         activeAsOf,
         shareId ? undefined : clinicianJwt,
-        controller.signal
+        controller.signal,
+        shareId ? undefined : activeFacilityId
       )
       .then((res) => {
         if (controller.signal.aborted) return;
@@ -735,19 +1126,27 @@ export function ClinicianPage() {
     activeAsOf,
     clinicianJwt,
     sessionVerified,
+    actorPermissions,
+    activeFacilityId,
     chart?.safety_readset_sha256,
     chart?.immunizations?.length,
   ]);
 
-  // Load E/M MDM coding & Prior Auth preview when E/M MDM & Prior Auth sub-tab is active (Clinician JWT only — never Share)
+  // Load E/M MDM coding & Prior Auth preview when E/M MDM & Prior Auth sub-tab is active (Physician only)
   useEffect(() => {
     if (shareId || !clinicianJwt || !sessionVerified) return;
+    if (
+      !actorPermissions.includes("manage_billing") &&
+      !actorPermissions.includes("sign_encounter_note")
+    ) {
+      return;
+    }
     if (view !== "notes" || notesSubTab !== "coding") return;
     const controller = new AbortController();
     setCodingLoading(true);
     setCodingErr(null);
     api
-      .getCodingPreview(patientId, clinicianJwt, controller.signal)
+      .getCodingPreview(patientId, clinicianJwt, controller.signal, activeFacilityId)
       .then((res) => {
         if (controller.signal.aborted) return;
         setCodingPreview(res);
@@ -773,6 +1172,8 @@ export function ClinicianPage() {
     shareId,
     clinicianJwt,
     sessionVerified,
+    actorPermissions,
+    activeFacilityId,
     chart?.safety_readset_sha256,
     proposals.length,
   ]);
@@ -782,7 +1183,11 @@ export function ClinicianPage() {
     if (!showHandoffDrawer) return;
     if (shareId) {
       if (!activeShareSession) return;
-    } else if (!clinicianJwt || !sessionVerified) {
+    } else if (
+      !clinicianJwt ||
+      !sessionVerified ||
+      !actorPermissions.includes("view_clinical_chart")
+    ) {
       return;
     }
     const controller = new AbortController();
@@ -793,7 +1198,8 @@ export function ClinicianPage() {
         patientId,
         activeShareSession,
         shareId ? undefined : clinicianJwt,
-        controller.signal
+        controller.signal,
+        shareId ? undefined : activeFacilityId
       )
       .then((res) => {
         if (controller.signal.aborted) return;
@@ -821,17 +1227,25 @@ export function ClinicianPage() {
     activeShareSession,
     clinicianJwt,
     sessionVerified,
+    actorPermissions,
+    activeFacilityId,
     chart?.safety_readset_sha256,
   ]);
 
-  // Load ONC HTI-1 §170.315(b)(11) DSI Source Attributes when Hti1DsiDrawer opens (Clinician JWT only)
+  // Load ONC HTI-1 §170.315(b)(11) DSI Source Attributes when Hti1DsiDrawer opens
   useEffect(() => {
     if (shareId || !showDsiDrawer || !clinicianJwt || !sessionVerified) return;
+    if (
+      !actorPermissions.includes("manage_admin") &&
+      !actorPermissions.includes("view_clinical_chart")
+    ) {
+      return;
+    }
     const controller = new AbortController();
     setDsiLoading(true);
     setDsiErr(null);
     api
-      .getDsiAttributes(clinicianJwt, controller.signal)
+      .getDsiAttributes(clinicianJwt, controller.signal, activeFacilityId)
       .then((res) => {
         if (controller.signal.aborted) return;
         setDsiAttributes(res);
@@ -850,22 +1264,23 @@ export function ClinicianPage() {
         }
       });
     return () => controller.abort();
-  }, [showDsiDrawer, shareId, clinicianJwt, sessionVerified]);
+  }, [showDsiDrawer, shareId, clinicianJwt, sessionVerified, actorPermissions, activeFacilityId]);
 
   async function loadChart(
     pid: string,
     sessionTok?: string,
     asOf?: string,
     jwt?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    facId?: string
   ) {
     setChartErr(null);
     setCareGapsErr(null);
     setCareGapsLoading(true);
 
-    const chartPromise = api.getChart(pid, sessionTok, asOf, jwt, signal);
+    const chartPromise = api.getChart(pid, sessionTok, asOf, jwt, signal, facId);
     const gapsPromise = api
-      .getCareGaps(pid, sessionTok, asOf, jwt, signal)
+      .getCareGaps(pid, sessionTok, asOf, jwt, signal, facId)
       .then((res) => ({ ok: true as const, res }))
       .catch((err: unknown) => ({ ok: false as const, err }));
 
@@ -893,7 +1308,18 @@ export function ClinicianPage() {
   useEffect(() => {
     if (shareId) {
       if (!activeShareSession) return;
-    } else if (!clinicianJwt || !sessionVerified) {
+    } else if (
+      !clinicianJwt ||
+      !sessionVerified ||
+      !actorPermissions.includes("view_clinical_chart")
+    ) {
+      setChart(null);
+      setSafetyReport(null);
+      setProposals([]);
+      setCareGaps(null);
+      setCareGapsErr(null);
+      setCareGapsLoading(false);
+      setChartErr(null);
       return;
     }
 
@@ -915,7 +1341,8 @@ export function ClinicianPage() {
       activeShareSession,
       activeAsOf,
       shareId ? undefined : clinicianJwt,
-      controller.signal
+      controller.signal,
+      shareId ? undefined : activeFacilityId
     ).catch((err) => {
       if (err instanceof DOMException && err.name === "AbortError") return;
       setCareGapsLoading(false);
@@ -931,21 +1358,30 @@ export function ClinicianPage() {
     });
 
     return () => controller.abort();
-  }, [patientId, shareId, activeShareSession, activeAsOf, clinicianJwt, sessionVerified]);
+  }, [
+    patientId,
+    shareId,
+    activeShareSession,
+    activeAsOf,
+    clinicianJwt,
+    sessionVerified,
+    actorPermissions,
+    activeFacilityId,
+  ]);
 
   // Global keyboard shortcuts (mounted once, cleaned up): ⌘K / Ctrl+K & G chord navigation (§5.6)
   const shortcutStateRef = useRef({
     isAuthedWorkspace,
     viewIds,
     paletteOpen,
-    quickRecordOpen: quickRecord !== null,
+    quickRecordOpen: quickRecord !== null || showRegistrationModal,
     drawerOpen: showAmbient || showDevDrawer || showHandoffDrawer || showDsiDrawer,
   });
   shortcutStateRef.current = {
     isAuthedWorkspace,
     viewIds,
     paletteOpen,
-    quickRecordOpen: quickRecord !== null,
+    quickRecordOpen: quickRecord !== null || showRegistrationModal,
     drawerOpen: showAmbient || showDevDrawer || showHandoffDrawer || showDsiDrawer,
   };
 
@@ -986,12 +1422,13 @@ export function ClinicianPage() {
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
   }, []);
 
-  // Escape closes any open drawer (only when neither CommandPalette nor QuickRecordModal is open)
+  // Escape closes any open drawer (only when neither CommandPalette nor modal is open)
   useEffect(() => {
     if (
       (!showAmbient && !showDevDrawer && !showHandoffDrawer && !showDsiDrawer) ||
       paletteOpen ||
-      quickRecord !== null
+      quickRecord !== null ||
+      showRegistrationModal
     ) {
       return;
     }
@@ -1005,23 +1442,92 @@ export function ClinicianPage() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showAmbient, showDevDrawer, showHandoffDrawer, showDsiDrawer, paletteOpen, quickRecord]);
+  }, [
+    showAmbient,
+    showDevDrawer,
+    showHandoffDrawer,
+    showDsiDrawer,
+    paletteOpen,
+    quickRecord,
+    showRegistrationModal,
+  ]);
 
   async function handleClinicianSignIn(e: React.FormEvent) {
     e.preventDefault();
     setLoginErr(null);
     try {
       const res = await api.clinicianLogin(loginId.trim(), loginName.trim(), loginPasscode);
+      const claims = decodeStaffJwtClaims(res.access_token);
+      const resolvedRole = res.role ? normalizeStaffRole(res.role) : claims.role;
+      const resolvedFacility = res.facility_id ?? claims.facilityId ?? "fac-main";
+      const resolvedPerms = res.permissions ?? ROLE_PERMISSIONS[resolvedRole];
+      const permittedFacs = res.permitted_facilities ?? res.facilities ?? null;
+
       sessionStorage.setItem("nextehr_clinician_jwt", res.access_token);
       sessionStorage.setItem("nextehr_clinician_id", res.clinician_id);
       sessionStorage.setItem("nextehr_clinician_name", res.display_name);
+      sessionStorage.setItem("nextehr_clinician_role", resolvedRole);
+      sessionStorage.setItem("nextehr_clinician_facility_id", resolvedFacility);
+      if (permittedFacs && permittedFacs.length > 0) {
+        sessionStorage.setItem(
+          "nextehr_clinician_permitted_facilities",
+          JSON.stringify(permittedFacs)
+        );
+      } else {
+        sessionStorage.removeItem("nextehr_clinician_permitted_facilities");
+      }
+
+      setActorRole(resolvedRole);
+      setActiveFacilityId(resolvedFacility);
+      setExplicitPermissions(res.permissions ?? null);
+      setPermittedFacilityIds(permittedFacs);
       setClinicianJwt(res.access_token);
       setSessionVerified(true);
       setLoginId(res.clinician_id);
       setClinicianName(res.display_name);
       setLoginPasscode("");
+      setMcpToken(null);
+      setMcpErr(null);
+      setMcpCopied(false);
+      setView(
+        resolvedPerms.includes("view_clinical_chart")
+          ? "overview"
+          : "schedule"
+      );
     } catch (err) {
       setLoginErr(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function handleFacilityChange(newFacilityId: string) {
+    setActiveFacilityId(newFacilityId);
+    sessionStorage.setItem("nextehr_clinician_facility_id", newFacilityId);
+    setMcpToken(null);
+    setMcpErr(null);
+    setMcpCopied(false);
+    showWriteBanner(`Active facility switched to ${newFacilityId}`);
+  }
+
+  function handlePatientRegistered(newPatientId: string) {
+    setShowRegistrationModal(false);
+    if (clinicianJwt) {
+      api
+        .listPatients(clinicianJwt, activeFacilityId)
+        .then((list) => {
+          setPatients(list);
+        })
+        .catch(() => null);
+    }
+    if (actorPermissions.includes("view_clinical_chart")) {
+      setOverviewSubTab("demographics");
+      handlePatientSelect(newPatientId, {
+        initialView: "overview",
+        banner: `Patient registered into encrypted vault · ${newPatientId}`,
+      });
+    } else {
+      setPatientId(newPatientId);
+      setView("schedule");
+      showWriteBanner(`Patient registered · ${newPatientId} ready for scheduling`);
     }
   }
 
@@ -1035,10 +1541,16 @@ export function ClinicianPage() {
     clearWriteBannerTimer();
     setWriteBanner(null);
     sessionStorage.removeItem("nextehr_clinician_jwt");
-    sessionStorage.removeItem("nextehr_clinician_id");
-    sessionStorage.removeItem("nextehr_clinician_name");
+    for (const k of SESSION_STAFF_KEYS) sessionStorage.removeItem(k);
     setClinicianJwt(undefined);
     setSessionVerified(false);
+    setExplicitPermissions(null);
+    setPermittedFacilityIds(null);
+    setFacilities([]);
+    setShowRegistrationModal(false);
+    setMcpToken(null);
+    setMcpIssuing(false);
+    setMcpErr(null);
     setChart(null);
     setSafetyReport(null);
     setWorklist(null);
@@ -1090,6 +1602,7 @@ export function ClinicianPage() {
     setAsOfInput("");
     setAsOfOpen(false);
     setView("overview");
+    setOverviewSubTab("clinical");
     setNotesSubTab("visits");
     setOrdersSubTab("smartsets");
     setCareGapsSubTab("gaps");
@@ -1143,9 +1656,16 @@ export function ClinicianPage() {
   }
 
   function refreshCareGapsQuietly(pid: string) {
-    if (shareId || !clinicianJwt || activeAsOf) return;
+    if (
+      shareId ||
+      !clinicianJwt ||
+      activeAsOf ||
+      !actorPermissions.includes("view_clinical_chart")
+    ) {
+      return;
+    }
     api
-      .getCareGaps(pid, undefined, undefined, clinicianJwt)
+      .getCareGaps(pid, undefined, undefined, clinicianJwt, undefined, activeFacilityId)
       .then((res) => {
         if (pid === patientIdRef.current) {
           setCareGaps(res.care_gaps);
@@ -1165,7 +1685,14 @@ export function ClinicianPage() {
   }
 
   async function runCommand(cmdText?: string) {
-    if (shareId || !clinicianJwt || activeAsOf) return;
+    if (
+      shareId ||
+      !clinicianJwt ||
+      activeAsOf ||
+      !actorPermissions.includes("view_clinical_chart")
+    ) {
+      return;
+    }
     const text = (cmdText ?? query).trim();
     if (!text) return;
 
@@ -1181,7 +1708,13 @@ export function ClinicianPage() {
     setQueryErr(null);
     setChartErr(null);
     try {
-      const res = await api.clinicianQuery(targetPid, text, clinicianJwt, controller.signal);
+      const res = await api.clinicianQuery(
+        targetPid,
+        text,
+        clinicianJwt,
+        controller.signal,
+        activeFacilityId
+      );
       if (controller.signal.aborted || gen !== requestGenRef.current || targetPid !== patientIdRef.current) {
         return;
       }
@@ -1231,7 +1764,13 @@ export function ClinicianPage() {
     setAmbientBusy(true);
     setChartErr(null);
     try {
-      const res = await api.ambientExtract(targetPid, transcript, clinicianJwt, controller.signal);
+      const res = await api.ambientExtract(
+        targetPid,
+        transcript,
+        clinicianJwt,
+        controller.signal,
+        activeFacilityId
+      );
       if (controller.signal.aborted || targetPid !== patientIdRef.current) return;
       setAmbientResult({ sourcePatientId: targetPid, extraction: res });
       setConfirmedReadBacks({});
@@ -1270,7 +1809,9 @@ export function ClinicianPage() {
           fhir_status: "draft",
           transmitted_to_pharmacy: false,
         },
-        clinicianJwt
+        clinicianJwt,
+        undefined,
+        activeFacilityId
       );
       setProposals((prev) => mergeProposals([prop], prev));
       setShowAmbient(false);
@@ -1297,7 +1838,8 @@ export function ClinicianPage() {
       const res = await api.submitLabOrder(
         patientId,
         ["2160-0 (BMP/SCr)", "4548-4 (HbA1c)"],
-        clinicianJwt
+        clinicianJwt,
+        activeFacilityId
       );
       setLabBanner(`${res.rail_name}: ${res.order_id} (${res.status})`);
     } catch (err) {
@@ -1345,7 +1887,7 @@ export function ClinicianPage() {
     }
     setChartErr(null);
     try {
-      const res = await api.actOnInBasketItem(itemId, req, clinicianJwt);
+      const res = await api.actOnInBasketItem(itemId, req, clinicianJwt, activeFacilityId);
       setInBasket((prev) =>
         prev
           ? {
@@ -1406,7 +1948,8 @@ export function ClinicianPage() {
           expected_readset_sha256:
             req.expected_readset_sha256 ?? chart?.safety_readset_sha256 ?? null,
         },
-        clinicianJwt
+        clinicianJwt,
+        activeFacilityId
       );
       setChart(res.chart);
       setSafetyReport(res.safety_report);
@@ -1422,7 +1965,7 @@ export function ClinicianPage() {
         refreshWorklist();
       }
       api
-        .listPatients(clinicianJwt)
+        .listPatients(clinicianJwt, activeFacilityId)
         .then(setPatients)
         .catch(() => null);
     } catch (err) {
@@ -1453,7 +1996,8 @@ export function ClinicianPage() {
           transmitted_to_pharmacy: false,
         },
         clinicianJwt,
-        activeEncId
+        activeEncId,
+        activeFacilityId
       );
       setProposals((prev) => mergeProposals([prop], prev));
       setPaneTab("orders");
@@ -1475,7 +2019,7 @@ export function ClinicianPage() {
       throw new Error("Ordering ServiceRequests requires a live clinician session.");
     }
     try {
-      const res = await api.createServiceRequests(patientId, req, clinicianJwt);
+      const res = await api.createServiceRequests(patientId, req, clinicianJwt, activeFacilityId);
       setChart(res.chart);
       setSafetyReport(res.safety_report);
       setCareGaps(res.care_gaps);
@@ -1488,7 +2032,7 @@ export function ClinicianPage() {
         refreshWorklist();
       }
       api
-        .listPatients(clinicianJwt)
+        .listPatients(clinicianJwt, activeFacilityId)
         .then(setPatients)
         .catch(() => null);
     } catch (err) {
@@ -1522,7 +2066,8 @@ export function ClinicianPage() {
           transmitted_to_pharmacy: false,
         },
         clinicianJwt,
-        activeEncId
+        activeEncId,
+        activeFacilityId
       );
       setProposals((prev) => mergeProposals([prop], prev));
       setPaneTab("orders");
@@ -1553,7 +2098,7 @@ export function ClinicianPage() {
       throw new Error("Recording immunizations requires a live clinician session.");
     }
     try {
-      const res = await api.recordImmunization(patientId, req, clinicianJwt);
+      const res = await api.recordImmunization(patientId, req, clinicianJwt, activeFacilityId);
       setChart(res.chart);
       setSafetyReport(res.safety_report);
       setCareGaps(res.care_gaps);
@@ -1565,7 +2110,7 @@ export function ClinicianPage() {
         refreshWorklist();
       }
       api
-        .listPatients(clinicianJwt)
+        .listPatients(clinicianJwt, activeFacilityId)
         .then(setPatients)
         .catch(() => null);
     } catch (err) {
@@ -1598,7 +2143,7 @@ export function ClinicianPage() {
     }
     if (clinicianJwt) {
       api
-        .listPatients(clinicianJwt)
+        .listPatients(clinicianJwt, activeFacilityId)
         .then(setPatients)
         .catch(() => null);
     }
@@ -1633,11 +2178,11 @@ export function ClinicianPage() {
     setSyncing(true);
     setChartErr(null);
     try {
-      const res = await api.remoteFhirSync(pid, clinicianJwt);
+      const res = await api.remoteFhirSync(pid, clinicianJwt, activeFacilityId);
       setSyncBanner(
         `Synced ${res.synced_count} resources from ${res.vendor} for Patient/${res.patient_id}`
       );
-      const list = await api.listPatients(clinicianJwt);
+      const list = await api.listPatients(clinicianJwt, activeFacilityId);
       setPatients(list);
       provenanceGenRef.current += 1;
       setThread([]);
@@ -1702,7 +2247,9 @@ export function ClinicianPage() {
         rtype,
         rid,
         activeShareSession,
-        shareId ? undefined : clinicianJwt
+        shareId ? undefined : clinicianJwt,
+        undefined,
+        shareId ? undefined : activeFacilityId
       );
       if (gen !== provenanceGenRef.current) return;
       setProvenanceTitle(citeRef);
@@ -1790,7 +2337,13 @@ export function ClinicianPage() {
     const targetPid = patientId;
     setChartErr(null);
     try {
-      const prop = await api.createProposal(targetPid, kind, clinicianJwt);
+      const prop = await api.createProposal(
+        targetPid,
+        kind,
+        clinicianJwt,
+        undefined,
+        activeFacilityId
+      );
       if (targetPid === patientIdRef.current) {
         setProposals((prev) => mergeProposals([prop], prev));
         setPaneTab("orders");
@@ -1822,7 +2375,15 @@ export function ClinicianPage() {
   }
 
   function reloadChartAfterSign() {
-    loadChart(patientId, activeShareSession, activeAsOf, clinicianJwt).catch((err) => {
+    if (!canViewClinicalChart) return;
+    loadChart(
+      patientId,
+      activeShareSession,
+      activeAsOf,
+      clinicianJwt,
+      undefined,
+      activeFacilityId
+    ).catch((err) => {
       if (err instanceof ApiError && err.status === 401) {
         handleLogout();
         return;
@@ -1834,7 +2395,7 @@ export function ClinicianPage() {
     }
     if (clinicianJwt) {
       api
-        .listPatients(clinicianJwt)
+        .listPatients(clinicianJwt, activeFacilityId)
         .then(setPatients)
         .catch(() => null);
     }
@@ -1874,7 +2435,14 @@ export function ClinicianPage() {
           label: p.display_name,
           hint,
           keywords: `${p.patient_id} ${wRow?.pgx_flags.join(" ") ?? ""}`,
-          run: () => handlePatientSelect(p.patient_id),
+          run: () => {
+            if (canViewClinicalChart) {
+              handlePatientSelect(p.patient_id);
+            } else {
+              setPatientId(p.patient_id);
+              setView("schedule");
+            }
+          },
         });
       }
     }
@@ -1893,6 +2461,28 @@ export function ClinicianPage() {
 
     items.push(
       {
+        id: "act-open-demographics",
+        group: "Views",
+        label: "Open Demographics, Insurance Coverage & Family History",
+        hint: "G then O",
+        keywords: "uscdi demographics mrn insurance coverage smoking status family history",
+        run: () => {
+          setOverviewSubTab("demographics");
+          setView("overview");
+        },
+      },
+      {
+        id: "act-open-history-amendments",
+        group: "Views",
+        label: "Open Chart Version History & Amendments",
+        hint: "G then N",
+        keywords: "history versions amendments addendum 170.315(d)(4) hmac chain",
+        run: () => {
+          setNotesSubTab("history");
+          setView("notes");
+        },
+      },
+      {
         id: "act-open-calculators",
         group: "Views",
         label: "Open Clinical Risk Calculators & Vaccines",
@@ -1902,17 +2492,42 @@ export function ClinicianPage() {
           setCareGapsSubTab("scores");
           setView("care_gaps");
         },
-      },
-      {
+      }
+    );
+
+    if (canViewClinicalChart) {
+      items.push({
         id: "act-open-handoff-avs",
         group: "Actions",
         label: "Open I-PASS Handoff & Patient AVS",
         keywords: "handoff ipass after visit summary avs discharge instructions",
         run: () => setShowHandoffDrawer(true),
-      }
-    );
+      });
+    }
 
     if (!isShare) {
+      if (!replayMode && actorPermissions.includes("edit_demographics")) {
+        items.push({
+          id: "act-register-patient",
+          group: "Actions",
+          label: "Register new patient (+ New patient)",
+          keywords: "register intake new patient mrn coverage portal",
+          run: () => setShowRegistrationModal(true),
+        });
+      }
+
+      if (!replayMode && actorPermissions.includes("enter_external_results")) {
+        items.push({
+          id: "act-enter-external-result",
+          group: "Actions",
+          label: "Enter external diagnostic result",
+          keywords: "external lab result quest labcorp ucum observation",
+          run: () => {
+            setTrendsMode("external_result");
+            setView("trends");
+          },
+        });
+      }
       items.push(
         {
           id: "act-open-smartsets",
@@ -1970,29 +2585,42 @@ export function ClinicianPage() {
         }
       );
 
-      if (!replayMode) {
+      if (!replayMode && canViewClinicalChart) {
+        if (actorPermissions.includes("place_orders")) {
+          items.push(
+            {
+              id: "act-record-vitals",
+              group: "Actions",
+              label: "Record vitals",
+              keywords: "bp blood pressure heart rate spo2 temperature weight vitals",
+              run: () => setQuickRecord("vitals"),
+            },
+            {
+              id: "act-add-allergy",
+              group: "Actions",
+              label: "Add allergy / NKDA",
+              keywords: "allergy nkda intolerance reaction",
+              run: () => setQuickRecord("allergy"),
+            },
+            {
+              id: "act-add-problem",
+              group: "Actions",
+              label: "Add problem",
+              keywords: "condition diagnosis snomed problem list",
+              run: () => setQuickRecord("condition"),
+            },
+            {
+              id: "act-order-labs",
+              group: "Actions",
+              label: "Order BMP + A1c",
+              keywords: "labs renal creatinine potassium hba1c health gorilla",
+              run: () => {
+                void handleOrderRenalLabs();
+              },
+            }
+          );
+        }
         items.push(
-          {
-            id: "act-record-vitals",
-            group: "Actions",
-            label: "Record vitals",
-            keywords: "bp blood pressure heart rate spo2 temperature weight vitals",
-            run: () => setQuickRecord("vitals"),
-          },
-          {
-            id: "act-add-allergy",
-            group: "Actions",
-            label: "Add allergy / NKDA",
-            keywords: "allergy nkda intolerance reaction",
-            run: () => setQuickRecord("allergy"),
-          },
-          {
-            id: "act-add-problem",
-            group: "Actions",
-            label: "Add problem",
-            keywords: "condition diagnosis snomed problem list",
-            run: () => setQuickRecord("condition"),
-          },
           {
             id: "act-write-note",
             group: "Actions",
@@ -2004,15 +2632,6 @@ export function ClinicianPage() {
             },
           },
           {
-            id: "act-order-labs",
-            group: "Actions",
-            label: "Order BMP + A1c",
-            keywords: "labs renal creatinine potassium hba1c health gorilla",
-            run: () => {
-              void handleOrderRenalLabs();
-            },
-          },
-          {
             id: "act-ambient",
             group: "Actions",
             label: "Ambient note & read-back",
@@ -2020,7 +2639,7 @@ export function ClinicianPage() {
             run: () => setShowAmbient(true),
           }
         );
-      } else {
+      } else if (replayMode) {
         items.push({
           id: "act-return-live",
           group: "Actions",
@@ -2030,19 +2649,21 @@ export function ClinicianPage() {
         });
       }
 
-      items.push({
-        id: "act-toggle-trends",
-        group: "Actions",
-        label: "Toggle Charts / Flowsheet",
-        hint: trendsMode === "charts" ? "→ Flowsheet" : "→ Charts",
-        keywords: "flowsheet tabular charts trends labs vitals",
-        run: () => {
-          setTrendsMode((m) => (m === "charts" ? "flowsheet" : "charts"));
-          setView("trends");
-        },
-      });
+      if (canViewClinicalChart) {
+        items.push({
+          id: "act-toggle-trends",
+          group: "Actions",
+          label: "Toggle Charts / Flowsheet",
+          hint: trendsMode === "charts" ? "→ Flowsheet" : "→ Charts",
+          keywords: "flowsheet tabular charts trends labs vitals",
+          run: () => {
+            setTrendsMode((m) => (m === "charts" ? "flowsheet" : "charts"));
+            setView("trends");
+          },
+        });
+      }
 
-      if (!replayMode) {
+      if (!replayMode && canViewClinicalChart) {
         QUICK_COMMANDS.forEach((cmd, idx) => {
           items.push({
             id: `assistant-cmd-${idx}`,
@@ -2068,6 +2689,8 @@ export function ClinicianPage() {
     patientId,
     clinicianJwt,
     activeAsOf,
+    canViewClinicalChart,
+    actorPermissions,
   ]);
 
   /* ───────────── pre-auth screens ───────────── */
@@ -2118,18 +2741,44 @@ export function ClinicianPage() {
     return (
       <div className="ws-auth">
         <div className="card auth-card">
-          <span className="eyebrow">Clinician workspace</span>
+          <span className="eyebrow">Clinician &amp; staff workspace</span>
           <h1 className="auth-title">Sign in</h1>
-          <p className="auth-lede">Deny-by-default JWT authentication protects every clinical route.</p>
-          {demoInfo?.enabled && (
-            <div className="auth-hint">
-              Synthetic sandbox · ID <span className="mono">clinician-demo-1</span> · passcode{" "}
-              <span className="mono">4829</span>
-            </div>
+          <p className="auth-lede">
+            Deny-by-default 4×14 RBAC and multi-facility ABAC protect every clinical, intake,
+            scheduling, cohort, and billing route.
+          </p>
+          {demoInfo?.enabled !== false && (
+            <>
+              <div className="auth-hint">
+                Synthetic sandbox · Login PIN <span className="mono">4829</span> · Distinct step-up
+                PINs: Physician <span className="mono">7391</span> · Admin{" "}
+                <span className="mono">8492</span>
+              </div>
+              <div className="ws-role-presets" role="group" aria-label="4-role demo presets">
+                {DEMO_STAFF_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`ws-role-preset${loginId === preset.id ? " is-active" : ""}`}
+                    onClick={() => {
+                      setLoginId(preset.id);
+                      setLoginName(preset.displayName);
+                      setLoginPasscode(preset.loginPin);
+                      setLoginErr(null);
+                    }}
+                  >
+                    <span className="ws-role-preset-title">{preset.pillLabel}</span>
+                    <span className="ws-role-preset-sub">
+                      {preset.id} · PIN {preset.loginPin} ({preset.stepUpHint})
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </>
           )}
           <form className="auth-form" onSubmit={handleClinicianSignIn}>
             <label>
-              Clinician ID
+              Staff / Clinician ID
               <input
                 className="input"
                 autoComplete="username"
@@ -2150,11 +2799,12 @@ export function ClinicianPage() {
               />
             </label>
             <label>
-              Passcode
+              Login PIN / Passcode
               <input
                 className="input"
                 type="password"
                 autoComplete="current-password"
+                placeholder="Demo login PIN: 4829"
                 value={loginPasscode}
                 onChange={(e) => setLoginPasscode(e.target.value)}
                 required
@@ -2196,45 +2846,94 @@ export function ClinicianPage() {
   const inBasketStatUnread = (inBasket?.counts.stat_unread ?? 0) > 0;
   const activeOrdersCount =
     chart?.service_requests?.filter((sr) => sr.status === "active").length ?? 0;
-  const effectiveNotesSubTab: NotesSubTab = isShare ? "visits" : notesSubTab;
+  const effectiveTrendsMode: TrendsMode =
+    readOnlyMode || !hasPerm("enter_external_results")
+      ? trendsMode === "external_result"
+        ? "charts"
+        : trendsMode
+      : trendsMode;
+  const effectiveNotesSubTab: NotesSubTab =
+    isShare && notesSubTab === "coding" ? "visits" : notesSubTab;
   const effectiveOrdersSubTab: OrdersSubTab = isShare
     ? "smartsets"
     : activeView === "simulator"
       ? "simulator"
       : ordersSubTab;
 
-  const clinicianMcpConfigJson = clinicianJwt
-    ? JSON.stringify(
-        {
-          mcpServers: {
-            "nextehr-clinician": {
-              type: "streamable-http",
-              url: `${window.location.origin}/mcp/clinician`,
-              headers: {
-                Authorization: `Bearer ${clinicianJwt}`,
-              },
+  const canMintClinicianMcp = hasPerm("view_clinical_chart") || hasPerm("manage_admin");
+
+  function buildClinicianMcpConfigJson(tok: string): string {
+    return JSON.stringify(
+      {
+        mcpServers: {
+          "nextehr-clinician": {
+            type: "streamable-http",
+            url: `${window.location.origin}/mcp/clinician`,
+            headers: {
+              Authorization: `Bearer ${tok}`,
+              "X-Facility-Id": activeFacilityId,
             },
           },
         },
-        null,
-        2
+      },
+      null,
+      2
+    );
+  }
+
+  const clinicianMcpConfigJson = clinicianJwt
+    ? buildClinicianMcpConfigJson(
+        mcpToken ?? "<click-mint-and-copy-for-audience-bound-mcp-token>"
       )
     : "";
 
   async function handleCopyMcpConfig() {
-    if (!clinicianMcpConfigJson) return;
+    if (!clinicianJwt || !canMintClinicianMcp || mcpIssuing) return;
+    setMcpIssuing(true);
+    setMcpErr(null);
+    setMcpCopied(false);
     try {
-      await navigator.clipboard.writeText(clinicianMcpConfigJson);
+      const res = await api.issueClinicianMcpToken(clinicianJwt, activeFacilityId);
+      const issued = res.access_token || res.mcp_token || "";
+      if (!issued) {
+        throw new Error("Server returned an empty MCP token.");
+      }
+      setMcpToken(issued);
+      const configJson = buildClinicianMcpConfigJson(issued);
+      await navigator.clipboard.writeText(configJson);
       setMcpCopied(true);
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleLogout();
+        return;
+      }
+      setMcpErr(err instanceof Error ? err.message : String(err));
       setMcpCopied(false);
+    } finally {
+      setMcpIssuing(false);
     }
   }
 
   function openDeveloperDrawer() {
     setMcpCopied(false);
+    setMcpErr(null);
     setShowDevDrawer(true);
   }
+
+  const facilitySelect = (
+    <select
+      className="input input-sm"
+      aria-label="Active facility"
+      value={activeFacilityId}
+      onChange={(e) => handleFacilityChange(e.target.value)}
+    >
+      {permittedFacilities.map((fac) => (
+        <option key={fac.facility_id} value={fac.facility_id}>
+          {fac.name} ({fac.facility_id})
+        </option>
+      ))}
+    </select>
+  );
 
   const patientSelect =
     patients.length > 0 ? (
@@ -2242,7 +2941,14 @@ export function ClinicianPage() {
         className="input input-sm"
         aria-label="Active patient"
         value={patientId}
-        onChange={(e) => handlePatientSelect(e.target.value)}
+        onChange={(e) => {
+          const nextPid = e.target.value;
+          if (canViewClinicalChart) {
+            handlePatientSelect(nextPid);
+          } else {
+            setPatientId(nextPid);
+          }
+        }}
       >
         {patients.map((p) => (
           <option key={p.patient_id} value={p.patient_id}>
@@ -2294,7 +3000,16 @@ export function ClinicianPage() {
 
   /* pane bodies */
 
-  const assistantBody = (
+  const assistantBody = !canViewClinicalChart ? (
+    <div className="pane-empty">
+      <span className="eyebrow">Assistant · RBAC gated</span>
+      <h3 className="pane-empty-title">Clinical chart access required.</h3>
+      <p>
+        Signed in as <strong>{ROLE_LABELS[actorRole]}</strong>. Chart copilot queries and clinical
+        drafts require <code>view_clinical_chart</code> permission.
+      </p>
+    </div>
+  ) : (
     <>
       {thread.length > 0 && (
         <div className="ws-pane-tools">
@@ -2464,7 +3179,15 @@ export function ClinicianPage() {
 
   const displayedProposals = ordersFilter === "pending" ? pendingProposals : historyProposals;
   const ordersBody = !isShare ? (
-    <>
+    !canViewClinicalChart ? (
+      <div className="pane-empty">
+        <span className="eyebrow">Orders · RBAC gated</span>
+        <p>
+          Two-phase clinical order proposals require <code>view_clinical_chart</code> permission.
+        </p>
+      </div>
+    ) : (
+      <>
       <div className="seg seg-sm seg-fill ord-subtabs" role="tablist" aria-label="Order filter">
         <button
           type="button"
@@ -2523,7 +3246,8 @@ export function ClinicianPage() {
           <p>No signed, rejected, or expired drafts for this patient yet.</p>
         </div>
       )}
-    </>
+      </>
+    )
   ) : (
     <div className="pane-empty">
       <span className="eyebrow">Orders</span>
@@ -2559,10 +3283,12 @@ export function ClinicianPage() {
                 <span className="eyebrow">Patient</span>
                 {patientSelect}
               </div>
-              <div className="ws-rail-section ws-rail-time">
-                <span className="eyebrow">Time</span>
-                {timeControls}
-              </div>
+              {canViewClinicalChart && (
+                <div className="ws-rail-section ws-rail-time">
+                  <span className="eyebrow">Time</span>
+                  {timeControls}
+                </div>
+              )}
             </>
           )}
 
@@ -2655,7 +3381,22 @@ export function ClinicianPage() {
               <button
                 type="button"
                 className="ws-action"
-                disabled={replayMode}
+                disabled={replayMode || !hasPerm("edit_demographics")}
+                title={
+                  hasPerm("edit_demographics")
+                    ? "Register new patient (+ New patient)"
+                    : "Requires edit_demographics permission"
+                }
+                aria-label="New patient"
+                onClick={() => setShowRegistrationModal(true)}
+              >
+                <UserPlus size={15} aria-hidden="true" />
+                <span className="ws-nav-label">+ New patient</span>
+              </button>
+              <button
+                type="button"
+                className="ws-action"
+                disabled={replayMode || !canViewClinicalChart || !hasPerm("place_orders")}
                 title="Record vitals, allergy, or problem"
                 aria-label="Record vitals"
                 onClick={() => setQuickRecord("vitals")}
@@ -2666,7 +3407,7 @@ export function ClinicianPage() {
               <button
                 type="button"
                 className="ws-action"
-                disabled={replayMode}
+                disabled={replayMode || !canViewClinicalChart}
                 title="Ambient note & read-back"
                 aria-label="Ambient note & read-back"
                 onClick={() => setShowAmbient(true)}
@@ -2677,6 +3418,7 @@ export function ClinicianPage() {
               <button
                 type="button"
                 className="ws-action"
+                disabled={!canViewClinicalChart}
                 title="Patient AVS & I-PASS clinician handoff"
                 aria-label="AVS & I-PASS handoff"
                 onClick={() => setShowHandoffDrawer(true)}
@@ -2734,17 +3476,40 @@ export function ClinicianPage() {
               <>
                 <span className="ws-user">{clinicianName}</span>
                 <span className="ws-user-id mono">{loginId}</span>
+                <div className="ws-actor-meta">
+                  <div className="ws-actor-badges">
+                    <span className="tag">{ROLE_LABELS[actorRole]}</span>
+                    <span className="tag tag-mono">{activeFacilityId}</span>
+                  </div>
+                  <label className="ws-facility-field">
+                    <span className="ws-facility-label">Facility (X-Facility-Id)</span>
+                    {facilitySelect}
+                  </label>
+                </div>
                 <div className="ws-rail-footer-links">
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    title="ONC HTI-1 §170.315(b)(11) DSI Source Attributes"
-                    aria-label="HTI-1 Transparency"
-                    onClick={() => setShowDsiDrawer(true)}
-                  >
-                    <ShieldCheck size={14} aria-hidden="true" />
-                    <span className="ws-nav-label">HTI-1 Transparency</span>
-                  </button>
+                  {actorRole === "admin" && (
+                    <Link
+                      to="/pilot"
+                      className="btn btn-ghost btn-sm"
+                      title="Pilot, DB Engine & RBAC Admin Console"
+                      aria-label="Pilot & DB Admin"
+                    >
+                      <Database size={14} aria-hidden="true" />
+                      <span className="ws-nav-label">Pilot &amp; DB Admin</span>
+                    </Link>
+                  )}
+                  {(hasPerm("manage_admin") || hasPerm("view_clinical_chart")) && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      title="ONC HTI-1 §170.315(b)(11) DSI Source Attributes"
+                      aria-label="HTI-1 Transparency"
+                      onClick={() => setShowDsiDrawer(true)}
+                    >
+                      <ShieldCheck size={14} aria-hidden="true" />
+                      <span className="ws-nav-label">HTI-1 Transparency</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
@@ -2790,8 +3555,11 @@ export function ClinicianPage() {
         <main className="ws-canvas" id="ws-canvas">
           <div
             className={`ws-canvas-inner${
+              activeView === "schedule" ||
               activeView === "worklist" ||
               activeView === "inbasket" ||
+              activeView === "cohort" ||
+              activeView === "billing" ||
               activeView === "notes" ||
               activeView === "orders_cpoe" ||
               activeView === "care_gaps" ||
@@ -2818,8 +3586,10 @@ export function ClinicianPage() {
             )}
             {chart &&
               chart.notices.length > 0 &&
+              activeView !== "schedule" &&
               activeView !== "worklist" &&
-              activeView !== "inbasket" && (
+              activeView !== "inbasket" &&
+              activeView !== "cohort" && (
                 <details className="ws-notices">
                   <summary className="notice notice-info">
                     {chart.notices[0].text.length > 96
@@ -2859,16 +3629,34 @@ export function ClinicianPage() {
                   </h2>
                 </div>
                 <div className="ws-view-actions">
-                  {activeView !== "worklist" && activeView !== "inbasket" && (
+                  {!isShare && !replayMode && hasPerm("edit_demographics") && (
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => setShowHandoffDrawer(true)}
+                      onClick={() => setShowRegistrationModal(true)}
                     >
-                      <ClipboardCheck size={14} aria-hidden="true" /> Handoff / AVS
+                      <UserPlus size={14} aria-hidden="true" /> + New patient
                     </button>
                   )}
-                  {!isShare && (
+                  {!isShare && actorRole === "admin" && (
+                    <Link to="/pilot" className="btn btn-sm">
+                      <Database size={14} aria-hidden="true" /> Pilot &amp; DB Admin
+                    </Link>
+                  )}
+                  {canViewClinicalChart &&
+                    activeView !== "schedule" &&
+                    activeView !== "worklist" &&
+                    activeView !== "inbasket" &&
+                    activeView !== "cohort" && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setShowHandoffDrawer(true)}
+                      >
+                        <ClipboardCheck size={14} aria-hidden="true" /> Handoff / AVS
+                      </button>
+                    )}
+                  {!isShare && (hasPerm("manage_admin") || hasPerm("view_clinical_chart")) && (
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
@@ -2881,7 +3669,98 @@ export function ClinicianPage() {
               </div>
             </header>
 
-            {activeView === "worklist" && !isShare ? (
+            {!isShare &&
+            requiredPermissionForView(activeView) !== null &&
+            !hasPerm(requiredPermissionForView(activeView)!) ? (
+              <section className="card" role="status">
+                <header className="card-header">
+                  <div>
+                    <span className="eyebrow">4×14 RBAC access boundary</span>
+                    <h3 className="section-title">
+                      {viewMeta.label} requires{" "}
+                      <code>{requiredPermissionForView(activeView)}</code>
+                    </h3>
+                  </div>
+                  <span className="tag">{ROLE_LABELS[actorRole]}</span>
+                </header>
+                <p className="muted" style={{ marginTop: 0 }}>
+                  Signed in as <strong>{clinicianName}</strong> (
+                  <span className="mono">{loginId}</span>) at facility{" "}
+                  <span className="mono">{activeFacilityId}</span>. NextEHR enforces
+                  deny-by-default role permissions across all clinical, population cohort, and
+                  billing routes so unauthorized chart reads are never issued.
+                </p>
+                <div className="ws-view-actions" style={{ marginTop: 12 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => setView("schedule")}
+                  >
+                    <Calendar size={14} /> Open Clinic Schedule
+                  </button>
+                  {hasPerm("edit_demographics") && !replayMode && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setShowRegistrationModal(true)}
+                    >
+                      <UserPlus size={14} /> + New patient
+                    </button>
+                  )}
+                  {actorRole === "admin" && (
+                    <Link to="/pilot" className="btn btn-sm">
+                      <Database size={14} /> Open Pilot, DB Engine &amp; RBAC Console
+                    </Link>
+                  )}
+                </div>
+              </section>
+            ) : activeView === "schedule" && !isShare && actor ? (
+              <ClinicScheduleView
+                actor={actor}
+                facilities={permittedFacilities}
+                patients={patients}
+                selectedPatientId={patientId}
+                onSelectPatient={(pid) => {
+                  if (canViewClinicalChart) {
+                    handlePatientSelect(pid, { initialView: "overview" });
+                  } else {
+                    setPatientId(pid);
+                  }
+                }}
+                onVisitStarted={(startedPid, encounterId, updatedChart) => {
+                  if (startedPid === patientId) {
+                    setChart(updatedChart);
+                    if (clinicianJwt && canViewClinicalChart) {
+                      loadChart(
+                        startedPid,
+                        undefined,
+                        activeAsOf,
+                        clinicianJwt,
+                        undefined,
+                        activeFacilityId
+                      ).catch(() => null);
+                    }
+                  }
+                  handlePatientSelect(startedPid, {
+                    initialView: "overview",
+                    banner: `Visit started · Encounter ${encounterId} linked`,
+                  });
+                  if (clinicianJwt) {
+                    api
+                      .listPatients(clinicianJwt, activeFacilityId)
+                      .then(setPatients)
+                      .catch(() => null);
+                  }
+                }}
+              />
+            ) : activeView === "cohort" && !isShare && actor ? (
+              <CohortRegistryView
+                actor={actor}
+                onOpenPatientChart={(pid) => {
+                  handlePatientSelect(pid, { initialView: "overview" });
+                }}
+              />
+            ) : activeView === "worklist" && !isShare ? (
               <WorklistView
                 rows={worklist?.rows ?? []}
                 loading={worklistLoading && !worklist}
@@ -2914,45 +3793,106 @@ export function ClinicianPage() {
               !chartErr && <div className="ws-loading">Loading compiled chart…</div>
             ) : (
               <>
+                {activeView === "billing" && !isShare && actor && (
+                  <SuperbillAndX12View actor={actor} patientId={patientId} chart={chart} />
+                )}
+
                 {activeView === "overview" && (
                   <>
-                    <OrganSystemKpiGrid
-                      chart={chart}
-                      safetyReport={safetyReport}
-                      activeLens={organLens}
-                      onFocusLens={(l) => {
-                        setOrganLens(l);
-                        setView("trends");
-                      }}
-                      onFocusHazards={scrollToHazards}
-                    />
-                    <CareGapsPanel
-                      compact
-                      gaps={careGaps ?? []}
-                      loading={careGapsLoading && careGaps === null}
-                      error={careGapsErr}
-                      readOnly={readOnlyMode}
-                      onAction={readOnlyMode ? undefined : handleCareGapAction}
-                      onViewAll={() => {
-                        setCareGapsSubTab("gaps");
-                        setView("care_gaps");
-                      }}
-                      onCiteClick={inspectProvenance}
-                    />
-                    <LongitudinalClinicalChart
-                      chart={chart}
-                      compact
-                      lens={organLens}
-                      onLensChange={setOrganLens}
-                      onCiteClick={inspectProvenance}
-                      activeCiteRef={activeCiteRef}
-                    />
-                    {safetyReport && (
-                      <SafetyFindingsCard
-                        id="cockpit-hazards"
-                        report={safetyReport}
+                    <div className="ws-subtab-bar">
+                      <div
+                        className="seg seg-sm"
+                        role="tablist"
+                        aria-label="Overview and USCDI demographics"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={overviewSubTab === "clinical"}
+                          className={`seg-btn${overviewSubTab === "clinical" ? " is-active" : ""}`}
+                          onClick={() => setOverviewSubTab("clinical")}
+                        >
+                          Clinical overview
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={overviewSubTab === "demographics"}
+                          className={`seg-btn${overviewSubTab === "demographics" ? " is-active" : ""}`}
+                          onClick={() => setOverviewSubTab("demographics")}
+                        >
+                          Demographics &amp; coverage
+                        </button>
+                      </div>
+                    </div>
+                    {overviewSubTab === "demographics" ? (
+                      <DemographicsAndCoveragePanel
+                        actor={isShare ? undefined : actor}
+                        patientId={patientId}
+                        chart={chart}
+                        readOnly={readOnlyMode || (!isShare && !hasPerm("edit_demographics"))}
+                        onChartUpdated={(updatedChart) => {
+                          if (updatedChart) {
+                            setChart(updatedChart);
+                          }
+                          if (!isShare && clinicianJwt && canViewClinicalChart) {
+                            loadChart(
+                              patientId,
+                              activeShareSession,
+                              activeAsOf,
+                              clinicianJwt,
+                              undefined,
+                              activeFacilityId
+                            ).catch(() => null);
+                            api
+                              .listPatients(clinicianJwt, activeFacilityId)
+                              .then(setPatients)
+                              .catch(() => null);
+                          }
+                        }}
                         onCiteClick={inspectProvenance}
                       />
+                    ) : (
+                      <>
+                        <OrganSystemKpiGrid
+                          chart={chart}
+                          safetyReport={safetyReport}
+                          activeLens={organLens}
+                          onFocusLens={(l) => {
+                            setOrganLens(l);
+                            setView("trends");
+                          }}
+                          onFocusHazards={scrollToHazards}
+                        />
+                        <CareGapsPanel
+                          compact
+                          gaps={careGaps ?? []}
+                          loading={careGapsLoading && careGaps === null}
+                          error={careGapsErr}
+                          readOnly={readOnlyMode}
+                          onAction={readOnlyMode ? undefined : handleCareGapAction}
+                          onViewAll={() => {
+                            setCareGapsSubTab("gaps");
+                            setView("care_gaps");
+                          }}
+                          onCiteClick={inspectProvenance}
+                        />
+                        <LongitudinalClinicalChart
+                          chart={chart}
+                          compact
+                          lens={organLens}
+                          onLensChange={setOrganLens}
+                          onCiteClick={inspectProvenance}
+                          activeCiteRef={activeCiteRef}
+                        />
+                        {safetyReport && (
+                          <SafetyFindingsCard
+                            id="cockpit-hazards"
+                            report={safetyReport}
+                            onCiteClick={inspectProvenance}
+                          />
+                        )}
+                      </>
                     )}
                   </>
                 )}
@@ -2963,22 +3903,32 @@ export function ClinicianPage() {
                       <div className="seg seg-sm" role="group" aria-label="Trends display">
                         <button
                           type="button"
-                          className={`seg-btn${trendsMode === "charts" ? " is-active" : ""}`}
-                          aria-pressed={trendsMode === "charts"}
+                          className={`seg-btn${effectiveTrendsMode === "charts" ? " is-active" : ""}`}
+                          aria-pressed={effectiveTrendsMode === "charts"}
                           onClick={() => setTrendsMode("charts")}
                         >
                           Charts
                         </button>
                         <button
                           type="button"
-                          className={`seg-btn${trendsMode === "flowsheet" ? " is-active" : ""}`}
-                          aria-pressed={trendsMode === "flowsheet"}
+                          className={`seg-btn${effectiveTrendsMode === "flowsheet" ? " is-active" : ""}`}
+                          aria-pressed={effectiveTrendsMode === "flowsheet"}
                           onClick={() => setTrendsMode("flowsheet")}
                         >
                           Flowsheet
                         </button>
+                        {!readOnlyMode && hasPerm("enter_external_results") && (
+                          <button
+                            type="button"
+                            className={`seg-btn${effectiveTrendsMode === "external_result" ? " is-active" : ""}`}
+                            aria-pressed={effectiveTrendsMode === "external_result"}
+                            onClick={() => setTrendsMode("external_result")}
+                          >
+                            Enter external result
+                          </button>
+                        )}
                       </div>
-                      {!readOnlyMode && (
+                      {!readOnlyMode && hasPerm("place_orders") && (
                         <button
                           type="button"
                           className="btn btn-sm"
@@ -2988,7 +3938,36 @@ export function ClinicianPage() {
                         </button>
                       )}
                     </div>
-                    {trendsMode === "charts" ? (
+                    {effectiveTrendsMode === "external_result" && !isShare && actor ? (
+                      <ExternalResultsEntryPanel
+                        actor={actor}
+                        patientId={patientId}
+                        onResultRecorded={(updatedChart) => {
+                          setChart(updatedChart);
+                          showWriteBanner(
+                            "External diagnostic result recorded & UCUM-normalized into vault"
+                          );
+                          if (clinicianJwt && canViewClinicalChart) {
+                            loadChart(
+                              patientId,
+                              activeShareSession,
+                              activeAsOf,
+                              clinicianJwt,
+                              undefined,
+                              activeFacilityId
+                            ).catch(() => null);
+                            refreshInBasket(clinicianJwt, activeFacilityId);
+                            if (worklist !== null) {
+                              refreshWorklist(clinicianJwt, activeFacilityId);
+                            }
+                            api
+                              .listPatients(clinicianJwt, activeFacilityId)
+                              .then(setPatients)
+                              .catch(() => null);
+                          }
+                        }}
+                      />
+                    ) : effectiveTrendsMode === "charts" ? (
                       <>
                         <LongitudinalClinicalChart
                           chart={chart}
@@ -3017,18 +3996,31 @@ export function ClinicianPage() {
 
                 {activeView === "notes" && (
                   <>
-                    {!isShare && (
-                      <div className="ws-subtab-bar">
-                        <div className="seg seg-sm" role="tablist" aria-label="Notes and coding views">
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={effectiveNotesSubTab === "visits"}
-                            className={`seg-btn${effectiveNotesSubTab === "visits" ? " is-active" : ""}`}
-                            onClick={() => setNotesSubTab("visits")}
-                          >
-                            Visits &amp; notes
-                          </button>
+                    <div className="ws-subtab-bar">
+                      <div
+                        className="seg seg-sm"
+                        role="tablist"
+                        aria-label="Notes, history and coding views"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveNotesSubTab === "visits"}
+                          className={`seg-btn${effectiveNotesSubTab === "visits" ? " is-active" : ""}`}
+                          onClick={() => setNotesSubTab("visits")}
+                        >
+                          Visits &amp; SOAP
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={effectiveNotesSubTab === "history"}
+                          className={`seg-btn${effectiveNotesSubTab === "history" ? " is-active" : ""}`}
+                          onClick={() => setNotesSubTab("history")}
+                        >
+                          History &amp; amendments
+                        </button>
+                        {!isShare && (
                           <button
                             type="button"
                             role="tab"
@@ -3038,16 +4030,16 @@ export function ClinicianPage() {
                           >
                             E/M MDM &amp; Prior Auth
                           </button>
-                        </div>
+                        )}
                       </div>
-                    )}
+                    </div>
                     {effectiveNotesSubTab === "visits" ? (
                       <EncountersNotesPanel
                         key={patientId}
                         chart={chart}
                         patientId={patientId}
                         clinicianJwt={isShare ? undefined : clinicianJwt}
-                        readOnly={readOnlyMode}
+                        readOnly={readOnlyMode || (!isShare && !hasPerm("sign_encounter_note"))}
                         onCiteClick={inspectProvenance}
                         activeCiteRef={activeCiteRef}
                         onStaged={(p) => {
@@ -3061,13 +4053,30 @@ export function ClinicianPage() {
                         }}
                         onUnauthorized={handleLogout}
                       />
-                    ) : (
+                    ) : effectiveNotesSubTab === "history" ? (
+                      <ChartHistoryAndAmendmentsPanel
+                        actor={isShare ? undefined : actor}
+                        shareSession={activeShareSession}
+                        patientId={patientId}
+                        chart={chart}
+                        readOnly={readOnlyMode || (!isShare && !hasPerm("amend_chart"))}
+                      />
+                    ) : hasPerm("manage_billing") || hasPerm("sign_encounter_note") ? (
                       <CodingAndPriorAuthPanel
                         preview={codingPreview}
                         loading={codingLoading && !codingPreview}
                         error={codingErr}
                         onCiteClick={inspectProvenance}
                       />
+                    ) : (
+                      <section className="card">
+                        <span className="eyebrow">RBAC restricted</span>
+                        <p className="muted" style={{ marginBottom: 0 }}>
+                          E/M MDM coding and Prior Authorization readiness require{" "}
+                          <code>manage_billing</code> or <code>sign_encounter_note</code>{" "}
+                          (Physician role).
+                        </p>
+                      </section>
                     )}
                   </>
                 )}
@@ -3364,8 +4373,14 @@ export function ClinicianPage() {
                 rows={1}
                 aria-label="Ask the chart or draft an order"
                 value={query}
-                disabled={replayMode}
-                placeholder={replayMode ? "Return to Live to ask or draft…" : "Ask the chart or draft an order…"}
+                disabled={replayMode || !canViewClinicalChart}
+                placeholder={
+                  !canViewClinicalChart
+                    ? "Clinical chart permission required…"
+                    : replayMode
+                      ? "Return to Live to ask or draft…"
+                      : "Ask the chart or draft an order…"
+                }
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
@@ -3382,7 +4397,7 @@ export function ClinicianPage() {
                   aria-label={listening ? "Listening" : "Voice dictation"}
                   title={listening ? "Listening…" : "Voice dictation"}
                   onClick={startVoiceDictation}
-                  disabled={replayMode}
+                  disabled={replayMode || !canViewClinicalChart}
                 >
                   <Mic size={15} />
                 </button>
@@ -3391,7 +4406,7 @@ export function ClinicianPage() {
                   className="btn btn-primary btn-sm btn-icon"
                   aria-label="Send"
                   title="Send"
-                  disabled={loading || replayMode || !query.trim()}
+                  disabled={loading || replayMode || !canViewClinicalChart || !query.trim()}
                 >
                   <ArrowUp size={15} />
                 </button>
@@ -3401,7 +4416,16 @@ export function ClinicianPage() {
         </aside>
       </div>
 
-      {!isShare && !replayMode && clinicianJwt && (
+      {!isShare && !replayMode && actor && hasPerm("edit_demographics") && (
+        <PatientRegistrationModal
+          open={showRegistrationModal}
+          actor={actor}
+          onClose={() => setShowRegistrationModal(false)}
+          onRegistered={handlePatientRegistered}
+        />
+      )}
+
+      {!isShare && !replayMode && clinicianJwt && canViewClinicalChart && hasPerm("place_orders") && (
         <QuickRecordModal
           open={quickRecord !== null && !paletteOpen}
           mode={quickRecord ?? "vitals"}
@@ -3595,11 +4619,16 @@ export function ClinicianPage() {
             </section>
 
             <section className="ws-dev-section">
-              <span className="eyebrow">Session</span>
+              <span className="eyebrow">Session &amp; multi-facility ABAC</span>
               <div className="ws-dev-row">
-                <span className="status status-ok">Clinician JWT active</span>
+                <span className="status status-ok">Staff JWT active</span>
+                <span className="tag">{ROLE_LABELS[actorRole]}</span>
                 <span className="mono muted">{loginId}</span>
               </div>
+              <label className="ws-dev-field">
+                Active facility (X-Facility-Id)
+                {facilitySelect}
+              </label>
               <div className="ws-dev-row">
                 <span className="muted">{clinicianName}</span>
                 <button type="button" className="btn btn-sm" onClick={handleLogout}>
@@ -3645,20 +4674,45 @@ export function ClinicianPage() {
             <section className="ws-dev-section">
               <span className="eyebrow">Clinician MCP</span>
               <div className="notice notice-info">
-                Read-only + deterministic safety check — no autonomous prescribing.
+                Audience-bound token (<code>/mcp/clinician</code>) · Read-only + deterministic
+                safety check — no autonomous prescribing.
               </div>
               <p className="muted">
                 Connect Claude Desktop, Cursor, or an internal clinical copilot over Streamable HTTP
-                using your active clinician JWT. Patient tokens are rejected (<code>401</code>), and
-                no write or order-signing tools are exposed.
+                using a short-lived, audience-bound MCP JWT minted via{" "}
+                <code>POST /api/v1/auth/clinician/mcp-token</code>. Raw web session tokens and
+                patient tokens are rejected (<code>401</code>), and exposed tools are filtered by
+                your staff role.
               </p>
+              {!canMintClinicianMcp && (
+                <div className="notice notice-watch">
+                  <ShieldAlert size={15} />
+                  <span>
+                    Clinician MCP tokens require <code>view_clinical_chart</code> or{" "}
+                    <code>manage_admin</code> permission (unavailable for{" "}
+                    {ROLE_LABELS[actorRole]}).
+                  </span>
+                </div>
+              )}
+              {mcpErr && <div className="notice notice-critical">{mcpErr}</div>}
               <div className="ws-dev-row">
                 <span className="ws-dev-label">
                   Streamable HTTP config · <code>/mcp/clinician</code>
                 </span>
-                <button type="button" className="btn btn-sm" onClick={handleCopyMcpConfig}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!canMintClinicianMcp || mcpIssuing}
+                  onClick={handleCopyMcpConfig}
+                >
                   {mcpCopied ? <Check size={14} /> : <Copy size={14} />}
-                  {mcpCopied ? "Copied" : "Copy JSON"}
+                  {mcpIssuing
+                    ? "Minting…"
+                    : mcpCopied
+                      ? "Minted & Copied"
+                      : mcpToken
+                        ? "Re-mint & Copy JSON"
+                        : "Mint & Copy JSON"}
                 </button>
               </div>
               <pre className="code-box">{clinicianMcpConfigJson}</pre>

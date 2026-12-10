@@ -1,10 +1,27 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: nextehr
+      POSTGRES_PASSWORD: "${NEXTEHR_PG_PASSWORD:-nextehr_dev_pass}"
+      POSTGRES_DB: nextehr
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - nextehr-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nextehr -d nextehr"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   nextehr-server:
     build: .
     ports:
       - "127.0.0.1:8080:8080"
     environment:
       NEXTEHR_ADDR: "0.0.0.0:8080"
+      NEXTEHR_DATABASE_URL: "${NEXTEHR_DATABASE_URL:-postgres://nextehr:nextehr_dev_pass@postgres:5432/nextehr}"
       NEXTEHR_DB_PATH: "/data/nextehr.db"
       NEXTEHR_DATA_CLASS: "synthetic_only"
       NEXTEHR_PUBLIC_BASE_URL: "http://localhost:5173"
@@ -12,6 +29,9 @@ services:
       NEXTEHR_FHIR_VENDOR: "${NEXTEHR_FHIR_VENDOR:-helios_hfs}"
     volumes:
       - nextehr-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   helios-hfs:
     image: ghcr.io/heliossoftware/hfs:latest
@@ -27,7 +47,7 @@ services:
       - /app/node_modules
     environment:
       VITE_API_PROXY_TARGET: "http://nextehr-server:8080"
-    command: sh -c "npm install && npm run dev -- --host 0.0.0.0"
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
     ports:
       - "127.0.0.1:5173:5173"
     depends_on:
@@ -35,3 +55,4 @@ services:
 
 volumes:
   nextehr-data:
+  nextehr-pgdata:

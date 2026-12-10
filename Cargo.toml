@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["NextEHR Contributors"]
@@ -38,3 +38,9 @@ schemars = "1.0"
 aes-gcm = "0.10"
 base64 = "0.22"
 ring = "0.17"
+# NOTE: the `sqlx` facade crate cannot be used alongside `rusqlite 0.43` because its
+# optional `sqlx-sqlite` dependency declares `links = "sqlite3"` (libsqlite3-sys 0.30)
+# and cargo rejects duplicate `links` even for disabled optional deps. We depend on
+# the Postgres driver + core directly: zero sqlite in sqlx, zero openssl, zero aws-lc.
+sqlx-core = { version = "0.8.6", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json", "chrono", "uuid"] }
+sqlx-postgres = { version = "0.8.6", default-features = false, features = ["json", "chrono", "uuid"] }

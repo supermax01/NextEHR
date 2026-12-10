@@ -11,21 +11,46 @@ env:
 
 jobs:
   rust:
-    name: Rust Fmt, Clippy, Tests & 16-Gate Eval
+    name: Rust Fmt, Clippy, Guards, Tests & 17-Gate Eval (SQLite + PostgreSQL 16)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: nextehr
+          POSTGRES_PASSWORD: nextehr_ci_pass
+          POSTGRES_DB: nextehr_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nextehr -d nextehr_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      NEXTEHR_REQUIRE_POSTGRES: "1"
+      NEXTEHR_TEST_POSTGRES_URL: "postgres://nextehr:nextehr_ci_pass@127.0.0.1:5432/nextehr_test"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Verify pure-Rust crypto, PG16 BIGINT DDL & v1.0.0 hygiene guards
+        run: |
+          ! cargo tree --locked -i aws-lc-sys
+          ! cargo tree --locked -i openssl-sys
+          test "$(cargo tree --locked -i libsqlite3-sys | grep -Eo 'libsqlite3-sys v[0-9.]+' | sort -u | wc -l | tr -d ' ')" = "1"
+          ! grep -rnE 'unimplemented!\(|todo!\(' crates/nextehr-server/src/pg_store.rs
+          ! grep -rnE '\bINTEGER\b' crates/nextehr-server/src/pg_store.rs
+          ! grep -rn '0\.9\.0' crates/
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run workspace unit tests
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace unit tests (SQLite + PostgreSQL 16)
         run: cargo test --workspace --locked
-      - name: Run 16-gate safety, security & interop eval harness
+      - name: Run 17-gate safety, security, RBAC & dual-engine eval harness
         run: cargo run --locked -p nextehr-eval
 
   frontend:
