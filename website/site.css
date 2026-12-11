@@ -5,25 +5,8 @@
 }
 
 /* ---------------------------------------------------------------- shared labels & marks */
-.wordmark-square {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  color: var(--vermilion);
-  background: none;
-  flex: none;
-}
-
 .nav__logo {
   font-weight: 400;
-}
-
-.nav__logo svg.wordmark-square {
-  width: 10px;
-  height: 10px;
-  color: var(--vermilion);
-  background: none;
-  flex: none;
 }
 
 .mono-label {

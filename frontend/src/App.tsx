@@ -15,7 +15,6 @@ function TopBar() {
   return (
     <header className="topbar">
       <Link to="/" className="brand" aria-label="NextEHR home">
-        <span className="brand-mark" aria-hidden="true" />
         <span className="brand-name">NextEHR</span>
         <span className="brand-sub">Clinical OS</span>
       </Link>

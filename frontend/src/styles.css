@@ -713,13 +713,6 @@
     align-items: baseline;
     gap: 10px;
   }
-  .brand-mark {
-    width: 8px;
-    height: 8px;
-    border-radius: 2px;
-    background: var(--accent);
-    align-self: center;
-  }
   .brand-name {
     font: 500 19px/24px var(--font-serif);
     letter-spacing: -0.01em;
