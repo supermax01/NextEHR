@@ -16,3 +16,7 @@ frontend/dist/
 .idea/
 .DS_Store
 .taste-skill/
+
+# Python
+__pycache__/
+*.py[cod]
