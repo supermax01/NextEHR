@@ -5,6 +5,16 @@ const proxyTarget = process.env.VITE_API_PROXY_TARGET ?? "http://127.0.0.1:8080"
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "react-router-dom"],
+          "lucide-vendor": ["lucide-react"],
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

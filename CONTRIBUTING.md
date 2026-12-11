@@ -29,10 +29,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 # 2. Run workspace unit tests (87/87)
 cargo test --workspace --locked
 
-# 3. Run the 19-gate clinical safety, privacy, cryptography, voice/ASR & OpenAI/MCP eval harness
+# 3. Run the 20-gate clinical safety, privacy, cryptography, voice/ASR & OpenAI/MCP eval harness
 cargo run --locked -p nextehr-eval
 
-#    Include PostgreSQL 16 parity for Gates 17-18 (149/149 checks total)
+#    Include PostgreSQL 16 parity for Gates 17-18 (155/155 checks total)
 NEXTEHR_REQUIRE_POSTGRES=1 \
   NEXTEHR_TEST_POSTGRES_URL=postgres://nextehr:nextehr_dev_pass@127.0.0.1:5432/nextehr \
   cargo run --locked -p nextehr-eval
@@ -41,7 +41,7 @@ NEXTEHR_REQUIRE_POSTGRES=1 \
 cd frontend && npm ci && npm run build
 ```
 
-All 19 evaluation gates (`132/132` SQLite checks, or `149/149` checks with PostgreSQL 16 parity), formatting/Clippy checks, and `87/87` workspace unit tests must pass without regressions before merging.
+All 20 evaluation gates (`138/138` SQLite checks, or `155/155` checks with PostgreSQL 16 parity), formatting/Clippy checks, and `87/87` workspace unit tests must pass without regressions before merging.
 
 ## Reporting Security Issues
 

@@ -1687,11 +1687,17 @@ pub struct TeachBackItem {
     pub confirmed: bool,
 }
 
+fn default_pvs_language() -> String {
+    "en".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PatientVisitSummary {
     pub summary_id: String,
     pub conversation_id: String,
     pub patient_id: String,
+    #[serde(default = "default_pvs_language")]
+    pub language: String,
     pub title: String,
     pub visit_date: String,
     pub plain_language_grade: f64,
@@ -2329,6 +2335,7 @@ pub fn build_patient_visit_summary(
         summary_id: format!("pvs-{}", conversation_id),
         conversation_id: conversation_id.to_string(),
         patient_id: chart.patient_id.clone(),
+        language: "en".to_string(),
         title: format!("Your Visit Summary — {}", chart.safety_banner.patient_name),
         visit_date: now.format("%Y-%m-%d").to_string(),
         plain_language_grade: 6.5,
@@ -2345,6 +2352,160 @@ pub fn build_patient_visit_summary(
     };
 
     scrub_sensitive_from_summary(&raw_summary, utterances, allow_sensitive_override)
+}
+
+/// Translates core plain-language Patient Visit Summary sections (title, discussion points,
+/// medication action instructions, LASA warnings, next steps, urgent 911 cues, and Teach-Back
+/// prompts) into Spanish when the patient's pre-visit agenda requests Spanish (`"es"`,
+/// `"Spanish"`, `"Español"`). Always runs on already sensitivity-scrubbed summaries so
+/// zero Part 2 / GDIS content is introduced.
+pub fn localize_patient_visit_summary(
+    mut pvs: PatientVisitSummary,
+    preferred_language: &str,
+) -> PatientVisitSummary {
+    let low = preferred_language.trim().to_lowercase();
+    let is_spanish = low == "es"
+        || low.starts_with("es-")
+        || low.contains("spanish")
+        || low.contains("español")
+        || low.contains("espanol");
+    if !is_spanish {
+        if pvs.language.trim().is_empty() {
+            pvs.language = "en".to_string();
+        }
+        return pvs;
+    }
+
+    pvs.language = "es".to_string();
+    if let Some((_, patient_suffix)) = pvs.title.split_once("—") {
+        pvs.title = format!("Resumen de su visita —{}", patient_suffix);
+    } else {
+        pvs.title = "Resumen de su visita".to_string();
+    }
+
+    pvs.discussed_points = pvs
+        .discussed_points
+        .into_iter()
+        .map(|pt| {
+            if pt.contains("kidney numbers") {
+                "Revisamos sus análisis de sangre y función renal hoy.".to_string()
+            } else if pt.contains("health history") {
+                "Revisamos su historial médico y sus síntomas de hoy.".to_string()
+            } else if pt.contains("question(s) from your visit list") {
+                "Conversamos sobre sus preguntas preparadas antes de la consulta.".to_string()
+            } else {
+                pt
+            }
+        })
+        .collect();
+
+    for m in &mut pvs.medication_actions {
+        m.instructions = match m.action {
+            MedicationActionType::Avoid => {
+                "Evitar: No tome este medicamento. Su equipo médico lo bloqueó por su seguridad."
+                    .to_string()
+            }
+            MedicationActionType::Continue => {
+                if m.instructions.contains("Do not stop suddenly") {
+                    "Seguir tomando según indicaciones. No lo suspenda de repente sin plan médico."
+                        .to_string()
+                } else {
+                    format!(
+                        "Seguir tomando según indicaciones ({}).",
+                        m.instructions.trim_end_matches('.')
+                    )
+                }
+            }
+            MedicationActionType::Hold => {
+                "Pausar este medicamento hasta que su equipo médico indique reiniciarlo."
+                    .to_string()
+            }
+            MedicationActionType::Stop => {
+                "Suspender este medicamento y pedir en la farmacia detener resurtidos.".to_string()
+            }
+            MedicationActionType::Adjust => {
+                format!("Dosis ajustada: {}.", m.instructions.trim_end_matches('.'))
+            }
+            MedicationActionType::Start => {
+                format!(
+                    "Nuevo medicamento (una vez firmado por su médico): {}.",
+                    m.instructions.trim_end_matches('.')
+                )
+            }
+        };
+    }
+
+    pvs.next_steps = pvs
+        .next_steps
+        .into_iter()
+        .map(|s| {
+            if s.contains("blood or urine lab tests") {
+                "Complete los análisis de sangre u orina solicitados en la consulta de hoy."
+                    .to_string()
+            } else if s.contains("Bring all medicine bottles") {
+                "Traiga todos los frascos de sus medicamentos y su registro de síntomas a su próxima cita."
+                    .to_string()
+            } else if s.contains("turn off auto refills") {
+                "Pida en su farmacia cancelar el resurtido automático de los medicamentos suspendidos."
+                    .to_string()
+            } else {
+                s
+            }
+        })
+        .collect();
+
+    pvs.urgent_care_signs = pvs
+        .urgent_care_signs
+        .into_iter()
+        .map(|s| {
+            if s.starts_with("URGENT:") {
+                "URGENTE: Hoy mencionó síntomas de emergencia. Llame al 911 o vaya a urgencias de inmediato."
+                    .to_string()
+            } else if s.contains("chest pain") {
+                "Llame al 911 de inmediato si tiene dolor de pecho, falta de aire, desmayo o signos de derrame cerebral."
+                    .to_string()
+            } else if s.contains("ibuprofen or naproxen") {
+                "No compre analgésicos sin receta como ibuprofeno o naproxeno; pueden dañar sus riñones."
+                    .to_string()
+            } else if s.contains("weight goes up") {
+                "Llame a la clínica si sube 3 libras en un día o 5 libras en una semana."
+                    .to_string()
+            } else {
+                s
+            }
+        })
+        .collect();
+
+    for tb in &mut pvs.teach_back_items {
+        match tb.item_id.as_str() {
+            "tb-avoid-blocked" => {
+                tb.topic = "Medicamentos que debe evitar".to_string();
+                tb.question_prompt =
+                    "Con sus propias palabras, ¿qué medicamentos decidimos NO usar hoy y por qué?"
+                        .to_string();
+            }
+            "tb-no-abrupt-stop" => {
+                tb.topic = "No suspender medicamento crítico".to_string();
+                tb.question_prompt =
+                    "¿Qué hará antes de cambiar o suspender este medicamento en casa?".to_string();
+            }
+            "tb-lasa-bottle-check" => {
+                tb.topic = "Revisar el nombre exacto en la farmacia".to_string();
+                tb.question_prompt =
+                    "Cuando recoja su medicamento, ¿cómo confirmará el nombre exacto con su farmacéutico?"
+                        .to_string();
+            }
+            "tb-warning-signs" => {
+                tb.topic = "Señales de alarma en casa".to_string();
+                tb.question_prompt =
+                    "¿Qué síntomas en casa significan que debe llamar a la clínica o al 911 de inmediato?"
+                        .to_string();
+            }
+            _ => {}
+        }
+    }
+
+    pvs
 }
 
 // ============================================================================
@@ -2795,6 +2956,7 @@ mod tests {
             summary_id: "pvs-1".to_string(),
             conversation_id: "conv-1".to_string(),
             patient_id: "patient-maria-garcia".to_string(),
+            language: "en".to_string(),
             title: "Your Visit Summary".to_string(),
             visit_date: "2026-12-10".to_string(),
             plain_language_grade: 6.0,
@@ -2826,5 +2988,16 @@ mod tests {
         let overridden = scrub_sensitive_from_summary(&raw_pvs, &utts, true);
         assert_eq!(overridden.discussed_points.len(), 2);
         assert_eq!(overridden.redacted_sensitive_count, 0);
+
+        let localized = localize_patient_visit_summary(scrubbed, "Spanish");
+        assert_eq!(localized.language, "es");
+        assert!(localized.title.starts_with("Resumen de su visita"));
+        assert!(localized.urgent_care_signs[0].contains("Llame al 911"));
+        assert!(
+            !localized
+                .combined_plain_text()
+                .to_lowercase()
+                .contains("buprenorphine")
+        );
     }
 }

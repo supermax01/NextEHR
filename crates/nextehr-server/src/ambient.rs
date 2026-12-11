@@ -15,7 +15,8 @@ use nextehr_core::conversation::{
     annotate_utterances_sensitivity_and_red_flags, build_linked_soap_note,
     build_patient_visit_summary, capitalize_drug_name, clause_window_around,
     default_visit_agenda_for_patient, detect_lasa_pairs, extract_spoken_medication_intents,
-    match_agenda_coverage, parse_diarized_transcript, parse_dose_and_sig_window,
+    localize_patient_visit_summary, match_agenda_coverage, parse_diarized_transcript,
+    parse_dose_and_sig_window,
 };
 use nextehr_core::lexicon::ClinicalLexicon;
 use nextehr_core::redacted::DataClass;
@@ -1330,17 +1331,25 @@ pub fn analyze_encounter_conversation(
         &red_flag_alerts,
         &unaddressed_care_gaps,
     );
-    let patient_visit_summary = build_patient_visit_summary(
-        &conversation_id,
-        chart,
-        lexicon,
-        &utterances,
-        &agenda_coverage,
-        &medication_alerts,
-        &red_flag_alerts,
-        &effective_readset,
-        req.allow_sensitive_in_pvs,
-        now,
+    let preferred_language = req
+        .agenda
+        .as_ref()
+        .map(|a| a.preferred_language.as_str())
+        .unwrap_or("en");
+    let patient_visit_summary = localize_patient_visit_summary(
+        build_patient_visit_summary(
+            &conversation_id,
+            chart,
+            lexicon,
+            &utterances,
+            &agenda_coverage,
+            &medication_alerts,
+            &red_flag_alerts,
+            &effective_readset,
+            req.allow_sensitive_in_pvs,
+            now,
+        ),
+        preferred_language,
     );
 
     let max_med_verdict = medication_alerts

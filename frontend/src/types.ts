@@ -1938,6 +1938,7 @@ export interface PatientVisitSummary {
   summary_id: string;
   conversation_id: string;
   patient_id: string;
+  language?: string;
   title: string;
   visit_date: string;
   plain_language_grade: number;

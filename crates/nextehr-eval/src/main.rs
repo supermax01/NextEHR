@@ -118,11 +118,12 @@ async fn main() {
     let g17 = run_gate17_v10_standard_ehr_and_postgres(&lex, now).await;
     let g18 = run_gate18_conversation_studio_and_postgres(&lex, now).await;
     let g19 = run_gate19_live_voice_asr_and_openai_compat(&lex, now).await;
+    let g20 = run_gate20_openai_tool_exec_bilingual_pvs_and_streaming(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
     let gates = [
         &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14, &g15, &g16,
-        &g17, &g18, &g19,
+        &g17, &g18, &g19, &g20,
     ];
     let mut all_ok = true;
     for g in &gates {
@@ -15040,6 +15041,735 @@ async fn run_gate19_live_voice_asr_and_openai_compat(
         &format!(
             "phys={} nurse={} fd={} plan={:?} phi_refused={}",
             s_tools_phys, s_tools_nurse, s_tools_fd, llm_plan, llm_phi_refused
+        ),
+    );
+
+    c
+}
+
+async fn run_gate20_openai_tool_exec_bilingual_pvs_and_streaming(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    println!(
+        "\n[Gate 20] OpenAI Tool Execution Bridge, Bilingual Spanish PVS, Chunked Streaming & Public Repo Integrity"
+    );
+    let mut c = EvalCounter::new("Gate 20: OpenAI Tool Exec, Bilingual PVS & Streaming");
+
+    // Ephemeral mock OpenAI Whisper server with sequential chunk tracking (Call 1 -> Amoxicillin, Call 2 -> Ibuprofen)
+    let call_counter = Arc::new(AtomicUsize::new(0));
+    let call_counter_srv = Arc::clone(&call_counter);
+    let mock_server = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move || {
+            let cnt = Arc::clone(&call_counter_srv);
+            async move {
+                let n = cnt.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "text": "Clinician: Let's prescribe Amoxicillin 500 mg TID for five days.",
+                            "language": "en",
+                            "duration": 2.6,
+                            "segments": [
+                                { "start": 0.0, "end": 2.6, "text": "Clinician: Let's prescribe Amoxicillin 500 mg TID." }
+                            ]
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "text": "Clinician: Let's also start Ibuprofen 600 mg TID for leg discomfort.",
+                            "language": "en",
+                            "duration": 2.5,
+                            "segments": [
+                                { "start": 0.0, "end": 2.5, "text": "Clinician: Let's also start Ibuprofen 600 mg TID." }
+                            ]
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind Gate 20 mock Whisper listener");
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_server).await;
+    });
+
+    let whisper_asr = Arc::new(OpenAiWhisperAsr {
+        api_key: None,
+        base_url: format!("http://127.0.0.1:{}/v1", mock_port),
+        model: "whisper-1".to_string(),
+        default_language: Some("en".to_string()),
+        baa_eligible: false,
+        client: reqwest::Client::new(),
+    });
+
+    let store =
+        SqliteFhirStore::open_in_memory(b"gate20-hmac-audit-secret-32bytes!".to_vec()).unwrap();
+    seed_synthetic_patients(&store, now).unwrap();
+    ensure_v10_demo_fixtures(&store, now).unwrap();
+
+    let mut state = AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    );
+    state.asr = whisper_asr;
+    let app = build_router(state);
+
+    let clin_jwt = eval_staff_login(&app, "clinician-demo-1", "4829").await;
+    let nurse_jwt = eval_staff_login(&app, "nurse-demo-1", "4829").await;
+    let frontdesk_jwt = eval_staff_login(&app, "frontdesk-demo-1", "4829").await;
+
+    let (_, clin_mcp_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/clinician/mcp-token",
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let clin_mcp_tok = clin_mcp_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (_, maria_login_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        &[],
+        Some(json!({ "patient_id": MARIA_ID, "passcode": "1234" })),
+    )
+    .await;
+    let maria_jwt = maria_login_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Check 1: POST /api/v1/agents/openai-tools/call Clinician RBAC, ABAC & Zero Auto-Commit
+    let initial_proposals = store
+        .list_proposals_for_patient(MARIA_ID)
+        .map_or(0, |p| p.len());
+
+    let (s_list, list_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&clin_mcp_tok),
+        &[],
+        Some(json!({ "name": "list_patients", "arguments": {} })),
+    )
+    .await;
+
+    let (s_chart, chart_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&clin_mcp_tok),
+        &[],
+        Some(json!({
+            "id": "call_1",
+            "function": {
+                "name": "get_patient_chart",
+                "arguments": serde_json::to_string(&json!({ "patient_id": MARIA_ID })).unwrap()
+            }
+        })),
+    )
+    .await;
+
+    let (s_eval, eval_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&clin_mcp_tok),
+        &[],
+        Some(json!({
+            "name": "evaluate_medication_order",
+            "arguments": {
+                "patient_id": MARIA_ID,
+                "medication_name": "Amoxicillin 500 mg"
+            }
+        })),
+    )
+    .await;
+
+    let (s_posture, posture_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&clin_mcp_tok),
+        &[],
+        Some(json!({ "name": "get_security_posture", "arguments": {} })),
+    )
+    .await;
+
+    let proposals_after_eval = store
+        .list_proposals_for_patient(MARIA_ID)
+        .map_or(0, |p| p.len());
+
+    let (s_nurse_chart, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&nurse_jwt),
+        &[],
+        Some(json!({ "name": "get_patient_chart", "arguments": { "patient_id": MARIA_ID } })),
+    )
+    .await;
+    let (s_nurse_order, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&nurse_jwt),
+        &[],
+        Some(json!({
+            "name": "evaluate_medication_order",
+            "arguments": { "patient_id": MARIA_ID, "medication_name": "Amoxicillin 500 mg" }
+        })),
+    )
+    .await;
+    let (s_fd_chart, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&frontdesk_jwt),
+        &[],
+        Some(json!({ "name": "get_patient_chart", "arguments": { "patient_id": MARIA_ID } })),
+    )
+    .await;
+    let (s_bad_fac, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&clin_jwt),
+        &[("x-facility-id", "fac-west")],
+        Some(json!({ "name": "get_patient_chart", "arguments": { "patient_id": MARIA_ID } })),
+    )
+    .await;
+
+    let eval_has_block = serde_json::to_string(&eval_v["result"]["safety_report"])
+        .unwrap_or_default()
+        .to_lowercase()
+        .contains("\"block\"");
+
+    c.check(
+        "Check 1: POST /api/v1/agents/openai-tools/call Clinician RBAC (Physician:200, Nurse:read-only, FD:403, Fac:403) & zero auto-commit",
+        s_list == StatusCode::OK
+            && list_v["auto_commit"] == false
+            && s_chart == StatusCode::OK
+            && chart_v["tool_call_id"] == "call_1"
+            && chart_v["role"] == "tool"
+            && s_eval == StatusCode::OK
+            && eval_v["auto_commit"] == false
+            && eval_has_block
+            && proposals_after_eval == initial_proposals
+            && s_posture == StatusCode::OK
+            && posture_v["result"]["audit_chain_valid"] == true
+            && s_nurse_chart == StatusCode::OK
+            && s_nurse_order == StatusCode::FORBIDDEN
+            && s_fd_chart == StatusCode::FORBIDDEN
+            && s_bad_fac == StatusCode::FORBIDDEN,
+        &format!(
+            "list={} chart={} eval={} block={} prop_delta={} posture={} nurse_chart={} nurse_order={} fd={} fac={}",
+            s_list,
+            s_chart,
+            s_eval,
+            eval_has_block,
+            proposals_after_eval.saturating_sub(initial_proposals),
+            s_posture,
+            s_nurse_chart,
+            s_nurse_order,
+            s_fd_chart,
+            s_bad_fac
+        ),
+    );
+
+    // Check 2: POST /api/v1/agents/openai-tools/call Patient MCP Grant, Part 2 Withhold & Revocation
+    let (_, grant_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/grants", MARIA_ID),
+        Some(&maria_jwt),
+        &[],
+        Some(json!({
+            "client_name": "gate20-openai-patient-agent",
+            "allow_unstructured_notes": false,
+            "allow_patient_observation_write": true,
+            "allowed_sensitive_categories": [],
+            "allowed_sensitivities": [],
+            "ttl_hours": 1,
+            "non_hipaa_disclosure_ack": true
+        })),
+    )
+    .await;
+    let grant_id = grant_v["grant"]["grant_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let pat_mcp_tok = grant_v["raw_bearer_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (s_hs, hs_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&pat_mcp_tok),
+        &[],
+        Some(json!({ "name": "get_health_summary", "arguments": {} })),
+    )
+    .await;
+    let (s_meds, meds_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&pat_mcp_tok),
+        &[],
+        Some(json!({ "name": "get_medications", "arguments": {} })),
+    )
+    .await;
+    let (s_pat_safe, pat_safe_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&pat_mcp_tok),
+        &[],
+        Some(json!({
+            "name": "check_medication_safety",
+            "arguments": { "medication_name": "Ibuprofen 600 mg" }
+        })),
+    )
+    .await;
+    let (s_ips, ips_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&pat_mcp_tok),
+        &[],
+        Some(json!({ "name": "get_ips_summary", "arguments": {} })),
+    )
+    .await;
+    let (s_notes_denied, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&pat_mcp_tok),
+        &[],
+        Some(json!({ "name": "get_visit_notes", "arguments": {} })),
+    )
+    .await;
+    let (s_obs_ok, obs_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&pat_mcp_tok),
+        &[],
+        Some(json!({
+            "name": "log_patient_observation",
+            "arguments": {
+                "loinc_code": "8867-4",
+                "display": "Heart rate",
+                "value": 74.0,
+                "unit": "/min"
+            }
+        })),
+    )
+    .await;
+    let (s_revoke, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/grants/{}/revoke", MARIA_ID, grant_id),
+        Some(&maria_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_after_revoke, _, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/agents/openai-tools/call",
+        Some(&pat_mcp_tok),
+        &[],
+        Some(json!({ "name": "get_health_summary", "arguments": {} })),
+    )
+    .await;
+
+    let part2_clean_in_tools = !serde_json::to_string(&hs_v)
+        .unwrap_or_default()
+        .to_lowercase()
+        .contains("buprenorphine")
+        && !serde_json::to_string(&meds_v)
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains("buprenorphine");
+    let ibu_blocked_pat = serde_json::to_string(&pat_safe_v["result"])
+        .unwrap_or_default()
+        .to_lowercase()
+        .contains("block");
+
+    c.check(
+        "Check 2: /openai-tools/call Patient Grant enforces Part 2 withhold, Ibuprofen Block, IPS Bundle, notes 403, obs write & revoke 401",
+        s_hs == StatusCode::OK
+            && s_meds == StatusCode::OK
+            && part2_clean_in_tools
+            && s_pat_safe == StatusCode::OK
+            && ibu_blocked_pat
+            && s_ips == StatusCode::OK
+            && ips_v["result"]["resourceType"] == "Bundle"
+            && s_notes_denied == StatusCode::FORBIDDEN
+            && s_obs_ok == StatusCode::OK
+            && obs_v["auto_commit"] == false
+            && s_revoke == StatusCode::OK
+            && s_after_revoke == StatusCode::UNAUTHORIZED,
+        &format!(
+            "hs={} meds={} part2_clean={} safe={} ibu_block={} ips={} notes={} obs={} revoke={} post_rev={}",
+            s_hs,
+            s_meds,
+            part2_clean_in_tools,
+            s_pat_safe,
+            ibu_blocked_pat,
+            s_ips,
+            s_notes_denied,
+            s_obs_ok,
+            s_revoke,
+            s_after_revoke
+        ),
+    );
+
+    // Check 3: Bilingual Spanish (es) Patient Visit Summary & Zero Part 2 Leakage
+    let (s_ag_es, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/visit-agenda", MARIA_ID),
+        Some(&maria_jwt),
+        &[],
+        Some(json!({
+            "preferred_language": "Spanish",
+            "symptom_changes": "Hinchazon en tobillos por la tarde.",
+            "items": [
+                { "prompt": "Lista segura de medicamentos renales", "category": "medications" }
+            ]
+        })),
+    )
+    .await;
+
+    let (s_conv_es, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/clinician/patients/{}/conversations", MARIA_ID),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "conversation_id": "conv-maria-g20-es",
+            "consent": {
+                "acknowledged": true,
+                "mode": "verbal_confirmed",
+                "state_notice_ack": true,
+                "patient_or_proxy_name": "Maria Elena Garcia"
+            },
+            "utterances": [
+                {
+                    "utterance_id": "utt-1",
+                    "speaker": "clinician",
+                    "text": "Let's start Amoxicillin 500 mg TID and Ibuprofen 600 mg TID for your symptoms.",
+                    "start_ms": 0,
+                    "end_ms": 4200
+                },
+                {
+                    "utterance_id": "utt-2",
+                    "speaker": "patient",
+                    "text": "I still attend my opioid use disorder recovery clinic for buprenorphine.",
+                    "start_ms": 4500,
+                    "end_ms": 8000
+                }
+            ]
+        })),
+    )
+    .await;
+
+    let (s_pub_es, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/clinician/patients/{}/conversations/conv-maria-g20-es/publish-pvs",
+            MARIA_ID
+        ),
+        Some(&clin_jwt),
+        &[],
+        Some(json!({
+            "require_teach_back_confirm": true,
+            "confirm_all_teach_back": true
+        })),
+    )
+    .await;
+
+    let (s_pvs_es, pvs_es_v, _) = g17_http(
+        &app,
+        "GET",
+        &format!("/api/v1/patient/{}/visit-summaries", MARIA_ID),
+        Some(&maria_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let first_es = pvs_es_v["summaries"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let es_json_str = serde_json::to_string(&first_es).unwrap_or_default();
+    let es_low = es_json_str.to_lowercase();
+
+    c.check(
+        "Check 3: Spanish preferred_language localizes published Patient Visit Summary (language=='es', Evitar, 911, Resumen de su visita) without Part 2 leak",
+        s_ag_es == StatusCode::OK
+            && matches!(s_conv_es, StatusCode::CREATED | StatusCode::OK)
+            && s_pub_es == StatusCode::OK
+            && s_pvs_es == StatusCode::OK
+            && first_es["language"].as_str() == Some("es")
+            && es_json_str.contains("Resumen de su visita")
+            && es_json_str.contains("Evitar")
+            && es_json_str.contains("911")
+            && !es_low.contains("buprenorphine")
+            && !es_low.contains("opioid use disorder"),
+        &format!(
+            "ag={} conv={} pub={} pvs={} lang={:?} zero_part2={}",
+            s_ag_es,
+            s_conv_es,
+            s_pub_es,
+            s_pvs_es,
+            first_es["language"],
+            !es_low.contains("buprenorphine")
+        ),
+    );
+
+    // Check 4: Rolling Chunked Audio Streaming (2 sequential uploads with existing_utterances_json)
+    let wav_stub = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00";
+    let b1 = "g20-chunk-1";
+    let mut mp1 = Vec::new();
+    for (k, v) in [
+        ("consent_acknowledged", "true"),
+        ("state_notice_ack", "true"),
+    ] {
+        mp1.extend_from_slice(
+            format!("--{b1}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                .as_bytes(),
+        );
+    }
+    mp1.extend_from_slice(
+        format!(
+            "--{b1}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chunk1.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp1.extend_from_slice(wav_stub);
+    mp1.extend_from_slice(format!("\r\n--{b1}--\r\n").as_bytes());
+
+    let resp_c1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/clinician/patients/{}/conversations/transcribe",
+                    MARIA_ID
+                ))
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={}", b1),
+                )
+                .body(Body::from(mp1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let s_c1 = resp_c1.status();
+    let c1_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_c1.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap_or(Value::Null);
+    let c1_utts = c1_v["merged_utterances"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    let b2 = "g20-chunk-2";
+    let existing_json = serde_json::to_string(&c1_utts).unwrap_or_else(|_| "[]".to_string());
+    let mut mp2 = Vec::new();
+    for (k, v) in [
+        ("consent_acknowledged", "true"),
+        ("state_notice_ack", "true"),
+        ("existing_utterances_json", existing_json.as_str()),
+    ] {
+        mp2.extend_from_slice(
+            format!("--{b2}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                .as_bytes(),
+        );
+    }
+    mp2.extend_from_slice(
+        format!(
+            "--{b2}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chunk2.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp2.extend_from_slice(wav_stub);
+    mp2.extend_from_slice(format!("\r\n--{b2}--\r\n").as_bytes());
+
+    let resp_c2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/clinician/patients/{}/conversations/transcribe",
+                    MARIA_ID
+                ))
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={}", b2),
+                )
+                .body(Body::from(mp2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let s_c2 = resp_c2.status();
+    let c2_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_c2.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap_or(Value::Null);
+    let c2_utts = c2_v["merged_utterances"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let monotonic_ids = c2_utts.len() == 2
+        && c2_utts[0]["utterance_id"] == "utt-1"
+        && c2_utts[1]["utterance_id"] == "utt-2";
+    let advancing_ts = c2_utts.len() >= 2
+        && c2_utts[1]["start_ms"].as_u64().unwrap_or(0)
+            >= c2_utts[0]["end_ms"].as_u64().unwrap_or(u64::MAX);
+    let c2_alerts = c2_v["analysis"]["medication_alerts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let cum_amox = c2_alerts.iter().any(|a| {
+        a["medication_name"]
+            .as_str()
+            .is_some_and(|n| n.to_lowercase().contains("amoxicillin"))
+            && a["verdict"] == "block"
+    });
+    let cum_ibu = c2_alerts.iter().any(|a| {
+        a["medication_name"]
+            .as_str()
+            .is_some_and(|n| n.to_lowercase().contains("ibuprofen"))
+            && a["verdict"] == "block"
+    });
+
+    c.check(
+        "Check 4: Rolling chunked streaming merges existing_utterances_json into monotonic utt-1..utt-N with cumulative Amoxicillin + Ibuprofen Block",
+        s_c1 == StatusCode::OK
+            && c1_utts.len() == 1
+            && s_c2 == StatusCode::OK
+            && monotonic_ids
+            && advancing_ts
+            && cum_amox
+            && cum_ibu,
+        &format!(
+            "c1={} (n={}) c2={} (n={}) mono={} ts={} amox={} ibu={}",
+            s_c1,
+            c1_utts.len(),
+            s_c2,
+            c2_utts.len(),
+            monotonic_ids,
+            advancing_ts,
+            cum_amox,
+            cum_ibu
+        ),
+    );
+
+    // Check 5: Public-repo Examples, Docs & Visual Assets Integrity
+    let repo_root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../"));
+    let required_assets = [
+        "examples/openai_agent_demo.py",
+        "examples/mcp_and_openai_smoke.sh",
+        "README.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "docker-compose.yml",
+        "website/index.html",
+        "docs/screenshots/clinician-cockpit.png",
+        "docs/screenshots/clinician-conversation.png",
+        "docs/screenshots/clinician-intelligence.png",
+        "docs/screenshots/patient-vault.png",
+        "docs/screenshots/pilot-console.png",
+    ];
+    let missing_assets: Vec<&str> = required_assets
+        .iter()
+        .copied()
+        .filter(|rel| {
+            let p = repo_root.join(rel);
+            std::fs::metadata(&p).map_or(true, |m| m.len() == 0)
+        })
+        .collect();
+
+    c.check(
+        "Check 5: Public-repo examples, docs, screenshots & landing page exist with non-zero bytes",
+        missing_assets.is_empty(),
+        &format!("missing={:?}", missing_assets),
+    );
+
+    // Check 6: Zero-PHI HMAC Audit Chain Integrity across Gate 20 operations
+    let audit_rows = store.list_audit_events(MARIA_ID).unwrap_or_default();
+    let has_actions = [
+        "OPENAI_TOOL_READ_CHART",
+        "OPENAI_TOOL_EVALUATE_ORDER",
+        "OPENAI_TOOL_PATIENT_GET_HEALTH_SUMMARY",
+        "PATIENT_VISIT_SUMMARY_PUBLISHED",
+    ]
+    .iter()
+    .all(|act| audit_rows.iter().any(|ev| ev.action == *act));
+    let audit_blob = serde_json::to_string(&audit_rows)
+        .unwrap_or_default()
+        .to_lowercase();
+    let audit_zero_phi = [
+        "amoxicillin",
+        "ibuprofen",
+        "buprenorphine",
+        "maria elena garcia",
+        "tobillos",
+    ]
+    .iter()
+    .all(|f| !audit_blob.contains(f));
+    let chain_ok = store.verify_audit_chain().is_ok();
+
+    c.check(
+        "Check 6: Zero-PHI HMAC audit chain valid across OpenAI tool execution, Spanish PVS & streaming transcribe",
+        chain_ok && has_actions && audit_zero_phi,
+        &format!(
+            "chain_ok={} has_actions={} zero_phi={} rows={}",
+            chain_ok,
+            has_actions,
+            audit_zero_phi,
+            audit_rows.len()
         ),
     );
 

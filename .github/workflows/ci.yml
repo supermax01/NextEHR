@@ -11,7 +11,7 @@ env:
 
 jobs:
   rust:
-    name: Rust Fmt, Clippy, Guards, Tests & 18-Gate Eval (SQLite + PostgreSQL 16)
+    name: Rust Fmt, Clippy, Guards, Tests & 20-Gate Eval (SQLite + PostgreSQL 16)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -44,13 +44,16 @@ jobs:
           ! grep -rnE 'unimplemented!\(|todo!\(' crates/nextehr-server/src/pg_store.rs
           ! grep -rnE '\bINTEGER\b' crates/nextehr-server/src/pg_store.rs
           ! grep -rn '0\.9\.0' crates/
+          test -f examples/openai_agent_demo.py && python3 -m py_compile examples/openai_agent_demo.py
+          test -f examples/mcp_and_openai_smoke.sh && bash -n examples/mcp_and_openai_smoke.sh
+          test -f website/index.html
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace unit tests (SQLite + PostgreSQL 16)
         run: cargo test --workspace --locked
-      - name: Run 18-gate safety, security, RBAC & dual-engine eval harness
+      - name: Run 20-gate safety, security, RBAC & dual-engine eval harness
         run: cargo run --locked -p nextehr-eval
 
   frontend:

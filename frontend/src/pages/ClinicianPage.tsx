@@ -3050,7 +3050,8 @@ export function ClinicianPage() {
       '    model="nextehr-clinician-copilot",',
       '    messages=[{"role": "user", "content": "Review renal labs and active medications"}],',
       ")",
-      "# OpenAI-compatible ASR endpoint: /v1/audio/transcriptions (requires recording consent headers)",
+      "# OpenAI-compatible ASR: POST /v1/audio/transcriptions (requires recording consent headers)",
+      "# OpenAI Tool execution: POST /api/v1/agents/openai-tools/call",
     ].join("\n");
   }
 
@@ -4884,8 +4885,10 @@ export function ClinicianPage() {
             <section className="ws-dev-section">
               <span className="eyebrow">Clinician MCP</span>
               <div className="notice notice-info">
-                Audience-bound token (<code>/mcp/clinician</code>) · Read-only + deterministic
-                safety check — no autonomous prescribing.
+                <span>
+                  Audience-bound token (<code>/mcp/clinician</code>) · Read-only + deterministic
+                  safety check — no autonomous prescribing.
+                </span>
               </div>
               <p className="muted">
                 Connect Claude Desktop, Cursor, or an internal clinical copilot over Streamable HTTP

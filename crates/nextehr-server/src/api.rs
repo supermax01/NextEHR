@@ -17,7 +17,7 @@ use crate::mcp::{
     clinician_mcp_pdp_middleware, mcp_pdp_middleware,
 };
 use crate::openai_compat::{
-    get_openai_agent_tools_handler, list_openai_models_handler,
+    execute_openai_agent_tool_handler, get_openai_agent_tools_handler, list_openai_models_handler,
     openai_audio_transcriptions_handler, openai_chat_completions_handler,
     transcribe_clinician_conversation_handler,
 };
@@ -56,7 +56,7 @@ use nextehr_core::conversation::{
     ConversationUtterance, EncounterConversationRecord, PatientVisitAgenda, PatientVisitSummary,
     RecordingConsentRecord, SimulatedEncounterScript, SpeakerRole, TeachBackItem, VisitAgendaItem,
     build_patient_visit_summary, default_visit_agenda_for_patient, encounter_scripts_for_patient,
-    estimate_flesch_kincaid_grade, scrub_sensitive_from_summary,
+    estimate_flesch_kincaid_grade, localize_patient_visit_summary, scrub_sensitive_from_summary,
 };
 use nextehr_core::ehr_v10::{
     ADMIN_SHRED_REASON_CODES, AdminShredRequest, AppointmentRecord, CohortQueryRequest,
@@ -642,6 +642,12 @@ fn build_typed_api_routes() -> (Router<AppState>, Vec<RegisteredRouteSpec>) {
         "/api/v1/agents/openai-tools",
         RouteAccess::OpenAiCompatAuth,
         get(get_openai_agent_tools_handler),
+    );
+    b.route_with_perm(
+        Method::POST,
+        "/api/v1/agents/openai-tools/call",
+        RouteAccess::OpenAiCompatAuth,
+        post(execute_openai_agent_tool_handler),
     );
     b.route_with_perm(
         Method::GET,
@@ -9774,53 +9780,63 @@ async fn publish_clinician_conversation_pvs_handler(
 
     let now = Utc::now();
     let allow_sensitive = req.allow_sensitive_disclosure && req.confirm_sensitive_share;
+    let preferred_lang = state
+        .store
+        .get_patient_visit_agenda(&id)
+        .map_err(map_store_error)?
+        .map(|a| a.preferred_language)
+        .unwrap_or_else(|| "en".to_string());
 
-    let mut base_summary = if allow_sensitive {
-        if let Some(ref analysis) = record.analysis {
-            let chart = compile_clinician_chart_for_conversation(&state, &staff, &id, now).await?;
-            build_patient_visit_summary(
-                &record.conversation_id,
-                &chart,
-                &state.lexicon,
-                &record.utterances,
-                &analysis.agenda_coverage,
-                &analysis.medication_alerts,
-                &analysis.red_flag_alerts,
-                &analysis.safety_readset_sha256,
-                true,
-                now,
-            )
-        } else if let Some(ref pvs) = record.pvs {
-            pvs.clone()
-        } else {
-            return Err(err_json(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "error": "missing_patient_visit_summary",
-                    "message": "Encounter conversation has no Patient Visit Summary draft to publish"
-                }),
-            ));
-        }
-    } else {
-        record
-            .pvs
-            .clone()
-            .or_else(|| {
-                record
-                    .analysis
-                    .as_ref()
-                    .map(|a| a.patient_visit_summary.clone())
-            })
-            .ok_or_else(|| {
-                err_json(
+    let mut base_summary = localize_patient_visit_summary(
+        if allow_sensitive {
+            if let Some(ref analysis) = record.analysis {
+                let chart =
+                    compile_clinician_chart_for_conversation(&state, &staff, &id, now).await?;
+                build_patient_visit_summary(
+                    &record.conversation_id,
+                    &chart,
+                    &state.lexicon,
+                    &record.utterances,
+                    &analysis.agenda_coverage,
+                    &analysis.medication_alerts,
+                    &analysis.red_flag_alerts,
+                    &analysis.safety_readset_sha256,
+                    true,
+                    now,
+                )
+            } else if let Some(ref pvs) = record.pvs {
+                pvs.clone()
+            } else {
+                return Err(err_json(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     json!({
                         "error": "missing_patient_visit_summary",
                         "message": "Encounter conversation has no Patient Visit Summary draft to publish"
                     }),
-                )
-            })?
-    };
+                ));
+            }
+        } else {
+            record
+                .pvs
+                .clone()
+                .or_else(|| {
+                    record
+                        .analysis
+                        .as_ref()
+                        .map(|a| a.patient_visit_summary.clone())
+                })
+                .ok_or_else(|| {
+                    err_json(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        json!({
+                            "error": "missing_patient_visit_summary",
+                            "message": "Encounter conversation has no Patient Visit Summary draft to publish"
+                        }),
+                    )
+                })?
+        },
+        &preferred_lang,
+    );
 
     if let Some(submitted_tb) = req.teach_back_items {
         base_summary.teach_back_items = submitted_tb;
@@ -10063,6 +10079,10 @@ mod tests {
         );
         assert_eq!(
             find_access(Method::GET, "/api/v1/agents/openai-tools"),
+            RouteAccess::OpenAiCompatAuth
+        );
+        assert_eq!(
+            find_access(Method::POST, "/api/v1/agents/openai-tools/call"),
             RouteAccess::OpenAiCompatAuth
         );
 

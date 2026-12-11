@@ -456,6 +456,8 @@ export function ClinicianConversationStudio({
   const [micInterimText, setMicInterimText] = useState<string>("");
   const [isRecordingAudio, setIsRecordingAudio] = useState<boolean>(false);
   const [recordSeconds, setRecordSeconds] = useState<number>(0);
+  const [streamChunks, setStreamChunks] = useState<boolean>(true);
+  const [micLevelPct, setMicLevelPct] = useState<number>(0);
   const [audioBusy, setAudioBusy] = useState<boolean>(false);
   const [audioNotice, setAudioNotice] = useState<string | null>(null);
   const [activeSpeaker, setActiveSpeaker] = useState<SpeakerRole>("clinician");
@@ -495,6 +497,11 @@ export function ClinicianConversationStudio({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
+  const chunkCycleTimerRef = useRef<number | null>(null);
+  const chunkRotateActiveRef = useRef<boolean>(false);
+  const streamChunksRef = useRef<boolean>(streamChunks);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const meterRafRef = useRef<number | null>(null);
   const audioUploadInputRef = useRef<HTMLInputElement | null>(null);
   const activeSpeakerRef = useRef<SpeakerRole>(activeSpeaker);
   const utterancesRef = useRef<ConversationUtterance[]>(utterances);
@@ -514,6 +521,10 @@ export function ClinicianConversationStudio({
   useEffect(() => {
     explicitUnredactRef.current = explicitUnredactIds;
   }, [explicitUnredactIds]);
+
+  useEffect(() => {
+    streamChunksRef.current = streamChunks;
+  }, [streamChunks]);
 
   const speechSupported = useMemo(() => getSpeechRecognitionConstructor() !== null, []);
   const audioRecorderSupported = useMemo(
@@ -537,12 +548,26 @@ export function ClinicianConversationStudio({
       window.clearInterval(recordTimerRef.current);
       recordTimerRef.current = null;
     }
+    if (chunkCycleTimerRef.current !== null) {
+      window.clearInterval(chunkCycleTimerRef.current);
+      chunkCycleTimerRef.current = null;
+    }
+    if (meterRafRef.current !== null) {
+      window.cancelAnimationFrame(meterRafRef.current);
+      meterRafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => undefined);
+      audioCtxRef.current = null;
+    }
     if (mediaStreamRef.current) {
       for (const track of mediaStreamRef.current.getTracks()) {
         track.stop();
       }
       mediaStreamRef.current = null;
     }
+    chunkRotateActiveRef.current = false;
+    setMicLevelPct(0);
     setIsRecordingAudio(false);
     setRecordSeconds(0);
   }, []);
@@ -581,6 +606,15 @@ export function ClinicianConversationStudio({
       }
       if (recordTimerRef.current !== null) {
         window.clearInterval(recordTimerRef.current);
+      }
+      if (chunkCycleTimerRef.current !== null) {
+        window.clearInterval(chunkCycleTimerRef.current);
+      }
+      if (meterRafRef.current !== null) {
+        window.cancelAnimationFrame(meterRafRef.current);
+      }
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => undefined);
       }
       if (analyzeAbortRef.current) {
         analyzeAbortRef.current.abort();
@@ -1158,6 +1192,7 @@ export function ClinicianConversationStudio({
   const handleToggleAudioRecording = useCallback(async () => {
     if (isLocked || audioBusy) return;
     if (isRecordingAudio && mediaRecorderRef.current) {
+      chunkRotateActiveRef.current = false;
       try {
         mediaRecorderRef.current.stop();
       } catch {
@@ -1182,39 +1217,90 @@ export function ClinicianConversationStudio({
       const chosenMime = preferredTypes.find(
         (mt) => typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(mt)
       );
-      const recorder = chosenMime
-        ? new MediaRecorder(stream, { mimeType: chosenMime })
-        : new MediaRecorder(stream);
-
-      recordChunksRef.current = [];
       mediaStreamRef.current = stream;
-      mediaRecorderRef.current = recorder;
 
-      recorder.ondataavailable = (ev: BlobEvent) => {
-        if (ev.data && ev.data.size > 0) {
-          recordChunksRef.current.push(ev.data);
+      if (typeof window !== "undefined" && typeof window.AudioContext !== "undefined") {
+        try {
+          const ctx = new window.AudioContext();
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          audioCtxRef.current = ctx;
+          const bins = new Uint8Array(analyser.frequencyBinCount);
+          const tickMeter = () => {
+            if (!audioCtxRef.current || !mediaStreamRef.current) return;
+            analyser.getByteTimeDomainData(bins);
+            let peak = 0;
+            for (let i = 0; i < bins.length; i += 1) {
+              const amp = Math.abs(bins[i] - 128);
+              if (amp > peak) peak = amp;
+            }
+            setMicLevelPct(Math.min(100, Math.round((peak / 64) * 100)));
+            meterRafRef.current = window.requestAnimationFrame(tickMeter);
+          };
+          meterRafRef.current = window.requestAnimationFrame(tickMeter);
+        } catch {
+          // AudioContext meter optional
         }
-      };
+      }
 
-      recorder.onstop = () => {
-        const mime = recorder.mimeType || chosenMime || "audio/webm";
-        const ext = mime.includes("ogg") ? "ogg" : mime.includes("mp4") ? "m4a" : "webm";
-        const chunks = recordChunksRef.current;
+      const startRecorderSegment = () => {
+        if (!mediaStreamRef.current) return;
+        const recorder = chosenMime
+          ? new MediaRecorder(mediaStreamRef.current, { mimeType: chosenMime })
+          : new MediaRecorder(mediaStreamRef.current);
         recordChunksRef.current = [];
-        mediaRecorderRef.current = null;
-        stopAudioStreamOnly();
-        if (chunks.length > 0) {
-          const blob = new Blob(chunks, { type: mime });
-          void uploadAudioBlobToAsr(blob, `encounter-capture.${ext}`);
-        }
+        mediaRecorderRef.current = recorder;
+
+        recorder.ondataavailable = (ev: BlobEvent) => {
+          if (ev.data && ev.data.size > 0) {
+            recordChunksRef.current.push(ev.data);
+          }
+        };
+
+        recorder.onstop = () => {
+          const mime = recorder.mimeType || chosenMime || "audio/webm";
+          const ext = mime.includes("ogg") ? "ogg" : mime.includes("mp4") ? "m4a" : "webm";
+          const chunks = recordChunksRef.current;
+          recordChunksRef.current = [];
+          mediaRecorderRef.current = null;
+          const rotating = chunkRotateActiveRef.current && Boolean(mediaStreamRef.current);
+          chunkRotateActiveRef.current = false;
+          if (chunks.length > 0) {
+            const blob = new Blob(chunks, { type: mime });
+            void uploadAudioBlobToAsr(blob, `encounter-capture.${ext}`);
+          }
+          if (rotating) {
+            startRecorderSegment();
+          } else {
+            stopAudioStreamOnly();
+          }
+        };
+
+        recorder.start(500);
       };
 
-      recorder.start(500);
+      startRecorderSegment();
       setIsRecordingAudio(true);
       setRecordSeconds(0);
       recordTimerRef.current = window.setInterval(() => {
         setRecordSeconds((s) => s + 1);
       }, 1000);
+      chunkCycleTimerRef.current = window.setInterval(() => {
+        if (
+          streamChunksRef.current &&
+          mediaRecorderRef.current &&
+          mediaRecorderRef.current.state === "recording"
+        ) {
+          chunkRotateActiveRef.current = true;
+          try {
+            mediaRecorderRef.current.stop();
+          } catch {
+            chunkRotateActiveRef.current = false;
+          }
+        }
+      }, 6000);
     } catch (err) {
       stopAudioStreamOnly();
       setAnalyzeError(`Microphone access denied or unavailable: ${formatErrorMessage(err)}`);
@@ -1780,7 +1866,7 @@ export function ClinicianConversationStudio({
           <button
             type="button"
             className={`btn btn-sm${isRecordingAudio ? " btn-danger" : ""}`}
-            disabled={isLocked || audioBusy || !audioRecorderSupported}
+            disabled={isLocked || (!isRecordingAudio && audioBusy) || !audioRecorderSupported}
             onClick={() => void handleToggleAudioRecording()}
             title={
               !audioRecorderSupported
@@ -1792,13 +1878,34 @@ export function ClinicianConversationStudio({
           >
             {isRecordingAudio ? <Square /> : <AudioLines />}
             <span>
-              {audioBusy
+              {audioBusy && !isRecordingAudio
                 ? "Transcribing…"
                 : isRecordingAudio
                 ? `Stop audio (${formatMsTimestamp(recordSeconds * 1000)})`
                 : "Record Audio"}
             </span>
           </button>
+
+          {audioRecorderSupported && (
+            <label
+              className="cs-consent-check"
+              title="Automatically transcribe and analyze rolling 6-second audio segments while recording"
+            >
+              <input
+                type="checkbox"
+                checked={streamChunks}
+                disabled={isLocked}
+                onChange={(e) => setStreamChunks(e.target.checked)}
+              />
+              <span>Stream 6s chunks</span>
+            </label>
+          )}
+
+          {isRecordingAudio && (
+            <span className="tag tag-mono" title="Live microphone input level">
+              Mic {micLevelPct}%
+            </span>
+          )}
 
           <button
             type="button"
@@ -2771,6 +2878,11 @@ export function ClinicianConversationStudio({
                       </div>
 
                       <div className="cs-toolbar">
+                        {pvs.language && (
+                          <span className="tag tag-mono">
+                            {pvs.language.toUpperCase()}
+                          </span>
+                        )}
                         <span
                           className={`cs-grade-badge${
                             pvs.plain_language_grade > 8.0 ? " is-watch" : ""
@@ -3520,6 +3632,7 @@ export function PatientConversationHub({
                   </div>
 
                   <div className="cs-toolbar">
+                    {sum.language && <span className="tag tag-mono">{sum.language.toUpperCase()}</span>}
                     <span
                       className={`cs-grade-badge${
                         sum.plain_language_grade > 8.0 ? " is-watch" : ""

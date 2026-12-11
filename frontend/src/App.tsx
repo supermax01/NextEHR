@@ -1,9 +1,17 @@
+import { Suspense, lazy } from "react";
 import { BrowserRouter, Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
-import { HomePage } from "./pages/HomePage";
-import { ClinicianPage } from "./pages/ClinicianPage";
-import { PatientPage } from "./pages/PatientPage";
-import { PilotPage } from "./pages/PilotPage";
-import { OAuthConsentPage } from "./pages/OAuthConsentPage";
+
+const HomePage = lazy(() => import("./pages/HomePage").then((m) => ({ default: m.HomePage })));
+const ClinicianPage = lazy(() =>
+  import("./pages/ClinicianPage").then((m) => ({ default: m.ClinicianPage }))
+);
+const PatientPage = lazy(() =>
+  import("./pages/PatientPage").then((m) => ({ default: m.PatientPage }))
+);
+const PilotPage = lazy(() => import("./pages/PilotPage").then((m) => ({ default: m.PilotPage })));
+const OAuthConsentPage = lazy(() =>
+  import("./pages/OAuthConsentPage").then((m) => ({ default: m.OAuthConsentPage }))
+);
 
 function navClass(active: boolean): string {
   return `topnav-link${active ? " is-active" : ""}`;
@@ -42,14 +50,16 @@ export function App() {
       <div className="app-shell">
         <TopBar />
         <div className="app-main">
-          <Routes>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/patient" element={<PatientPage />} />
-            <Route path="/clinician" element={<ClinicianPage />} />
-            <Route path="/share/:shareId" element={<ClinicianPage />} />
-            <Route path="/oauth/consent" element={<OAuthConsentPage />} />
-            <Route path="/pilot" element={<PilotPage />} />
-          </Routes>
+          <Suspense fallback={<div className="container muted">Loading workspace…</div>}>
+            <Routes>
+              <Route path="/" element={<HomePage />} />
+              <Route path="/patient" element={<PatientPage />} />
+              <Route path="/clinician" element={<ClinicianPage />} />
+              <Route path="/share/:shareId" element={<ClinicianPage />} />
+              <Route path="/oauth/consent" element={<OAuthConsentPage />} />
+              <Route path="/pilot" element={<PilotPage />} />
+            </Routes>
+          </Suspense>
         </div>
       </div>
     </BrowserRouter>

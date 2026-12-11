@@ -3,7 +3,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nextehr_core::compiler::compile_chart;
 use nextehr_core::consent::{ActorRole, ConsentGrant, PolicyMode, authorize_snapshot};
 use nextehr_core::conversation::{
@@ -11,9 +11,13 @@ use nextehr_core::conversation::{
     RecordingConsentRecord, SpeakerRole,
 };
 use nextehr_core::ehr_v10::{Permission, RbacDeniedBody, StaffRole};
-use nextehr_core::fhir::{ClinicalReadStore, StoreError, sha256_hex};
+use nextehr_core::fhir::{ClinicalReadStore, StoreError, StoredResourceEnvelope, sha256_hex};
 use nextehr_core::grounding::verify_grounding;
-use nextehr_safety::rules::evaluate_chart_read_side;
+use nextehr_core::ips::{CountryPack, generate_ips_bundle};
+use nextehr_core::trust::TrustTier;
+use nextehr_safety::rules::{
+    DraftOrderCandidate, evaluate_chart_read_side, evaluate_order_proposal,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,11 +29,13 @@ use crate::ambient::{
 };
 use crate::api::{
     ApiResult, AppState, BoxedApiError, VerifiedStaffContext, authenticate_staff,
-    ensure_staff_patient_facility_access, err_json, extract_bearer, map_store_error, require_staff,
+    ensure_staff_patient_facility_access, err_json, err_rbac, extract_bearer, map_store_error,
+    require_staff,
 };
 use crate::auth::{clinician_mcp_audience, verify_clinician_mcp_token, verify_staff_token};
+use crate::fhir_http::HttpFhirStore;
 use crate::llm::build_patient_companion_response;
-use crate::mcp::clinician_mcp_tools_for_role;
+use crate::mcp::{clinician_mcp_tool_allowed, clinician_mcp_tools_for_role};
 
 #[derive(Debug, Clone)]
 pub(crate) enum OpenAiCompatCaller {
@@ -1372,4 +1378,593 @@ pub(crate) async fn get_openai_agent_tools_handler(
             })))
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiNestedFn {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ExecuteOpenAiToolReq {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Value,
+    #[serde(default)]
+    function: Option<OpenAiNestedFn>,
+}
+
+fn normalize_tool_call_request(
+    req: ExecuteOpenAiToolReq,
+) -> Result<(Option<String>, String, Value), BoxedApiError> {
+    let call_id = req.tool_call_id.or(req.id);
+    let (raw_name, raw_args) = if let Some(f) = req.function {
+        (f.name, f.arguments)
+    } else {
+        (req.name.unwrap_or_default(), req.arguments)
+    };
+    let name = raw_name.trim().to_string();
+    if name.is_empty() {
+        return Err(openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "Tool call requires non-empty 'name' or 'function.name'.",
+            "invalid_request_error",
+            "missing_tool_name",
+        ));
+    }
+    let parsed_args = match raw_args {
+        Value::Null => json!({}),
+        Value::String(s) if s.trim().is_empty() => json!({}),
+        Value::String(s) => serde_json::from_str::<Value>(&s).map_err(|e| {
+            openai_error_response(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid JSON string in tool 'arguments': {}", e),
+                "invalid_request_error",
+                "invalid_tool_arguments",
+            )
+        })?,
+        Value::Object(_) => raw_args,
+        _ => {
+            return Err(openai_error_response(
+                StatusCode::BAD_REQUEST,
+                "Tool 'arguments' must be a JSON object or JSON string.",
+                "invalid_request_error",
+                "invalid_tool_arguments",
+            ));
+        }
+    };
+    Ok((call_id, name, parsed_args))
+}
+
+/// `POST /api/v1/agents/openai-tools/call` — Executes an OpenAI Function-Calling tool invocation
+/// (`{ name, arguments }` or `{ id, function: { name, arguments } }`) over NextEHR's exact
+/// `/mcp/clinician` RBAC/facility boundary or `/mcp/patient` live ConsentGrant firewall.
+/// Strictly zero auto-commit (`auto_commit: false`) for clinician prescribing/signing.
+pub(crate) async fn execute_openai_agent_tool_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<ExecuteOpenAiToolReq>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let caller = resolve_openai_compat_caller(&state, &headers)?;
+    let Json(req) = payload.map_err(|e| {
+        openai_error_response(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid JSON payload: {}", e),
+            "invalid_request_error",
+            "invalid_json",
+        )
+    })?;
+    let (tool_call_id, tool_name, args) = normalize_tool_call_request(req)?;
+    let now = Utc::now();
+
+    let result_val = match caller {
+        OpenAiCompatCaller::Staff(staff) => {
+            if let Err(required_perm) = clinician_mcp_tool_allowed(staff.role, &tool_name) {
+                return Err(err_rbac(RbacDeniedBody::insufficient(
+                    required_perm,
+                    staff.role,
+                )));
+            }
+
+            match tool_name.as_str() {
+                "list_patients" => {
+                    let patients = state.store.list_patients().map_err(map_store_error)?;
+                    let refs: Vec<String> = patients
+                        .iter()
+                        .map(|p| format!("Patient/{}", p.patient_id))
+                        .collect();
+                    state
+                        .store
+                        .append_audit_event(
+                            "SYSTEM",
+                            staff.role.as_str(),
+                            &staff.claims.sub,
+                            "OPENAI_TOOL_LIST_PATIENTS",
+                            refs,
+                            &sha256_hex(
+                                format!("openai_list_patients:{}", patients.len()).as_bytes(),
+                            ),
+                            now,
+                        )
+                        .map_err(map_store_error)?;
+                    json!({ "patients": patients })
+                }
+                "get_patient_chart" => {
+                    let pid = args
+                        .get("patient_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            openai_error_response(
+                                StatusCode::BAD_REQUEST,
+                                "get_patient_chart requires 'patient_id'.",
+                                "invalid_request_error",
+                                "missing_patient_id",
+                            )
+                        })?;
+                    if !HttpFhirStore::is_valid_fhir_id(pid) {
+                        return Err(openai_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid patient_id.",
+                            "invalid_request_error",
+                            "invalid_patient_id",
+                        ));
+                    }
+                    ensure_staff_patient_facility_access(&state, &staff, pid)?;
+                    let as_of = args.get("as_of").and_then(|v| v.as_str()).map(str::trim);
+                    let (raw_envs, compile_time) =
+                        if let Some(as_of_s) = as_of.filter(|s| !s.is_empty()) {
+                            let dt = DateTime::parse_from_rfc3339(as_of_s)
+                                .map_err(|e| {
+                                    openai_error_response(
+                                        StatusCode::BAD_REQUEST,
+                                        format!("Invalid as_of RFC3339 timestamp: {}", e),
+                                        "invalid_request_error",
+                                        "invalid_as_of",
+                                    )
+                                })?
+                                .with_timezone(&Utc);
+                            let envs = state
+                                .store
+                                .fetch_envelopes_as_of(pid, dt)
+                                .map_err(map_store_error)?;
+                            (envs, dt)
+                        } else {
+                            let envs = state
+                                .store
+                                .fetch_patient_envelopes(pid)
+                                .await
+                                .map_err(map_store_error)?;
+                            (envs, now)
+                        };
+                    if raw_envs.is_empty() {
+                        return Err(map_store_error(StoreError::PatientNotFound(
+                            pid.to_string(),
+                        )));
+                    }
+                    let actor = ActorRole::Clinician {
+                        clinician_id: staff.claims.sub.clone(),
+                        display_name: staff.claims.display_name.clone(),
+                    };
+                    let snap = authorize_snapshot(
+                        pid,
+                        actor,
+                        &PolicyMode::FullClinician,
+                        raw_envs,
+                        &state.lexicon,
+                        compile_time,
+                    )
+                    .map_err(|e| {
+                        openai_error_response(
+                            StatusCode::FORBIDDEN,
+                            e.to_string(),
+                            "permission_error",
+                            "forbidden",
+                        )
+                    })?;
+                    let chart = compile_chart(&snap, &state.lexicon, compile_time);
+                    let safety_findings =
+                        evaluate_chart_read_side(&chart, &state.lexicon, chart.as_of);
+                    state
+                        .store
+                        .append_audit_event(
+                            pid,
+                            staff.role.as_str(),
+                            &staff.claims.sub,
+                            "OPENAI_TOOL_READ_CHART",
+                            vec![format!("Patient/{}", pid)],
+                            &chart.safety_readset_sha256,
+                            now,
+                        )
+                        .map_err(map_store_error)?;
+                    json!({
+                        "chart": chart,
+                        "safety_findings": safety_findings,
+                    })
+                }
+                "evaluate_medication_order" => {
+                    let pid = args
+                        .get("patient_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            openai_error_response(
+                                StatusCode::BAD_REQUEST,
+                                "evaluate_medication_order requires 'patient_id'.",
+                                "invalid_request_error",
+                                "missing_patient_id",
+                            )
+                        })?;
+                    let med_name = args
+                        .get("medication_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            openai_error_response(
+                                StatusCode::BAD_REQUEST,
+                                "evaluate_medication_order requires 'medication_name'.",
+                                "invalid_request_error",
+                                "missing_medication_name",
+                            )
+                        })?;
+                    if !HttpFhirStore::is_valid_fhir_id(pid) {
+                        return Err(openai_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid patient_id.",
+                            "invalid_request_error",
+                            "invalid_patient_id",
+                        ));
+                    }
+                    ensure_staff_patient_facility_access(&state, &staff, pid)?;
+                    let raw_envs = state
+                        .store
+                        .fetch_patient_envelopes(pid)
+                        .await
+                        .map_err(map_store_error)?;
+                    if raw_envs.is_empty() {
+                        return Err(map_store_error(StoreError::PatientNotFound(
+                            pid.to_string(),
+                        )));
+                    }
+                    let actor = ActorRole::Clinician {
+                        clinician_id: staff.claims.sub.clone(),
+                        display_name: staff.claims.display_name.clone(),
+                    };
+                    let snap = authorize_snapshot(
+                        pid,
+                        actor,
+                        &PolicyMode::FullClinician,
+                        raw_envs,
+                        &state.lexicon,
+                        now,
+                    )
+                    .map_err(|e| {
+                        openai_error_response(
+                            StatusCode::FORBIDDEN,
+                            e.to_string(),
+                            "permission_error",
+                            "forbidden",
+                        )
+                    })?;
+                    let chart = compile_chart(&snap, &state.lexicon, now);
+                    let candidate = DraftOrderCandidate {
+                        medication_name: med_name.to_string(),
+                        rxnorm_code: args
+                            .get("rxnorm_code")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        dose_mg: args.get("dose_mg").and_then(|v| v.as_f64()),
+                        daily_frequency: args.get("daily_frequency").and_then(|v| v.as_f64()),
+                        sig: "Read-only OpenAI agent safety check".to_string(),
+                    };
+                    let report = evaluate_order_proposal(&candidate, &chart, &state.lexicon, now);
+                    state
+                        .store
+                        .append_audit_event(
+                            pid,
+                            staff.role.as_str(),
+                            &staff.claims.sub,
+                            "OPENAI_TOOL_EVALUATE_ORDER",
+                            vec![format!("Patient/{}", pid)],
+                            &chart.safety_readset_sha256,
+                            now,
+                        )
+                        .map_err(map_store_error)?;
+                    json!({
+                        "disclaimer": "Informational deterministic safety check only (non-SaMD). No autonomous prescribing — human clinician sign-off required in NextEHR.",
+                        "patient_id": pid,
+                        "safety_readset_sha256": chart.safety_readset_sha256,
+                        "safety_report": report,
+                    })
+                }
+                "get_security_posture" => {
+                    let (chain_valid, chain_len) = match state.store.verify_audit_chain() {
+                        Ok(len) => (true, len),
+                        Err(_) => (false, 0),
+                    };
+                    json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "db_engine": state.store.db_engine_name(),
+                        "data_class": state.data_class,
+                        "active_kek_id": state.store.active_kek_id(),
+                        "terminology_manifest": state.lexicon.manifest(),
+                        "asr_status": state.asr.status_info(),
+                        "audit_chain_valid": chain_valid,
+                        "audit_chain_length": chain_len,
+                    })
+                }
+                other => {
+                    return Err(openai_error_response(
+                        StatusCode::NOT_FOUND,
+                        format!("Unknown clinician tool '{}'", other),
+                        "invalid_request_error",
+                        "unknown_tool",
+                    ));
+                }
+            }
+        }
+        OpenAiCompatCaller::PatientGrant(grant) => {
+            let pid = grant.patient_id.clone();
+            let raw_envs = state
+                .store
+                .fetch_patient_envelopes(&pid)
+                .await
+                .map_err(map_store_error)?;
+            let actor = ActorRole::ExternalMcpAgent {
+                grant_id: grant.grant_id.clone(),
+                client_name: grant.client_name.clone(),
+            };
+            let snap = authorize_snapshot(
+                &pid,
+                actor,
+                &PolicyMode::ConsentFilteredGrant(grant.clone()),
+                raw_envs,
+                &state.lexicon,
+                now,
+            )
+            .map_err(|e| {
+                openai_error_response(
+                    StatusCode::FORBIDDEN,
+                    e.to_string(),
+                    "permission_error",
+                    "forbidden",
+                )
+            })?;
+            let chart = compile_chart(&snap, &state.lexicon, now);
+
+            let out = match tool_name.as_str() {
+                "get_health_summary" => json!({
+                    "patient_name": chart.safety_banner.patient_name,
+                    "completeness": chart.completeness,
+                    "notices": chart.notices,
+                    "allergies": chart.safety_banner.allergies,
+                    "conditions": chart.conditions,
+                    "active_medications": chart.active_medications,
+                    "latest_labs": chart.lab_trends,
+                }),
+                "get_lab_trends" => {
+                    let q = args
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let trends: Vec<_> = chart
+                        .lab_trends
+                        .into_iter()
+                        .filter(|t| {
+                            q.is_empty()
+                                || t.display.to_lowercase().contains(&q)
+                                || t.loinc.to_lowercase().contains(&q)
+                        })
+                        .collect();
+                    json!({
+                        "completeness": chart.completeness,
+                        "notices": chart.notices,
+                        "trends": trends,
+                    })
+                }
+                "get_medications" => json!({
+                    "completeness": chart.completeness,
+                    "notices": chart.notices,
+                    "active_medications": chart.active_medications,
+                    "stopped_medications": chart.stopped_medications,
+                }),
+                "get_visit_notes" => {
+                    if !grant.allow_unstructured_notes {
+                        return Err(openai_error_response(
+                            StatusCode::FORBIDDEN,
+                            "Unstructured clinical notes are disabled by the patient's ConsentGrant.",
+                            "permission_error",
+                            "notes_not_permitted",
+                        ));
+                    }
+                    json!({
+                        "completeness": chart.completeness,
+                        "notices": chart.notices,
+                        "documents": chart.documents,
+                    })
+                }
+                "log_patient_observation" => {
+                    if !grant.allow_patient_observation_write {
+                        return Err(openai_error_response(
+                            StatusCode::FORBIDDEN,
+                            "Patient observation write disabled on this ConsentGrant.",
+                            "permission_error",
+                            "write_not_permitted",
+                        ));
+                    }
+                    let loinc_code = args
+                        .get("loinc_code")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            openai_error_response(
+                                StatusCode::BAD_REQUEST,
+                                "log_patient_observation requires 'loinc_code'.",
+                                "invalid_request_error",
+                                "missing_loinc_code",
+                            )
+                        })?;
+                    let display = args
+                        .get("display")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            openai_error_response(
+                                StatusCode::BAD_REQUEST,
+                                "log_patient_observation requires 'display'.",
+                                "invalid_request_error",
+                                "missing_display",
+                            )
+                        })?;
+                    let value = args.get("value").and_then(|v| v.as_f64()).ok_or_else(|| {
+                        openai_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "log_patient_observation requires numeric 'value'.",
+                            "invalid_request_error",
+                            "missing_value",
+                        )
+                    })?;
+                    let unit = args
+                        .get("unit")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            openai_error_response(
+                                StatusCode::BAD_REQUEST,
+                                "log_patient_observation requires 'unit'.",
+                                "invalid_request_error",
+                                "missing_unit",
+                            )
+                        })?;
+                    let obs_id = format!("obs-agent-{}", Uuid::new_v4());
+                    let mut raw = json!({
+                        "resourceType": "Observation",
+                        "id": obs_id,
+                        "status": "final",
+                        "code": {
+                            "coding": [{ "system": "http://loinc.org", "code": loinc_code, "display": display }],
+                            "text": display
+                        },
+                        "valueQuantity": { "value": value, "unit": unit },
+                        "effectiveDateTime": now.to_rfc3339(),
+                    });
+                    if let Some(note) = args.get("note").and_then(|v| v.as_str()) {
+                        raw.as_object_mut()
+                            .unwrap()
+                            .insert("note".to_string(), json!([{ "text": note }]));
+                    }
+                    let env = StoredResourceEnvelope::new(
+                        &pid,
+                        format!("openai-agent:{}", grant.client_name),
+                        TrustTier::ExternalAgentLogged,
+                        "v1",
+                        now,
+                        Some(now),
+                        raw,
+                    )
+                    .map_err(|e| {
+                        openai_error_response(
+                            StatusCode::BAD_REQUEST,
+                            e,
+                            "invalid_request_error",
+                            "invalid_observation",
+                        )
+                    })?;
+                    state.store.upsert_envelope(&env).map_err(map_store_error)?;
+                    json!({
+                        "status": "logged",
+                        "resource_id": obs_id,
+                        "trust_tier": "external_agent_logged",
+                    })
+                }
+                "check_medication_safety" => {
+                    let med_name = args
+                        .get("medication_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            openai_error_response(
+                                StatusCode::BAD_REQUEST,
+                                "check_medication_safety requires 'medication_name'.",
+                                "invalid_request_error",
+                                "missing_medication_name",
+                            )
+                        })?;
+                    let candidate = DraftOrderCandidate {
+                        medication_name: med_name.to_string(),
+                        rxnorm_code: args
+                            .get("rxnorm_code")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        dose_mg: args.get("dose_mg").and_then(|v| v.as_f64()),
+                        daily_frequency: args.get("daily_frequency").and_then(|v| v.as_f64()),
+                        sig: "Read-only OpenAI patient agent safety check".to_string(),
+                    };
+                    let report = evaluate_order_proposal(&candidate, &chart, &state.lexicon, now);
+                    json!({
+                        "disclaimer": "Informational safety check only (non-SaMD). Prescribing requires a verified clinician in NextEHR.",
+                        "completeness": chart.completeness,
+                        "notices": chart.notices,
+                        "safety_report": report,
+                    })
+                }
+                "get_ips_summary" => {
+                    let pack = CountryPack::from_str_param(
+                        args.get("pack")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("us_core"),
+                    );
+                    let bundle = generate_ips_bundle(&snap, &chart, pack);
+                    json!(bundle)
+                }
+                other => {
+                    return Err(openai_error_response(
+                        StatusCode::NOT_FOUND,
+                        format!("Unknown patient tool '{}'", other),
+                        "invalid_request_error",
+                        "unknown_tool",
+                    ));
+                }
+            };
+
+            state
+                .store
+                .append_audit_event(
+                    &pid,
+                    "external_mcp_agent",
+                    &grant.client_name,
+                    &format!("OPENAI_TOOL_PATIENT_{}", tool_name.to_ascii_uppercase()),
+                    vec![format!("Grant/{}", grant.grant_id)],
+                    &chart.safety_readset_sha256,
+                    now,
+                )
+                .map_err(map_store_error)?;
+            out
+        }
+    };
+
+    let content_str = serde_json::to_string_pretty(&result_val).unwrap_or_default();
+    Ok(Json(json!({
+        "tool_call_id": tool_call_id,
+        "name": tool_name,
+        "role": "tool",
+        "content": content_str,
+        "result": result_val,
+        "auto_commit": false,
+    })))
 }
