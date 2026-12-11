@@ -137,6 +137,9 @@ export function PatientPage() {
   const [allowNotes, setAllowNotes] = useState(false);
   const [ackNonHipaa, setAckNonHipaa] = useState(false);
   const [newRawToken, setNewRawToken] = useState<string | null>(null);
+  const [patientAgentTab, setPatientAgentTab] = useState<"mcp" | "openai_responses" | "openai_sdk">(
+    "mcp"
+  );
   const [provenanceJson, setProvenanceJson] = useState<string | null>(null);
   const [uploadText, setUploadText] = useState("");
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
@@ -1111,24 +1114,81 @@ export function PatientPage() {
                 {newRawToken && (
                   <>
                     <div className="notice notice-ok">
-                      Token minted — copy this Streamable HTTP MCP config now; it is shown once.
+                      Token minted — copy this agent config now; the raw secret is shown once.
+                    </div>
+                    <div className="pill-row" role="tablist" aria-label="Patient agent format">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={patientAgentTab === "mcp"}
+                        className={`pill${patientAgentTab === "mcp" ? " active" : ""}`}
+                        onClick={() => setPatientAgentTab("mcp")}
+                      >
+                        MCP (Claude / Cursor)
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={patientAgentTab === "openai_responses"}
+                        className={`pill${patientAgentTab === "openai_responses" ? " active" : ""}`}
+                        onClick={() => setPatientAgentTab("openai_responses")}
+                      >
+                        OpenAI Responses / Agents SDK
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={patientAgentTab === "openai_sdk"}
+                        className={`pill${patientAgentTab === "openai_sdk" ? " active" : ""}`}
+                        onClick={() => setPatientAgentTab("openai_sdk")}
+                      >
+                        OpenAI SDK (/v1)
+                      </button>
                     </div>
                     <pre className="code-box">
-                      {JSON.stringify(
-                        {
-                          mcpServers: {
-                            "nextehr-patient-vault": {
-                              type: "streamable-http",
-                              url: `${window.location.origin}/mcp/patient`,
-                              headers: {
-                                Authorization: `Bearer ${newRawToken}`,
-                              },
-                            },
-                          },
-                        },
-                        null,
-                        2
-                      )}
+                      {patientAgentTab === "openai_sdk"
+                        ? [
+                            "from openai import OpenAI",
+                            "",
+                            "client = OpenAI(",
+                            `    base_url="${window.location.origin}/v1",`,
+                            `    api_key="${newRawToken}",`,
+                            ")",
+                            "resp = client.chat.completions.create(",
+                            '    model="nextehr-patient-companion",',
+                            '    messages=[{"role": "user", "content": "Explain my latest kidney labs"}],',
+                            ")",
+                          ].join("\n")
+                        : JSON.stringify(
+                            patientAgentTab === "openai_responses"
+                              ? {
+                                  model: "gpt-4.1",
+                                  tools: [
+                                    {
+                                      type: "mcp",
+                                      server_label: "nextehr_patient_vault",
+                                      server_url: `${window.location.origin}/mcp/patient`,
+                                      require_approval: "never",
+                                      headers: {
+                                        Authorization: `Bearer ${newRawToken}`,
+                                      },
+                                    },
+                                  ],
+                                }
+                              : {
+                                  mcpServers: {
+                                    "nextehr-patient-vault": {
+                                      type: "streamable-http",
+                                      url: `${window.location.origin}/mcp/patient`,
+                                      headers: {
+                                        Authorization: `Bearer ${newRawToken}`,
+                                      },
+                                    },
+                                  },
+                                },
+                            null,
+                            2
+                          )}
                     </pre>
                   </>
                 )}

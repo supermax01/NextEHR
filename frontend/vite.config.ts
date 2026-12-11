@@ -10,6 +10,7 @@ export default defineConfig({
     proxy: {
       "/api": proxyTarget,
       "/mcp": proxyTarget,
+      "/v1": proxyTarget,
       "/.well-known": proxyTarget,
       "/oauth/authorize": proxyTarget,
       "/oauth/token": proxyTarget,

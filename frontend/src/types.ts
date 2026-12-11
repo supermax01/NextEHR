@@ -1061,11 +1061,23 @@ export interface Hti1DsiAttributesResponse {
 
 export type DbEngineKind = "sqlite" | "postgres";
 
+export interface AsrStatusInfo {
+  provider: string;
+  mode: string;
+  model: string;
+  base_url?: string | null;
+  baa_eligible: boolean;
+  live_audio_configured: boolean;
+  max_upload_bytes: number;
+}
+
 export interface HealthResponse {
   status: string;
   version: string;
   db_engine?: DbEngineKind | (string & {});
   llm_provider: string;
+  asr_provider?: string;
+  asr_live_audio_configured?: boolean;
   data_class: DataClass | (string & {});
   remote_fhir_configured: boolean;
 }
@@ -1999,11 +2011,34 @@ export interface SimulatedEncounterScript {
   utterances: ConversationUtterance[];
 }
 
+export interface AsrSegment {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export interface AsrTranscription {
+  text: string;
+  segments: AsrSegment[];
+  language?: string | null;
+  duration_ms?: number | null;
+  provider: string;
+  model: string;
+}
+
+export interface ConversationTranscribeResponse {
+  transcription: AsrTranscription;
+  transcribed_utterances: ConversationUtterance[];
+  merged_utterances: ConversationUtterance[];
+  analysis: ConversationAnalysisResult;
+}
+
 export interface ConversationContextResponse {
   patient_id: string;
   patient_name: string;
   facility_id: string;
   safety_readset_sha256: string;
+  asr_status?: AsrStatusInfo;
   agenda: PatientVisitAgenda;
   conversations: EncounterConversationRecord[];
   published_summaries: PatientVisitSummary[];

@@ -3,6 +3,7 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
 use nextehr_core::lexicon::ClinicalLexicon;
 use nextehr_core::redacted::DataClass;
+use nextehr_server::ambient::{AsrProvider, DeterministicTranscriptAsr, OpenAiWhisperAsr};
 use nextehr_server::api::{AppState, build_router};
 use nextehr_server::fhir_http::{HttpFhirStore, VendorProfile};
 use nextehr_server::fixtures::{ensure_v10_demo_fixtures, seed_synthetic_patients};
@@ -131,15 +132,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
 
-    let llm: Arc<dyn LlmProvider> = if let Ok(api_key) = std::env::var("NEXTEHR_LLM_API_KEY") {
-        let provider_kind = std::env::var("NEXTEHR_LLM_PROVIDER")
-            .unwrap_or_else(|_| "openai".to_string())
-            .to_lowercase();
-        match provider_kind.as_str() {
+    let llm_provider_env = std::env::var("NEXTEHR_LLM_PROVIDER")
+        .ok()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let llm_api_key = std::env::var("NEXTEHR_LLM_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if matches!(
+                llm_provider_env.as_deref(),
+                None | Some("openai") | Some("openai-compatible")
+            ) {
+                std::env::var("OPENAI_API_KEY")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            }
+        });
+    let llm_base_url_override = std::env::var("NEXTEHR_LLM_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("OPENAI_BASE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let llm: Arc<dyn LlmProvider> = if let Some(api_key) = llm_api_key {
+        match llm_provider_env.as_deref().unwrap_or("openai") {
             "anthropic" => Arc::new(AnthropicProvider {
                 api_key,
-                base_url: std::env::var("NEXTEHR_LLM_BASE_URL")
-                    .unwrap_or_else(|_| "https://api.anthropic.com".to_string()),
+                base_url: llm_base_url_override
+                    .unwrap_or_else(|| "https://api.anthropic.com".to_string()),
                 model: std::env::var("NEXTEHR_LLM_MODEL")
                     .unwrap_or_else(|_| "claude-sonnet-4-5".to_string()),
                 baa_eligible,
@@ -147,8 +177,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
             "gemini" => Arc::new(GeminiProvider {
                 api_key,
-                base_url: std::env::var("NEXTEHR_LLM_BASE_URL")
-                    .unwrap_or_else(|_| "https://generativelanguage.googleapis.com".to_string()),
+                base_url: llm_base_url_override
+                    .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_string()),
                 model: std::env::var("NEXTEHR_LLM_MODEL")
                     .unwrap_or_else(|_| "gemini-2.5-flash".to_string()),
                 baa_eligible,
@@ -156,16 +186,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
             _ => Arc::new(OpenAiCompatibleProvider {
                 api_key,
-                base_url: std::env::var("NEXTEHR_LLM_BASE_URL")
-                    .unwrap_or_else(|_| "https://api.openai.com/v1".to_string()),
+                base_url: llm_base_url_override
+                    .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
                 model: std::env::var("NEXTEHR_LLM_MODEL")
                     .unwrap_or_else(|_| "gpt-4o-mini".to_string()),
                 baa_eligible,
                 client: reqwest::Client::new(),
             }),
         }
+    } else if let Some(base_url) = llm_base_url_override {
+        Arc::new(OpenAiCompatibleProvider {
+            api_key: String::new(),
+            base_url,
+            model: std::env::var("NEXTEHR_LLM_MODEL").unwrap_or_else(|_| "llama3.1".to_string()),
+            baa_eligible,
+            client: reqwest::Client::new(),
+        })
     } else {
         Arc::new(DeterministicMockProvider)
+    };
+
+    let asr_provider_env = std::env::var("NEXTEHR_ASR_PROVIDER")
+        .ok()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let asr_api_key = std::env::var("NEXTEHR_ASR_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("OPENAI_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let asr_base_url = std::env::var("NEXTEHR_ASR_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("OPENAI_BASE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let asr_baa_eligible = std::env::var("NEXTEHR_ASR_BAA_ELIGIBLE")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+    let asr: Arc<dyn AsrProvider> = if asr_provider_env.as_deref() == Some("deterministic") {
+        Arc::new(DeterministicTranscriptAsr)
+    } else if asr_api_key.is_some() || asr_base_url.is_some() {
+        Arc::new(OpenAiWhisperAsr {
+            api_key: asr_api_key,
+            base_url: asr_base_url.unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
+            model: std::env::var("NEXTEHR_ASR_MODEL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "whisper-1".to_string()),
+            default_language: std::env::var("NEXTEHR_ASR_LANGUAGE")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            baa_eligible: asr_baa_eligible,
+            client: reqwest::Client::new(),
+        })
+    } else {
+        Arc::new(DeterministicTranscriptAsr)
     };
 
     let erx_rail: Arc<dyn nextehr_server::rails::ErxRail> = if let (Ok(url), Ok(tok)) = (
@@ -237,6 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store: store.clone(),
         lexicon: Arc::new(ClinicalLexicon::default()),
         llm,
+        asr,
         data_class,
         jwt_secret,
         public_base_url,

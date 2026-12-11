@@ -18,12 +18,22 @@ use nextehr_core::conversation::{
     match_agenda_coverage, parse_diarized_transcript, parse_dose_and_sig_window,
 };
 use nextehr_core::lexicon::ClinicalLexicon;
+use nextehr_core::redacted::DataClass;
 use nextehr_safety::gate::{DraftNotePayload, PendedDraftOrderPayload};
 use nextehr_safety::rules::{
     CareGapContext, CareGapPriority, DraftOrderCandidate, SafetyReport, SafetySeverity,
     compute_care_gaps_with_context, evaluate_chart_read_side, evaluate_order_proposal,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::time::Duration;
+use uuid::Uuid;
+
+use crate::ssrf::{SsrfPolicy, validate_and_resolve_url};
+
+pub const MAX_ASR_AUDIO_BYTES: usize = 25 * 1024 * 1024;
+const MAX_ASR_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_CLINICAL_ASR_PROMPT: &str = "Clinical encounter with medication names and lab terms: eGFR, CrCl, SCr, HbA1c, INR, Amoxicillin, Penicillin, Warfarin, Ibuprofen, Lisinopril, Metformin, hydrALAZINE, hydrOXYzine, Buprenorphine, Clopidogrel, Empagliflozin, Carvedilol, Spironolactone.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractedOrderReadBack {
@@ -46,41 +56,816 @@ pub struct AmbientExtraction {
     pub extracted_orders: Vec<ExtractedOrderReadBack>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrTranscription {
+    pub text: String,
+    pub segments: Vec<AsrSegment>,
+    pub language: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrStatusInfo {
+    pub provider: String,
+    pub mode: String,
+    pub model: String,
+    pub base_url: Option<String>,
+    pub baa_eligible: bool,
+    pub live_audio_configured: bool,
+    pub max_upload_bytes: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AsrError {
+    #[error("HIPAA BAA policy block: cannot transmit LivePhi audio to non-BAA ASR provider")]
+    BaaRequiredForLivePhi,
+    #[error("Audio payload is empty")]
+    EmptyAudio,
+    #[error("Audio payload ({size} bytes) exceeds maximum limit of {max} bytes")]
+    AudioTooLarge { size: usize, max: usize },
+    #[error("Unsupported audio media type: {0}")]
+    UnsupportedMediaType(String),
+    #[error("SSRF policy blocked ASR endpoint: {0}")]
+    SsrfBlocked(String),
+    #[error("{0}")]
+    NotConfigured(String),
+    #[error("ASR transport error: {0}")]
+    Transport(String),
+}
+
 #[async_trait]
 pub trait AsrProvider: Send + Sync {
-    async fn transcribe_audio(&self, audio_bytes: &[u8], mime_type: &str)
-    -> Result<String, String>;
+    fn name(&self) -> &'static str;
+    fn model(&self) -> &str;
+    fn is_baa_eligible(&self) -> bool;
+    fn is_live_audio_configured(&self) -> bool;
+    fn status_info(&self) -> AsrStatusInfo;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn transcribe_audio(
+        &self,
+        audio_bytes: &[u8],
+        mime_type: &str,
+        filename: Option<&str>,
+        language: Option<&str>,
+        prompt_hint: Option<&str>,
+        data_class: DataClass,
+        ssrf_policy: &SsrfPolicy,
+    ) -> Result<AsrTranscription, AsrError>;
+}
+
+pub fn enforce_asr_data_class_guard(
+    provider: &dyn AsrProvider,
+    data_class: DataClass,
+) -> Result<(), AsrError> {
+    if data_class == DataClass::LivePhi && !provider.is_baa_eligible() {
+        return Err(AsrError::BaaRequiredForLivePhi);
+    }
+    Ok(())
+}
+
+fn looks_like_binary_audio(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"RIFF")
+        || bytes.starts_with(b"ID3")
+        || bytes.starts_with(b"OggS")
+        || bytes.starts_with(b"fLaC")
+        || bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+        || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0)
+    {
+        return true;
+    }
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
+}
+
+fn normalized_audio_extension(
+    mime_type: &str,
+    filename: Option<&str>,
+) -> (&'static str, &'static str) {
+    let base_mime = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base_mime.as_str() {
+        "audio/webm" | "video/webm" => ("audio.webm", "audio/webm"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => ("audio.wav", "audio/wav"),
+        "audio/mpeg" | "audio/mp3" => ("audio.mp3", "audio/mpeg"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" | "audio/aac" => ("audio.m4a", "audio/mp4"),
+        "audio/ogg" | "application/ogg" => ("audio.ogg", "audio/ogg"),
+        "audio/flac" | "audio/x-flac" => ("audio.flac", "audio/flac"),
+        _ => {
+            let ext = filename
+                .and_then(|f| f.rsplit('.').next())
+                .map(|e| e.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            match ext.as_str() {
+                "webm" => ("audio.webm", "audio/webm"),
+                "wav" => ("audio.wav", "audio/wav"),
+                "mp3" => ("audio.mp3", "audio/mpeg"),
+                "m4a" | "aac" | "mp4" => ("audio.m4a", "audio/mp4"),
+                "ogg" | "opus" => ("audio.ogg", "audio/ogg"),
+                "flac" => ("audio.flac", "audio/flac"),
+                _ => ("audio.webm", "audio/webm"),
+            }
+        }
+    }
+}
+
+fn synthesize_segments_from_text(text: &str) -> (Vec<AsrSegment>, u64) {
+    let mut segments = Vec::new();
+    let mut cursor_ms = 0u64;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let words = trimmed.split_whitespace().count().max(1) as u64;
+        let dur_ms = (words * 420).clamp(2400, 12_000);
+        segments.push(AsrSegment {
+            start_ms: cursor_ms,
+            end_ms: cursor_ms + dur_ms,
+            text: trimmed.to_string(),
+        });
+        cursor_ms += dur_ms + 400;
+    }
+    if segments.is_empty() && !text.trim().is_empty() {
+        segments.push(AsrSegment {
+            start_ms: 0,
+            end_ms: 4500,
+            text: text.trim().to_string(),
+        });
+        cursor_ms = 4500;
+    }
+    (segments, cursor_ms)
 }
 
 pub struct DeterministicTranscriptAsr;
 
 #[async_trait]
 impl AsrProvider for DeterministicTranscriptAsr {
+    fn name(&self) -> &'static str {
+        "deterministic-transcript-local"
+    }
+
+    fn model(&self) -> &str {
+        "deterministic-text"
+    }
+
+    fn is_baa_eligible(&self) -> bool {
+        true
+    }
+
+    fn is_live_audio_configured(&self) -> bool {
+        false
+    }
+
+    fn status_info(&self) -> AsrStatusInfo {
+        AsrStatusInfo {
+            provider: self.name().to_string(),
+            mode: "deterministic_local".to_string(),
+            model: self.model().to_string(),
+            base_url: None,
+            baa_eligible: true,
+            live_audio_configured: false,
+            max_upload_bytes: MAX_ASR_AUDIO_BYTES,
+        }
+    }
+
     async fn transcribe_audio(
         &self,
         audio_bytes: &[u8],
-        _mime_type: &str,
-    ) -> Result<String, String> {
-        String::from_utf8(audio_bytes.to_vec())
-            .map_err(|_| "Audio payload requires Whisper ASR key (NEXTEHR_ASR_API_KEY)".to_string())
+        mime_type: &str,
+        _filename: Option<&str>,
+        language: Option<&str>,
+        _prompt_hint: Option<&str>,
+        data_class: DataClass,
+        _ssrf_policy: &SsrfPolicy,
+    ) -> Result<AsrTranscription, AsrError> {
+        enforce_asr_data_class_guard(self, data_class)?;
+        if audio_bytes.is_empty() {
+            return Err(AsrError::EmptyAudio);
+        }
+        if audio_bytes.len() > MAX_ASR_AUDIO_BYTES {
+            return Err(AsrError::AudioTooLarge {
+                size: audio_bytes.len(),
+                max: MAX_ASR_AUDIO_BYTES,
+            });
+        }
+        let base_mime = mime_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !base_mime.starts_with("text/") && looks_like_binary_audio(audio_bytes) {
+            return Err(AsrError::NotConfigured(
+                "No remote or local Whisper ASR server is configured. Set NEXTEHR_ASR_BASE_URL (e.g. http://127.0.0.1:8000/v1 for Faster-Whisper/whisper.cpp) or NEXTEHR_ASR_API_KEY / OPENAI_API_KEY, or use browser Live Dictation."
+                    .to_string(),
+            ));
+        }
+        let text = String::from_utf8(audio_bytes.to_vec()).map_err(|_| {
+            AsrError::NotConfigured(
+                "No remote or local Whisper ASR server is configured. Set NEXTEHR_ASR_BASE_URL (e.g. http://127.0.0.1:8000/v1 for Faster-Whisper/whisper.cpp) or NEXTEHR_ASR_API_KEY / OPENAI_API_KEY, or use browser Live Dictation."
+                    .to_string(),
+            )
+        })?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(AsrError::EmptyAudio);
+        }
+        let (segments, duration_ms) = synthesize_segments_from_text(trimmed);
+        Ok(AsrTranscription {
+            text: trimmed.to_string(),
+            segments,
+            language: language
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            duration_ms: Some(duration_ms),
+            provider: self.name().to_string(),
+            model: self.model().to_string(),
+        })
     }
 }
 
 pub struct OpenAiWhisperAsr {
-    pub api_key: String,
+    pub api_key: Option<String>,
     pub base_url: String,
+    pub model: String,
+    pub default_language: Option<String>,
+    pub baa_eligible: bool,
     pub client: reqwest::Client,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_whisper_multipart_body(
+    boundary: &str,
+    audio_bytes: &[u8],
+    filename: &str,
+    content_type: &str,
+    model: &str,
+    language: Option<&str>,
+    prompt_hint: Option<&str>,
+    response_format: &str,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(audio_bytes.len() + 1024);
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "audio.webm".to_string()
+    } else {
+        safe_name
+    };
+
+    let push_text = |buf: &mut Vec<u8>, name: &str, value: &str| {
+        buf.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+        buf.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{}\"\r\n\r\n", name).as_bytes(),
+        );
+        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    };
+
+    push_text(&mut body, "model", model);
+    push_text(&mut body, "response_format", response_format);
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        push_text(&mut body, "language", lang);
+    }
+    if let Some(prompt) = prompt_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        push_text(&mut body, "prompt", prompt);
+    }
+
+    body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n",
+            safe_name
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", content_type).as_bytes());
+    body.extend_from_slice(audio_bytes);
+    body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+    body
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedMultipartForm {
+    pub fields: HashMap<String, String>,
+    pub file_bytes: Option<Vec<u8>>,
+    pub file_name: Option<String>,
+    pub file_content_type: Option<String>,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_multipart_attr(header_val: &str, attr: &str) -> Option<String> {
+    let needle = format!("{}=", attr);
+    for part in header_val.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix(&needle) {
+            return Some(rest.trim_matches('"').trim().to_string());
+        }
+    }
+    None
+}
+
+pub fn parse_multipart_form_data(
+    content_type: &str,
+    body: &[u8],
+) -> Result<ParsedMultipartForm, String> {
+    let boundary = extract_multipart_attr(content_type, "boundary")
+        .or_else(|| {
+            content_type
+                .split(';')
+                .find_map(|p| p.trim().strip_prefix("boundary="))
+                .map(|s| s.trim_matches('"').trim().to_string())
+        })
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| "Missing multipart boundary in Content-Type".to_string())?;
+
+    let delim = format!("--{}", boundary).into_bytes();
+    let mut fields = HashMap::new();
+    let mut file_bytes = None;
+    let mut file_name = None;
+    let mut file_content_type = None;
+
+    let mut pos = match find_bytes(body, &delim) {
+        Some(idx) => idx,
+        None => return Err("Malformed multipart payload: boundary not found".to_string()),
+    };
+
+    while pos < body.len() {
+        pos += delim.len();
+        if body.get(pos..pos + 2) == Some(b"--") {
+            break;
+        }
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        } else if body.get(pos..pos + 1) == Some(b"\n") {
+            pos += 1;
+        }
+
+        let next_part_rel = find_bytes(&body[pos..], &delim)
+            .ok_or_else(|| "Malformed multipart payload: closing boundary missing".to_string())?;
+        let part_slice = &body[pos..pos + next_part_rel];
+        pos += next_part_rel;
+
+        let (hdr_bytes, data_slice) = if let Some(h_end) = find_bytes(part_slice, b"\r\n\r\n") {
+            (&part_slice[..h_end], &part_slice[h_end + 4..])
+        } else if let Some(h_end) = find_bytes(part_slice, b"\n\n") {
+            (&part_slice[..h_end], &part_slice[h_end + 2..])
+        } else {
+            continue;
+        };
+
+        let data_slice = data_slice
+            .strip_suffix(b"\r\n")
+            .or_else(|| data_slice.strip_suffix(b"\n"))
+            .unwrap_or(data_slice);
+
+        let hdr_str = String::from_utf8_lossy(hdr_bytes);
+        let mut field_name: Option<String> = None;
+        let mut part_filename: Option<String> = None;
+        let mut part_ct: Option<String> = None;
+        for line in hdr_str.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_low = k.trim().to_ascii_lowercase();
+                if k_low == "content-disposition" {
+                    field_name = extract_multipart_attr(v, "name");
+                    part_filename = extract_multipart_attr(v, "filename");
+                } else if k_low == "content-type" {
+                    part_ct = Some(v.trim().to_string());
+                }
+            }
+        }
+
+        let Some(name) = field_name else {
+            continue;
+        };
+        if name == "file" || part_filename.is_some() {
+            file_bytes = Some(data_slice.to_vec());
+            file_name = part_filename;
+            file_content_type = part_ct;
+        } else {
+            fields.insert(name, String::from_utf8_lossy(data_slice).trim().to_string());
+        }
+    }
+
+    Ok(ParsedMultipartForm {
+        fields,
+        file_bytes,
+        file_name,
+        file_content_type,
+    })
+}
+
+fn parse_whisper_json_or_text(
+    raw_bytes: &[u8],
+    fallback_lang: Option<&str>,
+    provider: &str,
+    model: &str,
+) -> Result<AsrTranscription, AsrError> {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(raw_bytes) {
+        if let Some(err_msg) = val
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Err(AsrError::Transport(err_msg.to_string()));
+        }
+        let text = val
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let language = val
+            .get("language")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback_lang
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let mut segments = Vec::new();
+        if let Some(arr) = val.get("segments").and_then(|v| v.as_array()) {
+            for seg in arr {
+                let st_txt = seg
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if st_txt.is_empty() {
+                    continue;
+                }
+                let start_ms = seg
+                    .get("start")
+                    .and_then(|v| v.as_f64())
+                    .map(|s| (s.max(0.0) * 1000.0).round() as u64)
+                    .unwrap_or(0);
+                let end_ms = seg
+                    .get("end")
+                    .and_then(|v| v.as_f64())
+                    .map(|s| (s.max(0.0) * 1000.0).round() as u64)
+                    .unwrap_or(start_ms + 4000);
+                segments.push(AsrSegment {
+                    start_ms,
+                    end_ms: end_ms.max(start_ms + 500),
+                    text: st_txt,
+                });
+            }
+        }
+        let duration_ms = val
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .map(|s| (s.max(0.0) * 1000.0).round() as u64)
+            .or_else(|| segments.last().map(|s| s.end_ms));
+        if segments.is_empty() && !text.is_empty() {
+            let (synth, synth_dur) = synthesize_segments_from_text(&text);
+            segments = synth;
+            return Ok(AsrTranscription {
+                text,
+                segments,
+                language,
+                duration_ms: duration_ms.or(Some(synth_dur)),
+                provider: provider.to_string(),
+                model: model.to_string(),
+            });
+        }
+        return Ok(AsrTranscription {
+            text,
+            segments,
+            language,
+            duration_ms,
+            provider: provider.to_string(),
+            model: model.to_string(),
+        });
+    }
+
+    let text = String::from_utf8_lossy(raw_bytes).trim().to_string();
+    if text.is_empty() {
+        return Err(AsrError::Transport(
+            "Upstream Whisper endpoint returned empty transcription".to_string(),
+        ));
+    }
+    let (segments, duration_ms) = synthesize_segments_from_text(&text);
+    Ok(AsrTranscription {
+        text,
+        segments,
+        language: fallback_lang
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        duration_ms: Some(duration_ms),
+        provider: provider.to_string(),
+        model: model.to_string(),
+    })
+}
+
+impl OpenAiWhisperAsr {
+    #[allow(clippy::too_many_arguments)]
+    async fn send_whisper_request(
+        &self,
+        endpoint: &str,
+        audio_bytes: &[u8],
+        filename: &str,
+        content_type: &str,
+        language: Option<&str>,
+        prompt_hint: Option<&str>,
+        response_format: &str,
+        ssrf_policy: &SsrfPolicy,
+    ) -> Result<(u16, Vec<u8>), AsrError> {
+        let (url, host, pinned_addr) = validate_and_resolve_url(endpoint, ssrf_policy)
+            .await
+            .map_err(AsrError::SsrfBlocked)?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(60))
+            .resolve(&host, pinned_addr)
+            .build()
+            .map_err(|e| AsrError::Transport(format!("HTTP client build error: {}", e)))?;
+
+        let boundary = format!("nextehr-asr-{}", Uuid::new_v4().simple());
+        let multipart_body = build_whisper_multipart_body(
+            &boundary,
+            audio_bytes,
+            filename,
+            content_type,
+            &self.model,
+            language,
+            prompt_hint,
+            response_format,
+        );
+        let mut req = client
+            .post(url)
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={}", boundary),
+            )
+            .body(multipart_body);
+        if let Some(key) = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            req = req.bearer_auth(key);
+        }
+
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| AsrError::Transport(format!("Upstream Whisper request failed: {}", e)))?;
+        let status = resp.status().as_u16();
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| AsrError::Transport(format!("Failed reading Whisper body: {}", e)))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_ASR_RESPONSE_BYTES {
+                return Err(AsrError::Transport(
+                    "Upstream Whisper response exceeded size limit".to_string(),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok((status, buf))
+    }
 }
 
 #[async_trait]
 impl AsrProvider for OpenAiWhisperAsr {
+    fn name(&self) -> &'static str {
+        "openai-whisper"
+    }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn is_baa_eligible(&self) -> bool {
+        self.baa_eligible
+    }
+
+    fn is_live_audio_configured(&self) -> bool {
+        true
+    }
+
+    fn status_info(&self) -> AsrStatusInfo {
+        AsrStatusInfo {
+            provider: self.name().to_string(),
+            mode: "openai_whisper_compatible".to_string(),
+            model: self.model.clone(),
+            base_url: Some(self.base_url.clone()),
+            baa_eligible: self.baa_eligible,
+            live_audio_configured: true,
+            max_upload_bytes: MAX_ASR_AUDIO_BYTES,
+        }
+    }
+
     async fn transcribe_audio(
         &self,
-        _audio_bytes: &[u8],
-        _mime_type: &str,
-    ) -> Result<String, String> {
-        Err("Live Whisper multipart upload configured for Phase 3 audio stream".to_string())
+        audio_bytes: &[u8],
+        mime_type: &str,
+        filename: Option<&str>,
+        language: Option<&str>,
+        prompt_hint: Option<&str>,
+        data_class: DataClass,
+        ssrf_policy: &SsrfPolicy,
+    ) -> Result<AsrTranscription, AsrError> {
+        enforce_asr_data_class_guard(self, data_class)?;
+        if audio_bytes.is_empty() {
+            return Err(AsrError::EmptyAudio);
+        }
+        if audio_bytes.len() > MAX_ASR_AUDIO_BYTES {
+            return Err(AsrError::AudioTooLarge {
+                size: audio_bytes.len(),
+                max: MAX_ASR_AUDIO_BYTES,
+            });
+        }
+        let (safe_name, safe_mime) = normalized_audio_extension(mime_type, filename);
+        let endpoint = format!(
+            "{}/audio/transcriptions",
+            self.base_url.trim_end_matches('/')
+        );
+        let effective_lang = language.or(self.default_language.as_deref());
+        let effective_prompt = prompt_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(Some(DEFAULT_CLINICAL_ASR_PROMPT));
+
+        let (status, body) = self
+            .send_whisper_request(
+                &endpoint,
+                audio_bytes,
+                safe_name,
+                safe_mime,
+                effective_lang,
+                effective_prompt,
+                "verbose_json",
+                ssrf_policy,
+            )
+            .await?;
+
+        if (200..300).contains(&status) {
+            return parse_whisper_json_or_text(&body, effective_lang, self.name(), &self.model);
+        }
+
+        let err_preview = String::from_utf8_lossy(&body).to_ascii_lowercase();
+        if status == 400
+            && (err_preview.contains("verbose_json") || err_preview.contains("response_format"))
+        {
+            let (retry_status, retry_body) = self
+                .send_whisper_request(
+                    &endpoint,
+                    audio_bytes,
+                    safe_name,
+                    safe_mime,
+                    effective_lang,
+                    effective_prompt,
+                    "json",
+                    ssrf_policy,
+                )
+                .await?;
+            if (200..300).contains(&retry_status) {
+                return parse_whisper_json_or_text(
+                    &retry_body,
+                    effective_lang,
+                    self.name(),
+                    &self.model,
+                );
+            }
+            return Err(AsrError::Transport(format!(
+                "Upstream Whisper HTTP {}",
+                retry_status
+            )));
+        }
+
+        Err(AsrError::Transport(format!(
+            "Upstream Whisper HTTP {}",
+            status
+        )))
     }
+}
+
+pub fn transcription_to_utterances(
+    transcription: &AsrTranscription,
+    default_speaker: SpeakerRole,
+    existing: &[ConversationUtterance],
+) -> Vec<ConversationUtterance> {
+    let mut max_num = 0usize;
+    for u in existing {
+        if let Some(rest) = u
+            .utterance_id
+            .trim()
+            .strip_prefix("utt-")
+            .or_else(|| u.utterance_id.trim().strip_prefix("U"))
+            .or_else(|| u.utterance_id.trim().strip_prefix("u"))
+            && let Ok(n) = rest.parse::<usize>()
+        {
+            max_num = max_num.max(n);
+        }
+    }
+    let mut next_idx = max_num.max(existing.len()) + 1;
+    let base_offset_ms = existing
+        .last()
+        .map(|u| u.end_ms.saturating_add(600))
+        .unwrap_or(0);
+
+    let parse_speaker_prefix = |line: &str| -> (SpeakerRole, String) {
+        let trimmed = line.trim();
+        for (prefixes, role) in [
+            (
+                ["clinician:", "doctor:", "dr:", "provider:", "nurse:"] as [&str; 5],
+                SpeakerRole::Clinician,
+            ),
+            (
+                ["patient:", "pt:", "caller:", "speaker 2:", "client:"],
+                SpeakerRole::Patient,
+            ),
+            (
+                ["caregiver:", "spouse:", "family:", "partner:", "daughter:"],
+                SpeakerRole::Caregiver,
+            ),
+        ] {
+            let low = trimmed.to_ascii_lowercase();
+            for p in prefixes {
+                if low.starts_with(p) {
+                    return (role, trimmed[p.len()..].trim().to_string());
+                }
+            }
+        }
+        (default_speaker, trimmed.to_string())
+    };
+
+    let mut out = Vec::new();
+    if !transcription.segments.is_empty() {
+        for seg in &transcription.segments {
+            let trimmed = seg.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (speaker, text) = parse_speaker_prefix(trimmed);
+            if text.is_empty() {
+                continue;
+            }
+            out.push(ConversationUtterance {
+                utterance_id: format!("utt-{}", next_idx),
+                speaker,
+                start_ms: base_offset_ms.saturating_add(seg.start_ms),
+                end_ms: base_offset_ms.saturating_add(seg.end_ms.max(seg.start_ms + 500)),
+                text,
+                redact_from_general_share: false,
+                sensitivity_hits: Vec::new(),
+                red_flag_category: None,
+            });
+            next_idx += 1;
+        }
+    } else if !transcription.text.trim().is_empty() {
+        let parsed = parse_diarized_transcript(&transcription.text);
+        let mut cursor = base_offset_ms;
+        for u in parsed {
+            let dur = u.end_ms.saturating_sub(u.start_ms).max(3200);
+            out.push(ConversationUtterance {
+                utterance_id: format!("utt-{}", next_idx),
+                speaker: if transcription.text.contains(':') {
+                    u.speaker
+                } else {
+                    default_speaker
+                },
+                start_ms: cursor,
+                end_ms: cursor + dur,
+                text: u.text,
+                redact_from_general_share: false,
+                sensitivity_hits: Vec::new(),
+                red_flag_category: None,
+            });
+            cursor += dur + 400;
+            next_idx += 1;
+        }
+    }
+    out
 }
 
 /// Deterministically parses an encounter transcript into a SOAP draft and structured
@@ -987,5 +1772,121 @@ mod tests {
                 .iter()
                 .any(|r| r == "DISC-BETABLOCKER-REBOUND")
         );
+    }
+
+    #[tokio::test]
+    async fn whisper_asr_multipart_upload_keyless_baa_and_ssrf_guards() {
+        use axum::{Router, body::Bytes, extract::State, http::StatusCode, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        type CapturedUpload = Arc<Mutex<Option<(String, Vec<u8>)>>>;
+        let captured: CapturedUpload = Arc::new(Mutex::new(None));
+        let cap_clone = captured.clone();
+
+        let mock_app = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(
+                |State(cap): State<CapturedUpload>,
+                 headers: axum::http::HeaderMap,
+                 body: Bytes| async move {
+                    let ct = headers
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    *cap.lock().unwrap() = Some((ct, body.to_vec()));
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "text": "Clinician: Let's start Amoxicillin 500 mg TID.",
+                            "language": "en",
+                            "duration": 4.2,
+                            "segments": [
+                                { "start": 0.0, "end": 4.2, "text": "Clinician: Let's start Amoxicillin 500 mg TID." }
+                            ]
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(cap_clone);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let asr = OpenAiWhisperAsr {
+            api_key: None,
+            base_url: format!("http://127.0.0.1:{}/v1", port),
+            model: "whisper-1".to_string(),
+            default_language: Some("en".to_string()),
+            baa_eligible: false,
+            client: reqwest::Client::new(),
+        };
+
+        // 1. LivePhi refused without BAA
+        let phi_err = asr
+            .transcribe_audio(
+                b"RIFF\x00\x00\x00\x00WAVE",
+                "audio/wav",
+                Some("visit.wav"),
+                None,
+                None,
+                DataClass::LivePhi,
+                &SsrfPolicy::SYNTHETIC_WITH_LOOPBACK,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(phi_err, AsrError::BaaRequiredForLivePhi));
+
+        // 2. Strict SSRF policy blocks loopback HTTP
+        let ssrf_err = asr
+            .transcribe_audio(
+                b"RIFF\x00\x00\x00\x00WAVE",
+                "audio/wav",
+                Some("visit.wav"),
+                None,
+                None,
+                DataClass::SyntheticOnly,
+                &SsrfPolicy::STRICT_HTTPS,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(ssrf_err, AsrError::SsrfBlocked(_)));
+
+        // 3. SyntheticOnly succeeds with keyless local Whisper endpoint + valid multipart round-trip
+        let tr = asr
+            .transcribe_audio(
+                b"RIFF\x00\x00\x00\x00WAVE",
+                "audio/wav",
+                Some("visit.wav"),
+                None,
+                None,
+                DataClass::SyntheticOnly,
+                &SsrfPolicy::SYNTHETIC_WITH_LOOPBACK,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tr.segments.len(), 1);
+        assert_eq!(tr.segments[0].end_ms, 4200);
+        assert!(tr.text.contains("Amoxicillin 500 mg"));
+
+        let (sent_ct, sent_body) = captured.lock().unwrap().clone().unwrap();
+        let parsed = parse_multipart_form_data(&sent_ct, &sent_body).unwrap();
+        assert_eq!(
+            parsed.fields.get("model").map(String::as_str),
+            Some("whisper-1")
+        );
+        assert_eq!(
+            parsed.file_bytes.as_deref(),
+            Some(&b"RIFF\x00\x00\x00\x00WAVE"[..])
+        );
+
+        let utts = transcription_to_utterances(&tr, SpeakerRole::Clinician, &[]);
+        assert_eq!(utts.len(), 1);
+        assert_eq!(utts[0].speaker, SpeakerRole::Clinician);
+        assert_eq!(utts[0].utterance_id, "utt-1");
     }
 }

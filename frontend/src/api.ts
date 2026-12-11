@@ -24,6 +24,7 @@ import {
   ConsentGrant,
   ConversationAnalysisResult,
   ConversationContextResponse,
+  ConversationTranscribeResponse,
   CoverageRecord,
   CreateAmendmentRequest,
   CreateAppointmentRequest,
@@ -2170,6 +2171,23 @@ export const api = {
           "Content-Type": "application/json",
         }),
         body: JSON.stringify(sanitized),
+      }
+    );
+  },
+
+  transcribeConversationAudio: (
+    patientId: string,
+    formData: FormData,
+    facilityId: string | undefined,
+    jwt: string
+  ) => {
+    const resolved = resolveFacilityAndJwt(facilityId, jwt);
+    return jsonReq<ConversationTranscribeResponse>(
+      `/api/v1/clinician/patients/${encodeURIComponent(patientId)}/conversations/transcribe`,
+      {
+        method: "POST",
+        headers: staffHeaders(resolved.jwt, resolved.facilityId),
+        body: formData,
       }
     );
   },

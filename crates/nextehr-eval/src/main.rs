@@ -26,7 +26,10 @@ use nextehr_safety::gate::{
 use nextehr_safety::rules::{
     DraftOrderCandidate, SafetySeverity, evaluate_chart_read_side, evaluate_order_proposal,
 };
-use nextehr_server::ambient::extract_ambient_encounter;
+use nextehr_server::ambient::{
+    AsrError, AsrProvider, OpenAiWhisperAsr, build_whisper_multipart_body,
+    extract_ambient_encounter,
+};
 use nextehr_server::api::{AppState, build_router};
 use nextehr_server::auth::{AuthorizePkceRequest, compute_pkce_s256, issue_pkce_auth_code};
 use nextehr_server::crypto::{
@@ -44,6 +47,7 @@ use nextehr_server::llm::{
 };
 use nextehr_server::pilot::{self, SubmitPilotFeedbackReq};
 use nextehr_server::rails::{ErxRail, HiePullRail, SandboxErxRail, SandboxHiePullRail};
+use nextehr_server::ssrf::SsrfPolicy;
 use nextehr_server::store::SqliteFhirStore;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -113,11 +117,12 @@ async fn main() {
     let g16 = run_gate16_v09_modern_ehr_suite(&lex, now).await;
     let g17 = run_gate17_v10_standard_ehr_and_postgres(&lex, now).await;
     let g18 = run_gate18_conversation_studio_and_postgres(&lex, now).await;
+    let g19 = run_gate19_live_voice_asr_and_openai_compat(&lex, now).await;
 
     println!("\n========================== SCORECARD ==========================");
     let gates = [
         &g1, &g2, &g3, &g4, &g5, &g6, &g7, &g8, &g9, &g10, &g11, &g12, &g13, &g14, &g15, &g16,
-        &g17, &g18,
+        &g17, &g18, &g19,
     ];
     let mut all_ok = true;
     for g in &gates {
@@ -14394,4 +14399,649 @@ async fn execute_gate18_suite(
             final_chain_ok
         ),
     );
+}
+
+async fn run_gate19_live_voice_asr_and_openai_compat(
+    lex: &ClinicalLexicon,
+    now: chrono::DateTime<Utc>,
+) -> EvalCounter {
+    println!(
+        "\n[Gate 19] Live Voice & OpenAI-Compatible Whisper ASR, Bidirectional OpenAI /v1 Agent Bridge & Role-Filtered OpenAI Tools"
+    );
+    let mut c = EvalCounter::new("Gate 19: Live Voice ASR & OpenAI Compat");
+
+    // 1. Ephemeral in-process mock OpenAI server (/v1/audio/transcriptions + /v1/chat/completions)
+    let mock_server = Router::new()
+        .route(
+            "/v1/audio/transcriptions",
+            post(|| async move {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "text": "Clinician: Let's prescribe Amoxicillin 500 mg TID and Ibuprofen 600 mg TID.",
+                        "language": "en",
+                        "duration": 5.4,
+                        "segments": [
+                            { "start": 0.0, "end": 2.6, "text": "Clinician: Let's prescribe Amoxicillin 500 mg TID." },
+                            { "start": 2.7, "end": 5.4, "text": "Clinician: Let's also start Ibuprofen 600 mg TID." }
+                        ]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async move {
+                let inner = json!({
+                    "raw_narrative": "Verified Serum Creatinine 1.92 mg/dL [cite:Observation/obs-scr-2#v1].",
+                    "cards": [
+                        {
+                            "card_type": "lab_trend_card",
+                            "focus_codes": ["2160-0"],
+                            "title": "Renal Function"
+                        }
+                    ]
+                });
+                let fenced = format!("```json\n{}\n```", inner);
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "mock-cmpl-1",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": fenced },
+                            "finish_reason": "stop"
+                        }]
+                    })),
+                )
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind Gate 19 mock OpenAI listener");
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_server).await;
+    });
+    let mock_base = format!("http://127.0.0.1:{}/v1", mock_port);
+
+    // Check 1: Outbound OpenAiWhisperAsr multipart + verbose_json + LivePhi BAA refusal + SSRF block
+    let whisper_asr = Arc::new(OpenAiWhisperAsr {
+        api_key: None, // keyless local mode (Faster-Whisper / whisper.cpp)
+        base_url: mock_base.clone(),
+        model: "whisper-1".to_string(),
+        default_language: Some("en".to_string()),
+        baa_eligible: false,
+        client: reqwest::Client::new(),
+    });
+    let wav_stub = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00";
+    let baa_blocked = matches!(
+        whisper_asr
+            .transcribe_audio(
+                wav_stub,
+                "audio/wav",
+                Some("visit.wav"),
+                None,
+                None,
+                DataClass::LivePhi,
+                &SsrfPolicy::SYNTHETIC_WITH_LOOPBACK,
+            )
+            .await,
+        Err(AsrError::BaaRequiredForLivePhi)
+    );
+    let ssrf_blocked = matches!(
+        whisper_asr
+            .transcribe_audio(
+                wav_stub,
+                "audio/wav",
+                Some("visit.wav"),
+                None,
+                None,
+                DataClass::SyntheticOnly,
+                &SsrfPolicy::STRICT_HTTPS,
+            )
+            .await,
+        Err(AsrError::SsrfBlocked(_))
+    );
+    let synth_tr = whisper_asr
+        .transcribe_audio(
+            wav_stub,
+            "audio/wav",
+            Some("visit.wav"),
+            None,
+            None,
+            DataClass::SyntheticOnly,
+            &SsrfPolicy::SYNTHETIC_WITH_LOOPBACK,
+        )
+        .await;
+    let synth_tr_ok = synth_tr
+        .as_ref()
+        .is_ok_and(|t| t.segments.len() == 2 && t.text.contains("Amoxicillin"));
+    c.check(
+        "Check 1: OpenAiWhisperAsr RFC 7578 multipart upload (keyless local), verbose_json segments, LivePhi non-BAA refusal & SSRF guard",
+        baa_blocked && ssrf_blocked && synth_tr_ok,
+        &format!(
+            "baa_blocked={} ssrf_blocked={} synth_tr={:?}",
+            baa_blocked, ssrf_blocked, synth_tr
+        ),
+    );
+
+    // Boot isolated in-memory NextEHR router wired with live OpenAiWhisperAsr -> mock_base
+    let store =
+        SqliteFhirStore::open_in_memory(b"gate19-hmac-audit-secret-32bytes!".to_vec()).unwrap();
+    seed_synthetic_patients(&store, now).unwrap();
+    ensure_v10_demo_fixtures(&store, now).unwrap();
+
+    let mut state = AppState::with_defaults(
+        store.clone(),
+        Arc::new(lex.clone()),
+        Arc::new(DeterministicMockProvider),
+        DataClass::SyntheticOnly,
+    );
+    state.asr = whisper_asr.clone();
+    let app = build_router(state);
+
+    let clin_jwt = eval_staff_login(&app, "clinician-demo-1", "4829").await;
+    let nurse_jwt = eval_staff_login(&app, "nurse-demo-1", "4829").await;
+    let frontdesk_jwt = eval_staff_login(&app, "frontdesk-demo-1", "4829").await;
+
+    let (_, clin_mcp_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/clinician/mcp-token",
+        Some(&clin_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let clin_mcp_tok = clin_mcp_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let (_, maria_login_v, _) = g17_http(
+        &app,
+        "POST",
+        "/api/v1/auth/patient/login",
+        None,
+        &[],
+        Some(json!({ "patient_id": MARIA_ID, "passcode": "1234" })),
+    )
+    .await;
+    let maria_jwt = maria_login_v["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Mint patient MCP grant (default Part 2 deny)
+    let (_, grant_v, _) = g17_http(
+        &app,
+        "POST",
+        &format!("/api/v1/patient/{}/grants", MARIA_ID),
+        Some(&maria_jwt),
+        &[],
+        Some(json!({
+            "client_name": "gate19-openai-agent",
+            "allow_unstructured_notes": false,
+            "allow_patient_observation_write": true,
+            "allowed_sensitive_categories": [],
+            "allowed_sensitivities": [],
+            "ttl_hours": 1,
+            "non_hipaa_disclosure_ack": true
+        })),
+    )
+    .await;
+    let pat_grant_id = grant_v["grant"]["grant_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let pat_mcp_tok = grant_v["raw_bearer_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Check 2: Clinician Conversation Audio Transcribe -> 422 without consent, 403 FrontDesk/facility, 200 live safety Block + zero-PHI audit
+    let boundary_no_consent = "g19-asr-noconsent";
+    let body_no_consent = build_whisper_multipart_body(
+        boundary_no_consent,
+        wav_stub,
+        "visit.wav",
+        "audio/wav",
+        "whisper-1",
+        Some("en"),
+        None,
+        "json",
+    );
+    let resp_noconsent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/clinician/patients/{}/conversations/transcribe",
+                    MARIA_ID
+                ))
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={}", boundary_no_consent),
+                )
+                .body(Body::from(body_no_consent))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let resp_fd_tr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/clinician/patients/{}/conversations/transcribe",
+                    MARIA_ID
+                ))
+                .header("authorization", format!("Bearer {}", frontdesk_jwt))
+                .header("content-type", "audio/wav")
+                .header("x-recording-consent-ack", "true")
+                .header("x-state-notice-ack", "true")
+                .body(Body::from(wav_stub.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let resp_bad_fac = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/clinician/patients/{}/conversations/transcribe",
+                    MARIA_ID
+                ))
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header("x-facility-id", "fac-west")
+                .header("content-type", "audio/wav")
+                .header("x-recording-consent-ack", "true")
+                .header("x-state-notice-ack", "true")
+                .body(Body::from(wav_stub.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let boundary_ok = "g19-asr-ok";
+    let mut mp_ok = Vec::new();
+    mp_ok.extend_from_slice(
+        format!(
+            "--{}\r\nContent-Disposition: form-data; name=\"consent_acknowledged\"\r\n\r\ntrue\r\n",
+            boundary_ok
+        )
+        .as_bytes(),
+    );
+    mp_ok.extend_from_slice(
+        format!(
+            "--{}\r\nContent-Disposition: form-data; name=\"state_notice_ack\"\r\n\r\ntrue\r\n",
+            boundary_ok
+        )
+        .as_bytes(),
+    );
+    mp_ok.extend_from_slice(
+        format!(
+            "--{}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"visit.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+            boundary_ok
+        )
+        .as_bytes(),
+    );
+    mp_ok.extend_from_slice(wav_stub);
+    mp_ok.extend_from_slice(format!("\r\n--{}--\r\n", boundary_ok).as_bytes());
+    let resp_tr_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/clinician/patients/{}/conversations/transcribe",
+                    MARIA_ID
+                ))
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={}", boundary_ok),
+                )
+                .body(Body::from(mp_ok))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tr_status = resp_tr_ok.status();
+    let tr_bytes = axum::body::to_bytes(resp_tr_ok.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let tr_v: Value = serde_json::from_slice(&tr_bytes).unwrap_or(Value::Null);
+    let tr_has_amox_block = tr_v["analysis"]["medication_alerts"]
+        .as_array()
+        .is_some_and(|arr| {
+            arr.iter().any(|a| {
+                a["medication_name"]
+                    .as_str()
+                    .is_some_and(|n| n.to_lowercase().contains("amoxicillin"))
+                    && a["verdict"] == "block"
+            })
+        });
+    let tr_has_ibu_block = tr_v["analysis"]["medication_alerts"]
+        .as_array()
+        .is_some_and(|arr| {
+            arr.iter().any(|a| {
+                a["medication_name"]
+                    .as_str()
+                    .is_some_and(|n| n.to_lowercase().contains("ibuprofen"))
+                    && a["verdict"] == "block"
+            })
+        });
+    let audit_rows = store.list_audit_events(MARIA_ID).unwrap_or_default();
+    let has_tr_audit = audit_rows
+        .iter()
+        .any(|e| e.action == "CONVERSATION_AUDIO_TRANSCRIBED");
+    c.check(
+        "Check 2: /conversations/transcribe enforces 422 consent gate, 403 FrontDesk/facility ABAC, triggers live Amoxicillin+Ibuprofen Block & writes zero-PHI audit",
+        resp_noconsent.status() == StatusCode::UNPROCESSABLE_ENTITY
+            && resp_fd_tr.status() == StatusCode::FORBIDDEN
+            && resp_bad_fac.status() == StatusCode::FORBIDDEN
+            && tr_status == StatusCode::OK
+            && tr_has_amox_block
+            && tr_has_ibu_block
+            && has_tr_audit,
+        &format!(
+            "noconsent={} fd={} fac={} ok={} amox={} ibu={} audit={}",
+            resp_noconsent.status(),
+            resp_fd_tr.status(),
+            resp_bad_fac.status(),
+            tr_status,
+            tr_has_amox_block,
+            tr_has_ibu_block,
+            has_tr_audit
+        ),
+    );
+
+    // Check 3: Inbound OpenAI-compatible POST /v1/audio/transcriptions (401 unauth, 422 no consent, 200 verbose_json)
+    let oai_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/audio/transcriptions")
+                .body(Body::from(wav_stub.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let oai_noconsent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/audio/transcriptions")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header("content-type", "audio/wav")
+                .body(Body::from(wav_stub.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let oai_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/audio/transcriptions")
+                .header("authorization", format!("Bearer {}", clin_jwt))
+                .header("content-type", "audio/wav")
+                .header("x-recording-consent-ack", "true")
+                .header("x-state-notice-ack", "true")
+                .header("x-patient-id", MARIA_ID)
+                .body(Body::from(wav_stub.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let oai_ok_status = oai_ok.status();
+    let oai_ok_v: Value = serde_json::from_slice(
+        &axum::body::to_bytes(oai_ok.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap_or(Value::Null);
+    c.check(
+        "Check 3: OpenAI-compatible POST /v1/audio/transcriptions (401 unauth, 422 no-consent, 200 structured segments)",
+        oai_unauth.status() == StatusCode::UNAUTHORIZED
+            && oai_noconsent.status() == StatusCode::UNPROCESSABLE_ENTITY
+            && oai_ok_status == StatusCode::OK
+            && oai_ok_v["segments"].as_array().is_some_and(|s| s.len() == 2),
+        &format!(
+            "unauth={} noconsent={} ok={} body={}",
+            oai_unauth.status(),
+            oai_noconsent.status(),
+            oai_ok_status,
+            oai_ok_v
+        ),
+    );
+
+    // Check 4: GET /v1/models & POST /v1/chat/completions (JSON + SSE stream:true, zero proposals created)
+    let prop_before = store
+        .list_proposals_for_patient(MARIA_ID)
+        .unwrap_or_default()
+        .len();
+    let (s_mod_unauth, _, _) = g17_http(&app, "GET", "/v1/models", None, &[], None).await;
+    let (s_mod_ok, mod_v, _) =
+        g17_http(&app, "GET", "/v1/models", Some(&clin_mcp_tok), &[], None).await;
+    let (s_chat_fd, _, _) = g17_http(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(&frontdesk_jwt),
+        &[("X-Patient-Id", MARIA_ID)],
+        Some(json!({
+            "model": "nextehr-clinician-copilot",
+            "messages": [{"role": "user", "content": "Show renal labs"}]
+        })),
+    )
+    .await;
+    let (s_chat_ok, chat_v, _) = g17_http(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(&clin_mcp_tok),
+        &[("X-Patient-Id", MARIA_ID)],
+        Some(json!({
+            "model": "nextehr-clinician-copilot",
+            "messages": [{"role": "user", "content": "Order Amoxicillin and show renal labs"}]
+        })),
+    )
+    .await;
+    let chat_sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", format!("Bearer {}", clin_mcp_tok))
+                .header("x-patient-id", MARIA_ID)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "nextehr-clinician-copilot",
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "Show renal creatinine"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sse_status = chat_sse.status();
+    let sse_text = String::from_utf8_lossy(
+        &axum::body::to_bytes(chat_sse.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    let prop_after = store
+        .list_proposals_for_patient(MARIA_ID)
+        .unwrap_or_default()
+        .len();
+    c.check(
+        "Check 4: GET /v1/models & POST /v1/chat/completions (JSON + SSE stream:true) grounded & strictly zero auto-commit",
+        s_mod_unauth == StatusCode::UNAUTHORIZED
+            && s_mod_ok == StatusCode::OK
+            && mod_v["data"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|m| m["id"] == "nextehr-clinician-copilot"))
+            && s_chat_fd == StatusCode::FORBIDDEN
+            && s_chat_ok == StatusCode::OK
+            && chat_v["choices"][0]["message"]["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("[cite:"))
+            && chat_v["nextehr_metadata"]["auto_commit"] == false
+            && prop_before == prop_after
+            && sse_status == StatusCode::OK
+            && sse_text.contains("chat.completion.chunk")
+            && sse_text.contains("data: [DONE]"),
+        &format!(
+            "mod_unauth={} mod={} fd={} ok={} sse={} props={}/{}",
+            s_mod_unauth, s_mod_ok, s_chat_fd, s_chat_ok, sse_status, prop_before, prop_after
+        ),
+    );
+
+    // Check 5: Patient MCP token on POST /v1/chat/completions enforces 42 CFR Part 2 firewall, red-flag detection & 1-click revocation
+    let (s_pat_chat, pat_chat_v, _) = g17_http(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(&pat_mcp_tok),
+        &[],
+        Some(json!({
+            "model": "nextehr-patient-companion",
+            "messages": [{"role": "user", "content": "Review all my medications; also I have crushing chest pain"}]
+        })),
+    )
+    .await;
+    let pat_content = pat_chat_v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    let pat_part2_clean = !pat_content.contains("buprenorphine")
+        && pat_chat_v["nextehr_metadata"]["completeness"] == "partial_record_withheld"
+        && pat_chat_v["nextehr_metadata"]["red_flag"]["triggered"] == true;
+    let (s_rev, _, _) = g17_http(
+        &app,
+        "POST",
+        &format!(
+            "/api/v1/patient/{}/grants/{}/revoke",
+            MARIA_ID, pat_grant_id
+        ),
+        Some(&maria_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_pat_after_rev, _, _) = g17_http(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(&pat_mcp_tok),
+        &[],
+        Some(json!({
+            "model": "nextehr-patient-companion",
+            "messages": [{"role": "user", "content": "Show my labs"}]
+        })),
+    )
+    .await;
+    c.check(
+        "Check 5: Patient MCP token on /v1/chat/completions enforces 42 CFR Part 2 firewall, red-flag escalation & 1-click revocation (401)",
+        s_pat_chat == StatusCode::OK
+            && pat_part2_clean
+            && s_rev == StatusCode::OK
+            && s_pat_after_rev == StatusCode::UNAUTHORIZED,
+        &format!(
+            "pat_chat={} part2_clean={} rev={} after_rev={}",
+            s_pat_chat, pat_part2_clean, s_rev, s_pat_after_rev
+        ),
+    );
+
+    // Check 6: Role-filtered GET /api/v1/agents/openai-tools + Outbound keyless OpenAiCompatibleProvider (fenced JSON + BAA guard)
+    let (s_tools_phys, tools_phys_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/agents/openai-tools",
+        Some(&clin_mcp_tok),
+        &[],
+        None,
+    )
+    .await;
+    let (s_tools_nurse, tools_nurse_v, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/agents/openai-tools",
+        Some(&nurse_jwt),
+        &[],
+        None,
+    )
+    .await;
+    let (s_tools_fd, _, _) = g17_http(
+        &app,
+        "GET",
+        "/api/v1/agents/openai-tools",
+        Some(&frontdesk_jwt),
+        &[],
+        None,
+    )
+    .await;
+
+    let chart_maria = {
+        let raw = store.fetch_patient_envelopes(MARIA_ID).await.unwrap();
+        let snap = authorize_snapshot(
+            MARIA_ID,
+            ActorRole::Clinician {
+                clinician_id: "dr-1".into(),
+                display_name: "Dr. Test".into(),
+            },
+            &PolicyMode::FullClinician,
+            raw,
+            lex,
+            now,
+        )
+        .unwrap();
+        compile_chart(&snap, lex, now)
+    };
+    let local_oai_llm = OpenAiCompatibleProvider {
+        api_key: String::new(),
+        base_url: mock_base,
+        model: "llama3.1".to_string(),
+        baa_eligible: false,
+        client: reqwest::Client::new(),
+    };
+    let llm_plan = local_oai_llm
+        .plan_clinician_response("Check creatinine", &chart_maria, DataClass::SyntheticOnly)
+        .await;
+    let llm_phi_refused = enforce_data_class_guard(&local_oai_llm, DataClass::LivePhi).is_err();
+
+    c.check(
+        "Check 6: Role-filtered /api/v1/agents/openai-tools (Physician:4, NurseMa:2, FrontDesk:403) + keyless OpenAiCompatibleProvider",
+        s_tools_phys == StatusCode::OK
+            && tools_phys_v["tools"].as_array().is_some_and(|a| a.len() == 4)
+            && tools_phys_v["openai_responses_mcp"]["type"] == "mcp"
+            && s_tools_nurse == StatusCode::OK
+            && tools_nurse_v["tools"].as_array().is_some_and(|a| a.len() == 2)
+            && s_tools_fd == StatusCode::FORBIDDEN
+            && llm_plan.as_ref().is_ok_and(|p| p.raw_narrative.contains("1.92"))
+            && llm_phi_refused,
+        &format!(
+            "phys={} nurse={} fd={} plan={:?} phi_refused={}",
+            s_tools_phys, s_tools_nurse, s_tools_fd, llm_plan, llm_phi_refused
+        ),
+    );
+
+    c
 }

@@ -412,8 +412,20 @@ impl LlmProvider for DeterministicMockProvider {
     }
 }
 
+pub fn strip_markdown_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```json") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    }
+}
+
 /// Optional real LLM provider talking to any OpenAI-compatible Chat Completions endpoint
-/// with strict `DataClass::LivePhi` BAA enforcement.
+/// with strict `DataClass::LivePhi` BAA enforcement. Supports both keyed APIs (OpenAI,
+/// Together, Groq, Azure) and keyless local endpoints (Ollama, vLLM, LM Studio).
 pub struct OpenAiCompatibleProvider {
     pub api_key: String,
     pub base_url: String,
@@ -445,7 +457,19 @@ impl LlmProvider for OpenAiCompatibleProvider {
             prompt,
             serde_json::to_string(chart).unwrap_or_default()
         );
-        let body = json!({
+        let endpoint = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let effective_client = if endpoint.starts_with("http://127.0.0.1")
+            || endpoint.starts_with("http://localhost")
+            || endpoint.starts_with("http://[::1]")
+        {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| self.client.clone())
+        } else {
+            self.client.clone()
+        };
+        let mut body = json!({
             "model": self.model,
             "response_format": { "type": "json_object" },
             "messages": [
@@ -453,19 +477,24 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 { "role": "user", "content": user_msg }
             ]
         });
-        let resp = self
-            .client
-            .post(format!(
-                "{}/chat/completions",
-                self.base_url.trim_end_matches('/')
-            ))
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| {
+        let send_chat = |payload: &serde_json::Value| {
+            let mut req = effective_client.post(&endpoint).json(payload);
+            if !self.api_key.trim().is_empty() {
+                req = req.bearer_auth(self.api_key.trim());
+            }
+            req.send()
+        };
+        let mut resp = send_chat(&body).await.map_err(|_| {
+            LlmError::Transport("Upstream openai-compatible request failed".to_string())
+        })?;
+        if resp.status().as_u16() == 400 {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("response_format");
+            }
+            resp = send_chat(&body).await.map_err(|_| {
                 LlmError::Transport("Upstream openai-compatible request failed".to_string())
             })?;
+        }
         if !resp.status().is_success() {
             return Err(LlmError::Transport(format!(
                 "Upstream openai-compatible HTTP {}",
@@ -475,10 +504,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let val: serde_json::Value = resp.json().await.map_err(|_| {
             LlmError::Transport("Upstream openai-compatible invalid JSON".to_string())
         })?;
-        let content = val
+        let raw_content = val
             .pointer("/choices/0/message/content")
             .and_then(|c| c.as_str())
             .unwrap_or("{}");
+        let content = strip_markdown_json_fence(raw_content);
         let mut parsed: ClinicianLlmPlan =
             serde_json::from_str(content).unwrap_or(ClinicianLlmPlan {
                 raw_narrative: content.to_string(),
@@ -508,19 +538,25 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 { "role": "user", "content": format!("Question: {}\nChart: {}", question, serde_json::to_string(chart).unwrap_or_default()) }
             ]
         });
-        let resp = self
-            .client
-            .post(format!(
-                "{}/chat/completions",
-                self.base_url.trim_end_matches('/')
-            ))
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| {
-                LlmError::Transport("Upstream openai-compatible request failed".to_string())
-            })?;
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let effective_client = if url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]")
+        {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| self.client.clone())
+        } else {
+            self.client.clone()
+        };
+        let mut req = effective_client.post(url).json(&body);
+        if !self.api_key.trim().is_empty() {
+            req = req.bearer_auth(self.api_key.trim());
+        }
+        let resp = req.send().await.map_err(|_| {
+            LlmError::Transport("Upstream openai-compatible request failed".to_string())
+        })?;
         if !resp.status().is_success() {
             return Err(LlmError::Transport(format!(
                 "Upstream openai-compatible HTTP {}",

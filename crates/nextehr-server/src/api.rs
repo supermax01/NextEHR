@@ -1,5 +1,6 @@
 use crate::ambient::{
-    AmbientExtraction, analyze_encounter_conversation, extract_ambient_encounter,
+    AmbientExtraction, AsrProvider, AsrStatusInfo, DeterministicTranscriptAsr,
+    analyze_encounter_conversation, extract_ambient_encounter,
 };
 use crate::auth::{
     AuthorizePkceRequest, CLINICIAN_MCP_TOKEN_TTL_HOURS, ExchangePkceTokenRequest, PatientClaims,
@@ -15,6 +16,11 @@ use crate::mcp::{
     ClinicianMcpServer, ClinicianMcpState, PatientMcpServer, PatientMcpState,
     clinician_mcp_pdp_middleware, mcp_pdp_middleware,
 };
+use crate::openai_compat::{
+    get_openai_agent_tools_handler, list_openai_models_handler,
+    openai_audio_transcriptions_handler, openai_chat_completions_handler,
+    transcribe_clinician_conversation_handler,
+};
 use crate::pilot::{self, SubmitPilotFeedbackReq};
 use crate::rails::{
     ErxRail, HiePullRail, LabOrderRail, RailError, SandboxErxRail, SandboxHiePullRail,
@@ -28,7 +34,7 @@ use crate::store::{
     SmartLaunchStateRecord, SqliteFhirStore,
 };
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State, rejection::JsonRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -98,6 +104,7 @@ pub struct AppState {
     pub store: SqliteFhirStore,
     pub lexicon: Arc<ClinicalLexicon>,
     pub llm: Arc<dyn LlmProvider>,
+    pub asr: Arc<dyn AsrProvider>,
     pub data_class: DataClass,
     pub jwt_secret: Vec<u8>,
     pub public_base_url: String,
@@ -122,6 +129,7 @@ impl AppState {
             store,
             lexicon,
             llm,
+            asr: Arc::new(DeterministicTranscriptAsr),
             data_class,
             jwt_secret: b"nextehr-dev-jwt-secret-rotate-in-prod".to_vec(),
             public_base_url: "http://127.0.0.1:8080".to_string(),
@@ -183,6 +191,8 @@ pub enum RouteAccess {
     ChartReaderOrOwnerOrShare,
     /// Staff with [`Permission::ViewClinicalChart`], OR active Share Session (no Patient JWT).
     ChartReaderOrShare,
+    /// OpenAI-compatible caller resolver: Clinician MCP JWT, Staff JWT (`ViewClinicalChart`), or Patient MCP ConsentGrant.
+    OpenAiCompatAuth,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -603,6 +613,37 @@ fn build_typed_api_routes() -> (Router<AppState>, Vec<RegisteredRouteSpec>) {
         post(publish_clinician_conversation_pvs_handler),
     );
     b.route_with_perm(
+        Method::POST,
+        "/api/v1/clinician/patients/{id}/conversations/transcribe",
+        RouteAccess::StaffPerm(Permission::ViewClinicalChart),
+        post(transcribe_clinician_conversation_handler)
+            .layer(DefaultBodyLimit::max(26 * 1024 * 1024)),
+    );
+    b.route_with_perm(
+        Method::GET,
+        "/v1/models",
+        RouteAccess::OpenAiCompatAuth,
+        get(list_openai_models_handler),
+    );
+    b.route_with_perm(
+        Method::POST,
+        "/v1/chat/completions",
+        RouteAccess::OpenAiCompatAuth,
+        post(openai_chat_completions_handler),
+    );
+    b.route_with_perm(
+        Method::POST,
+        "/v1/audio/transcriptions",
+        RouteAccess::StaffPerm(Permission::ViewClinicalChart),
+        post(openai_audio_transcriptions_handler).layer(DefaultBodyLimit::max(26 * 1024 * 1024)),
+    );
+    b.route_with_perm(
+        Method::GET,
+        "/api/v1/agents/openai-tools",
+        RouteAccess::OpenAiCompatAuth,
+        get(get_openai_agent_tools_handler),
+    );
+    b.route_with_perm(
         Method::GET,
         "/api/v1/clinician/proposals/{patient_id}",
         RouteAccess::StaffPerm(Permission::ViewClinicalChart),
@@ -1019,6 +1060,11 @@ pub fn build_router(state: AppState) -> Router {
             HeaderName::from_static("if-match"),
             HeaderName::from_static("idempotency-key"),
             HeaderName::from_static("x-step-up-token"),
+            HeaderName::from_static("x-patient-id"),
+            HeaderName::from_static("x-recording-consent-ack"),
+            HeaderName::from_static("x-state-notice-ack"),
+            HeaderName::from_static("x-speaker-role"),
+            HeaderName::from_static("x-consent-mode"),
         ]);
 
     let (api, _specs) = build_typed_api_routes();
@@ -1058,7 +1104,8 @@ async fn security_headers_middleware(
     if (path.starts_with("/api/v1/")
         || path.starts_with("/oauth/")
         || path.starts_with("/auth/")
-        || path.starts_with("/mcp/"))
+        || path.starts_with("/mcp/")
+        || path.starts_with("/v1/"))
         && !hdrs.contains_key(axum::http::header::CACHE_CONTROL)
     {
         hdrs.insert(
@@ -1069,7 +1116,7 @@ async fn security_headers_middleware(
     resp
 }
 
-struct BoxedApiError(Box<Response>);
+pub(crate) struct BoxedApiError(Box<Response>);
 
 impl IntoResponse for BoxedApiError {
     fn into_response(self) -> Response {
@@ -1077,17 +1124,17 @@ impl IntoResponse for BoxedApiError {
     }
 }
 
-type ApiResult<T> = Result<T, BoxedApiError>;
+pub(crate) type ApiResult<T> = Result<T, BoxedApiError>;
 
-fn err_text(status: StatusCode, msg: impl Into<String>) -> BoxedApiError {
+pub(crate) fn err_text(status: StatusCode, msg: impl Into<String>) -> BoxedApiError {
     BoxedApiError(Box::new((status, msg.into()).into_response()))
 }
 
-fn err_json(status: StatusCode, body: Value) -> BoxedApiError {
+pub(crate) fn err_json(status: StatusCode, body: Value) -> BoxedApiError {
     BoxedApiError(Box::new((status, Json(body)).into_response()))
 }
 
-fn err_rbac(body: RbacDeniedBody) -> BoxedApiError {
+pub(crate) fn err_rbac(body: RbacDeniedBody) -> BoxedApiError {
     BoxedApiError(Box::new(
         (StatusCode::FORBIDDEN, Json(body)).into_response(),
     ))
@@ -1098,7 +1145,7 @@ pub fn map_store_error_response(err: StoreError) -> Response {
     map_store_error(err).into_response()
 }
 
-fn map_store_error(err: StoreError) -> BoxedApiError {
+pub(crate) fn map_store_error(err: StoreError) -> BoxedApiError {
     match err {
         StoreError::InvalidInput(msg) => err_json(
             StatusCode::BAD_REQUEST,
@@ -1224,13 +1271,16 @@ fn require_idempotency_key(headers: &HeaderMap) -> ApiResult<String> {
 }
 
 #[derive(Debug, Clone)]
-struct VerifiedStaffContext {
-    claims: StaffClaims,
-    role: StaffRole,
-    active_facility_id: String,
+pub(crate) struct VerifiedStaffContext {
+    pub claims: StaffClaims,
+    pub role: StaffRole,
+    pub active_facility_id: String,
 }
 
-fn authenticate_staff(state: &AppState, headers: &HeaderMap) -> ApiResult<VerifiedStaffContext> {
+pub(crate) fn authenticate_staff(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> ApiResult<VerifiedStaffContext> {
     let bearer = extract_bearer(headers).ok_or_else(|| {
         err_text(
             StatusCode::UNAUTHORIZED,
@@ -1295,7 +1345,7 @@ fn authenticate_staff(state: &AppState, headers: &HeaderMap) -> ApiResult<Verifi
     })
 }
 
-fn require_staff(
+pub(crate) fn require_staff(
     state: &AppState,
     headers: &HeaderMap,
     perm: Permission,
@@ -1400,6 +1450,8 @@ struct HealthResponse {
     version: &'static str,
     db_engine: &'static str,
     llm_provider: &'static str,
+    asr_provider: &'static str,
+    asr_live_audio_configured: bool,
     data_class: DataClass,
     remote_fhir_configured: bool,
 }
@@ -1410,6 +1462,8 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
         version: env!("CARGO_PKG_VERSION"),
         db_engine: state.store.db_engine_name(),
         llm_provider: state.llm.name(),
+        asr_provider: state.asr.name(),
+        asr_live_audio_configured: state.asr.is_live_audio_configured(),
         data_class: state.data_class,
         remote_fhir_configured: state.remote_fhir.is_some(),
     })
@@ -1497,6 +1551,7 @@ async fn security_posture_handler(
         "data_class": state.data_class,
         "active_kek_id": state.store.active_kek_id(),
         "terminology_manifest": state.lexicon.manifest(),
+        "asr_status": state.asr.status_info(),
         "audit_chain_valid": chain_valid,
         "audit_chain_length": chain_len,
     })))
@@ -1975,7 +2030,7 @@ enum VerifiedCaller {
     Patient(PatientClaims),
 }
 
-fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -8862,7 +8917,7 @@ async fn admin_shred_patient_vault_handler(
 // Patient-Clinician Conversation Studio (`v004_conversation_studio`)
 // ============================================================================
 
-fn ensure_staff_patient_facility_access(
+pub(crate) fn ensure_staff_patient_facility_access(
     state: &AppState,
     staff: &VerifiedStaffContext,
     patient_id: &str,
@@ -9279,6 +9334,7 @@ pub struct ClinicianConversationContextResponse {
     pub patient_name: String,
     pub facility_id: String,
     pub safety_readset_sha256: String,
+    pub asr_status: AsrStatusInfo,
     pub agenda: PatientVisitAgenda,
     pub conversations: Vec<EncounterConversationRecord>,
     pub published_summaries: Vec<PatientVisitSummary>,
@@ -9326,6 +9382,7 @@ async fn get_clinician_conversation_context_handler(
         patient_name: chart.safety_banner.patient_name,
         facility_id: staff.active_facility_id,
         safety_readset_sha256: chart.safety_readset_sha256,
+        asr_status: state.asr.status_info(),
         agenda,
         conversations,
         published_summaries,
@@ -9984,6 +10041,29 @@ mod tests {
                 "/api/v1/clinician/patients/{id}/conversations/{conv_id}/publish-pvs"
             ),
             RouteAccess::StaffAnyPerm(&[Permission::SignEncounterNote, Permission::PrescribeMeds])
+        );
+        assert_eq!(
+            find_access(
+                Method::POST,
+                "/api/v1/clinician/patients/{id}/conversations/transcribe"
+            ),
+            RouteAccess::StaffPerm(Permission::ViewClinicalChart)
+        );
+        assert_eq!(
+            find_access(Method::GET, "/v1/models"),
+            RouteAccess::OpenAiCompatAuth
+        );
+        assert_eq!(
+            find_access(Method::POST, "/v1/chat/completions"),
+            RouteAccess::OpenAiCompatAuth
+        );
+        assert_eq!(
+            find_access(Method::POST, "/v1/audio/transcriptions"),
+            RouteAccess::StaffPerm(Permission::ViewClinicalChart)
+        );
+        assert_eq!(
+            find_access(Method::GET, "/api/v1/agents/openai-tools"),
+            RouteAccess::OpenAiCompatAuth
         );
 
         let src = include_str!("api.rs");

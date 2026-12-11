@@ -10,8 +10,8 @@ deterministic prescription safety, and a patient-owned Health Vault.
 [![CI](https://github.com/supermax01/NextEHR/actions/workflows/ci.yml/badge.svg)](https://github.com/supermax01/NextEHR/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/supermax01/NextEHR?color=0f766e)](https://github.com/supermax01/NextEHR/releases/latest)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-000000?logo=rust)](Cargo.toml)
-[![Eval Gates](https://img.shields.io/badge/eval%20suite-18%2F18%20gates%20(143%2F143%20checks)-16a34a)](#verification--deep-reference)
-[![Unit Tests](https://img.shields.io/badge/unit%20tests-86%2F86%20passing-0f766e)](#verification--deep-reference)
+[![Eval Gates](https://img.shields.io/badge/eval%20suite-19%2F19%20gates%20(149%2F149%20checks)-16a34a)](#verification--deep-reference)
+[![Unit Tests](https://img.shields.io/badge/unit%20tests-87%2F87%20passing-0f766e)](#verification--deep-reference)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 [Why NextEHR](#why-nextehr) · [Inside NextEHR](#inside-nextehr) · [Quickstart](#quickstart) · [Architecture & Safety](#architecture--clinical-safety) · [MCP & Interop](#ai-agents-mcp--standards-interop) · [Verification](#verification--deep-reference) · [Roadmap](#roadmap) · [Product Website](website/index.html)
@@ -59,7 +59,7 @@ Five workspaces, shown at 2× Retina (`2880×1800`).
   - The agenda appears in `/clinician` with live, utterance-linked `unaddressed` / `addressed` / `deferred` coverage tracking.
 - **During the visit**
   - Fail-closed recording consent gate: `422` without `VerbalConfirmed`, `WrittenSigned`, or `TranscriptOnlyNoAudio` plus a state-notice attestation.
-  - Browser speech capture and deterministic clinical scripts.
+  - **Live voice & OpenAI-compatible ASR:** browser Web Speech dictation (`Dictate`), `MediaRecorder` live mic recording (`Record Audio`) + audio file upload (`Upload Audio`) via `POST /api/v1/clinician/patients/{id}/conversations/transcribe`, backed by any OpenAI Whisper-compatible `/v1/audio/transcriptions` endpoint (`OpenAI`, local `Faster-Whisper` / `whisper.cpp` / `Speaches`, or keyless local transcript fallback), plus deterministic clinical encounter scripts.
   - Live `nextehr-safety` interception, e.g. blocking `Amoxicillin` on Penicillin anaphylaxis and `Ibuprofen` on `Warfarin` + `eGFR 28` Stage 4 CKD.
   - **ISMP LASA Tall-Man** alerts (`hydrALAZINE` vs `hydrOXYzine`), abrupt discontinuation/withdrawal guards (`Warfarin`), and urgent emergency banners for spoken red flags.
   - Automatic **`42 CFR Part 2`** utterance shielding (`redact_from_general_share`).
@@ -188,15 +188,16 @@ flowchart TB
         ConsentUI["OAuth Consent UI (/oauth/consent)"]
         ClinicianUI["Clinician Workspace (/clinician)"]
         PilotUI["Pilot Console (/pilot)"]
-        Agents["External AI Agents (Streamable HTTP MCP)"]
+        Agents["External AI Agents (MCP & OpenAI /v1)"]
     end
 
     subgraph Gateway["2 · Axum Gateway and Live PDP (nextehr-server)"]
         Headers["PHI Security Headers"]
         PDP["Auth and Consent PDP"]
         SSRF["Anti-SSRF Guard"]
-        Routes["REST and Standards Routes"]
+        Routes["REST, OpenAI /v1 & Standards Routes"]
         MCP["rmcp: /mcp/patient and read-only /mcp/clinician"]
+        ASR["Live Voice & OpenAI Whisper ASR"]
     end
 
     subgraph Kernel["3 · Deterministic Rust Kernel (nextehr-core + nextehr-safety)"]
@@ -324,6 +325,36 @@ Inspect either endpoint interactively:
 npx @modelcontextprotocol/inspector http://127.0.0.1:8080/mcp/patient
 ```
 
+### OpenAI-Compatible `/v1`, Live ASR & Bring Your Own Agents
+
+NextEHR exposes OpenAI-compatible `/v1` APIs over the **same** deterministic consent firewall, `42 CFR Part 2` default-deny boundary, facility ABAC, and zero-auto-commit human sign-off rules — so you can bring **Claude Desktop, Cursor, OpenAI Agents SDK, ChatGPT MCP (`type: "mcp"`), or any OpenAI SDK client** (Python/JS) without weakening safety:
+
+| Surface / Endpoint | Caller & Policy Boundary | Capabilities |
+|---|---|---|
+| `GET /v1/models` | Staff JWT (`ViewClinicalChart`), Clinician MCP JWT, or Patient MCP Grant | Lists role/consent-scoped models (`nextehr-clinician-copilot`, `nextehr-whisper-asr`, or `nextehr-patient-companion`) |
+| `POST /v1/chat/completions` | Same caller PDP (`FrontDesk` -> `403`, unauth -> `401`, revoked Patient grant -> `401`) | Read-only grounded JSON & SSE (`stream: true`) completions with `[cite:...]` verification and `safety_readset_sha256`; `auto_commit: false` |
+| `POST /v1/audio/transcriptions` | Staff JWT (`ViewClinicalChart`) + **422 Recording Consent Gate** + facility ABAC | Transcribes multipart or raw encounter audio (`json`, `verbose_json`, `text`) through configured `AsrProvider` + zero-PHI audit |
+| `GET /api/v1/agents/openai-tools` | Staff/Clinician MCP JWT or Patient MCP Grant | Role/consent-filtered OpenAI Function-Calling tool schemas (1:1 parity with MCP tools) + copy-ready OpenAI Responses `type: "mcp"` & `/v1` SDK configs |
+
+The Clinician Cockpit and Patient Vault **AI & MCP control** tabs generate one-click configs across **MCP (Claude / Cursor)**, **OpenAI Responses / Agents SDK**, and **OpenAI SDK (`/v1`)**:
+
+```python
+from openai import OpenAI
+
+# Read-only grounded clinician copilot + Whisper audio transcription
+client = OpenAI(
+    base_url="http://127.0.0.1:8080/v1",
+    api_key="<YOUR_CLINICIAN_MCP_OR_STAFF_JWT>",
+    default_headers={"X-Facility-Id": "fac-main", "X-Patient-Id": "patient-maria-garcia"},
+)
+resp = client.chat.completions.create(
+    model="nextehr-clinician-copilot",
+    messages=[{"role": "user", "content": "Review renal labs and active medications"}],
+)
+```
+
+Outbound LLM & ASR adapters also accept any OpenAI-compatible server — including keyless local servers (`Ollama`, `vLLM`, `Faster-Whisper`, `whisper.cpp`) via `NEXTEHR_LLM_BASE_URL` / `NEXTEHR_ASR_BASE_URL` or standard `OPENAI_BASE_URL` — while refusing `NEXTEHR_DATA_CLASS=live_phi` unless explicitly marked BAA-eligible (`NEXTEHR_LLM_BAA_ELIGIBLE=true` / `NEXTEHR_ASR_BAA_ELIGIBLE=true`).
+
 ### Healthcare standards
 
 | Standard | What NextEHR implements |
@@ -350,8 +381,8 @@ NEXTEHR_SMART_ALLOWED_ISSUERS=https://launch.smarthealthit.org/v/r4/fhir cargo r
 
 Every claim above is backed by a test you can run.
 
-- **86/86 workspace unit tests**: `51` in `nextehr-core`, `6` in `nextehr-safety`, `29` in `nextehr-server`.
-- **18/18 evaluation gates (`143/143` automated checks)** across embedded SQLite and PostgreSQL 16.
+- **87/87 workspace unit tests**: `51` in `nextehr-core`, `6` in `nextehr-safety`, `30` in `nextehr-server`.
+- **19/19 evaluation gates (`132/132` SQLite checks, or `149/149` checks with PostgreSQL 16 parity)** across embedded SQLite and PostgreSQL 16.
 
 ```bash
 cargo fmt --all -- --check
@@ -362,11 +393,11 @@ NEXTEHR_REQUIRE_POSTGRES=1 \
   cargo run --locked -p nextehr-eval
 cd frontend && npm run build
 NEXTEHR_DB_PATH=:memory: cargo run --locked -p nextehr-server -- --verify-audit
-nextehr-server --healthcheck
+cargo run --locked -p nextehr-server -- --healthcheck   # or `nextehr-server --healthcheck` inside Docker
 ```
 
 <details>
-<summary><strong>18-Gate Evaluation Suite (143/143 Checks)</strong></summary>
+<summary><strong>19-Gate Evaluation Suite (149/149 Checks on SQLite + PostgreSQL 16)</strong></summary>
 
 <br>
 
@@ -392,11 +423,12 @@ Gate definitions and assertions live in [`crates/nextehr-eval/src/main.rs`](crat
 | **Gate 16** | Modern EHR & HTI-1 Suite (`8/8`) | Fail-closed authz/Share/malformed-JSON guards across all 13 modern EHR endpoints; AES-256-GCM `enc:v1:` In Basket + red-flag `Stat` patient messaging + critical-lab sign-off + `stage_refill` two-phase `Block`; DAPT `422` discontinuation guard + atomic Maria Metformin `v2` stop clearing Block/gap + TOCTOU `409` invalidation; 5 governed SmartSets + `ServiceRequest` CPOE + 7-day duplicate `409` + HIV/Psychiatry order default-deny firewall; `CHA₂DS₂-VASc`/`VA`, `HAS-BLED`, `KDIGO G4` discordance, `CG vs CKD-EPI` & `4-Pillar HFrEF` poisoning immunity + `Immunization` senior gap closure; 2021+ AMA E/M MDM (`99215`/`99214`/`99213`), Part 2 TPO-gated `F11.20` & Prior Auth packets; audience-bound I-PASS/AVS zero-leak Share redaction; ONC HTI-1 `45 CFR 170.315(b)(11)` DSI cards & In Basket crypto-shredding completeness (`0` residual rows) |
 | **Gate 17** | Standard EHR, `4 × 14` RBAC & PG16 Parity (`18/18` — `9` SQLite + `9` PG16) | Dual-pass SQLite + isolated PostgreSQL 16 schema verification: `v001`–`v004` SHA-256 migrations, pinned Maria/David/Worklist invariants & `0` sensitive index rows; exhaustive `4 × 14` RBAC matrix, `X-Facility-Id` `403 facility_not_permitted`, `FrontDesk` reason masking & `/mcp/clinician` audience/tool filtering; 20-way concurrent slot-booking race (`1 × 201` + `19 × 409` zero-PHI), `Idempotency-Key` replay & idempotent `start-visit`; registration, USCDI `PATCH` (`412`), coverage, smoking (`72166-2`), GINA `BRCA` FMH & full-DB `0`-plaintext scan; latest-value cohort search, `422` sensitive-code zero-count guard, `COHORT_RESULT_DISCLOSED` audit & `"<11"` withheld bucket; server-escalate-only UCUM results → `Stat` In Basket & HKDF-HMAC `chart_amendments` + `UPDATE`/`DELETE`/`TRUNCATE` triggers; superbills, `409` Part 2 guard (`F11.20`/`H0020`), `F17.210` tobacco exemption, `422` delimiter guard & 105-char `ISA` X12 837P (`Loop 2000C`); dual-control Admin step-up shred, anti-resurrection (`401`/`410`) & schema shred meta-test; secretless `rotate-kek`, boot canary fast-fail on missing KEK, reopen durability & 50-way concurrent PG16 audit chain smoke |
 | **Gate 18** | Patient-Clinician Conversation Studio & PG16 Parity (`16/16` — `8` SQLite + `8` PG16) | Dual-pass SQLite + isolated PostgreSQL 16 schema verification: `v001`–`v004` (`v004_conversation_studio`) SHA-256 migrations & schema shred table coverage; AES-256-GCM encrypted `GET/POST /api/v1/patient/{id}/visit-agenda` persistence (`0` plaintext columns) & cross-patient `403` isolation; `GET .../conversation/context` agenda, 64-hex `safety_readset_sha256` & simulated encounter scripts; live `POST .../conversations/analyze` catching `Amoxicillin` + `Ibuprofen` `Block`, `hydrALAZINE`/`hydrOXYzine` ISMP LASA Tall-Man warning, `Warfarin` discontinuation `WithdrawalRisk`, `42 CFR Part 2` `Buprenorphine` auto-redaction, `0`-unsupported-claim Linked-Evidence SOAP, reading-grade PVS & acute chest-pain spoken Red-Flag banner; `POST .../conversations` `422` recording-consent gate, encrypted session persistence & zero-PHI HMAC audit chain; `POST .../publish-pvs` `422` → `200` Teach-Back gate & `GET /api/v1/patient/{id}/visit-summaries` scrubbed PVS with `Avoid` rows & `0` Part 2 leakage; `FrontDesk` RBAC `403` across all 4 clinician conversation routes & cross-facility ABAC (`fac-north`/`fac-west` → `403`); patient vault crypto-shredding purging `patient_visit_agendas` & `encounter_conversations` (`0` residual rows, `410 Gone` anti-resurrection) |
+| **Gate 19** | Live Voice ASR & Bidirectional OpenAI `/v1` Compatibility (`6/6`) | `OpenAiWhisperAsr` real RFC 7578 multipart upload (keyless local + `verbose_json` segments), `LivePhi` non-BAA refusal (`BaaRequiredForLivePhi`) & SSRF private-IP block; `POST /api/v1/clinician/patients/{id}/conversations/transcribe` `422` recording-consent gate, `403` `FrontDesk`/facility ABAC, spoken `Amoxicillin` + `Ibuprofen` `Block` alerts & zero-PHI `CONVERSATION_AUDIO_TRANSCRIBED` audit row; OpenAI `POST /v1/audio/transcriptions` (`401`/`422`/`200`); `GET /v1/models` & `POST /v1/chat/completions` (JSON + SSE `stream: true`, grounded `[cite:...]` narrative, `0` proposals); Patient MCP token on `/v1/chat/completions` enforcing `42 CFR Part 2` withhold, red-flag escalation & 1-click revocation (`401`); role-filtered `GET /api/v1/agents/openai-tools` (`Physician:4`, `NurseMa:2`, `FrontDesk:403`) + OpenAI Responses `type: "mcp"` & keyless `OpenAiCompatibleProvider` |
 
 </details>
 
 <details>
-<summary><strong>Environment Variables Reference (24 Server + 1 Frontend Variables)</strong></summary>
+<summary><strong>Environment Variables Reference (35 Server + 1 Frontend Variables)</strong></summary>
 
 <br>
 
@@ -418,13 +450,24 @@ Gate definitions and assertions live in [`crates/nextehr-eval/src/main.rs`](crat
 | `NEXTEHR_AUDIT_HMAC_KEY` | dev fallback (`synthetic_only`) | HMAC-SHA256 key (`>= 32` bytes required in `live_phi`) for zero-PHI audit and amendment hash chaining. |
 | `NEXTEHR_TEST_POSTGRES_URL` | unset | PostgreSQL 16 URL used by `nextehr-eval` Gates 17–18 Pass 2 and `pg_store` live parity tests (uses isolated `nextehr_g17_<rand>` / `nextehr_g18_<rand>` schemas). |
 | `NEXTEHR_REQUIRE_POSTGRES` | `0` | Set to `1` in CI to fail closed if `NEXTEHR_TEST_POSTGRES_URL` is unset or unreachable. |
-| `NEXTEHR_LLM_PROVIDER` | deterministic mock | Optional `openai`, `anthropic`, or `gemini` when `NEXTEHR_LLM_API_KEY` is set. |
-| `NEXTEHR_LLM_API_KEY` | unset | API key for the selected LLM provider. |
-| `NEXTEHR_LLM_BASE_URL` | provider default | Optional custom base URL for the selected LLM provider. |
-| `NEXTEHR_LLM_MODEL` | provider default | Optional model identifier override for the selected LLM provider. |
+| `NEXTEHR_LLM_PROVIDER` | deterministic mock | Optional `openai`, `anthropic`, or `gemini` when a key or custom base URL (`NEXTEHR_LLM_BASE_URL` / `OPENAI_BASE_URL`) is set. |
+| `NEXTEHR_LLM_API_KEY` | unset | API key for the selected LLM provider (falls back to `OPENAI_API_KEY` for OpenAI-compatible mode; optional for keyless local Ollama/vLLM). |
+| `NEXTEHR_LLM_BASE_URL` | provider default | Optional custom base URL (falls back to `OPENAI_BASE_URL`; enables keyless local OpenAI-compatible LLMs such as `http://127.0.0.1:11434/v1`). |
+| `NEXTEHR_LLM_MODEL` | provider default | Optional model identifier override (`gpt-4o-mini`, `llama3.1`, `claude-sonnet-4-5`, `gemini-2.5-flash`). |
 | `NEXTEHR_LLM_BAA_ELIGIBLE` | `false` | Must be `true` to permit remote LLM calls when `NEXTEHR_DATA_CLASS=live_phi`. |
+| `NEXTEHR_ASR_PROVIDER` | `deterministic` (auto `openai` when key/URL set) | Speech-to-text adapter: `deterministic` (transcript/browser dictation fallback) or OpenAI-compatible Whisper (`openai`). |
+| `NEXTEHR_ASR_API_KEY` | unset | Optional API key for the ASR provider (falls back to `OPENAI_API_KEY`; optional for keyless local Whisper servers). |
+| `NEXTEHR_ASR_BASE_URL` | `https://api.openai.com/v1` (when key set) | Optional OpenAI-compatible ASR base URL (falls back to `OPENAI_BASE_URL`, e.g. `http://127.0.0.1:8000/v1` for Faster-Whisper or whisper.cpp). |
+| `NEXTEHR_ASR_MODEL` | `whisper-1` | ASR model passed to `/v1/audio/transcriptions` (e.g., `whisper-1`, `Systran/faster-whisper-small`). |
+| `NEXTEHR_ASR_LANGUAGE` | unset | Optional ISO-639-1 default spoken language hint (e.g., `en`, `es`). |
+| `NEXTEHR_ASR_BAA_ELIGIBLE` | `false` | Must be `true` to permit audio transcription calls when `NEXTEHR_DATA_CLASS=live_phi`. |
+| `OPENAI_API_KEY` | unset | Standard OpenAI-compatible API key fallback shared by LLM and Whisper ASR providers when provider-specific keys are unset. |
+| `OPENAI_BASE_URL` | unset | Standard OpenAI-compatible base URL fallback shared by LLM and Whisper ASR providers. |
+| `NEXTEHR_PHOTON_URL` | unset | Optional Photon Health eRx GraphQL endpoint (pairs with `NEXTEHR_PHOTON_TOKEN`; uses `SandboxErxRail` when unset). |
+| `NEXTEHR_PHOTON_TOKEN` | unset | Bearer token for `NEXTEHR_PHOTON_URL`. |
 | `NEXTEHR_FHIR_BASE_URL` | unset | Optional remote FHIR R4 base URL (e.g., `http://127.0.0.1:8085`). |
 | `NEXTEHR_FHIR_VENDOR` | `helios_hfs` | `helios_hfs`, `medplum`, `epic_smart`, `oracle_smart`, or `generic_fhir_r4`. |
+| `NEXTEHR_FHIR_TOKEN` | unset | Optional Bearer token for authenticated remote FHIR R4 sync (`NEXTEHR_FHIR_BASE_URL`). |
 | `NEXTEHR_HEALTHCHECK_URL` | `http://127.0.0.1:8080/api/v1/health` | Target URL probed by `nextehr-server --healthcheck`. |
 | `VITE_API_PROXY_TARGET` | `http://127.0.0.1:8080` | Frontend Vite dev-proxy target for `/api`, `/mcp`, `/.well-known`, `/oauth`, and `/auth`. |
 
@@ -437,8 +480,8 @@ NextEHR/
 ├── crates/
 │   ├── nextehr-core/      # AuthorizedSnapshot firewall, bi-temporal FHIR compiler, citation verifier
 │   ├── nextehr-safety/    # 4-valued deterministic safety engine
-│   ├── nextehr-server/    # Axum gateway, PDP, REST + standards routes, rmcp MCP endpoints
-│   └── nextehr-eval/      # 18-gate evaluation suite (143/143 checks)
+│   ├── nextehr-server/    # Axum gateway, PDP, REST, OpenAI /v1 & ASR, rmcp MCP endpoints
+│   └── nextehr-eval/      # 19-gate evaluation suite (149/149 checks)
 ├── docs/screenshots/      # Product screenshots (2880×1800)
 ├── frontend/              # React 19 + Vite workspaces
 ├── website/               # Static product website
@@ -455,15 +498,16 @@ NextEHR/
 
 **Today · Open Clinical OS**
 
-- Conversation Studio with linked-evidence notes.
+- Conversation Studio with live voice capture, audio upload, OpenAI Whisper-compatible ASR, and linked-evidence notes.
+- OpenAI-compatible `/v1` APIs (`models`, `chat/completions`, `audio/transcriptions`) alongside Streamable HTTP MCP (`/mcp/patient`, `/mcp/clinician`).
 - Clinical Cockpit with verified risk calculators.
 - Personal Health Vault with FHIR / C-CDA / IPS import and export.
 - Deterministic safety rules.
 - Apache-2.0, on synthetic data. Not yet ONC-certified or cleared as SaMD.
 
-**Next · Clinical Pilots & Live Voice**
+**Next · Clinical Pilots & Real-Time Diarization**
 
-- Real-time clinical speech-recognition adapters.
+- Low-latency streaming WebSocket ASR with multi-speaker acoustic diarization.
 - Specialty encounter templates.
 - Visit summaries in the patient's own language.
 - Live hospital FHIR exchange.

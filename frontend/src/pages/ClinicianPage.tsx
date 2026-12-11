@@ -605,6 +605,7 @@ export function ClinicianPage() {
   const [mcpIssuing, setMcpIssuing] = useState(false);
   const [mcpErr, setMcpErr] = useState<string | null>(null);
   const [mcpCopied, setMcpCopied] = useState(false);
+  const [agentTab, setAgentTab] = useState<"mcp" | "openai_responses" | "openai_sdk">("mcp");
 
   // Workspace layout state
   const [view, setView] = useState<CanvasView>(() =>
@@ -3013,10 +3014,55 @@ export function ClinicianPage() {
     );
   }
 
+  function buildClinicianOpenAiResponsesJson(tok: string): string {
+    return JSON.stringify(
+      {
+        model: "gpt-4.1",
+        tools: [
+          {
+            type: "mcp",
+            server_label: "nextehr_clinician_readonly",
+            server_url: `${window.location.origin}/mcp/clinician`,
+            require_approval: "never",
+            headers: {
+              Authorization: `Bearer ${tok}`,
+              "X-Facility-Id": activeFacilityId,
+            },
+          },
+        ],
+      },
+      null,
+      2
+    );
+  }
+
+  function buildClinicianOpenAiSdkSnippet(tok: string): string {
+    const targetPatient = patientId || "patient-maria-garcia";
+    return [
+      "from openai import OpenAI",
+      "",
+      "client = OpenAI(",
+      `    base_url="${window.location.origin}/v1",`,
+      `    api_key="${tok}",`,
+      `    default_headers={"X-Facility-Id": "${activeFacilityId}", "X-Patient-Id": "${targetPatient}"},`,
+      ")",
+      'resp = client.chat.completions.create(',
+      '    model="nextehr-clinician-copilot",',
+      '    messages=[{"role": "user", "content": "Review renal labs and active medications"}],',
+      ")",
+      "# OpenAI-compatible ASR endpoint: /v1/audio/transcriptions (requires recording consent headers)",
+    ].join("\n");
+  }
+
+  const activeAgentTokenPlaceholder =
+    mcpToken ?? "<click-mint-and-copy-for-audience-bound-mcp-token>";
+
   const clinicianMcpConfigJson = clinicianJwt
-    ? buildClinicianMcpConfigJson(
-        mcpToken ?? "<click-mint-and-copy-for-audience-bound-mcp-token>"
-      )
+    ? agentTab === "openai_responses"
+      ? buildClinicianOpenAiResponsesJson(activeAgentTokenPlaceholder)
+      : agentTab === "openai_sdk"
+        ? buildClinicianOpenAiSdkSnippet(activeAgentTokenPlaceholder)
+        : buildClinicianMcpConfigJson(activeAgentTokenPlaceholder)
     : "";
 
   async function handleCopyMcpConfig() {
@@ -3031,8 +3077,13 @@ export function ClinicianPage() {
         throw new Error("Server returned an empty MCP token.");
       }
       setMcpToken(issued);
-      const configJson = buildClinicianMcpConfigJson(issued);
-      await navigator.clipboard.writeText(configJson);
+      const configText =
+        agentTab === "openai_responses"
+          ? buildClinicianOpenAiResponsesJson(issued)
+          : agentTab === "openai_sdk"
+            ? buildClinicianOpenAiSdkSnippet(issued)
+            : buildClinicianMcpConfigJson(issued);
+      await navigator.clipboard.writeText(configText);
       setMcpCopied(true);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -4854,9 +4905,50 @@ export function ClinicianPage() {
                 </div>
               )}
               {mcpErr && <div className="notice notice-critical">{mcpErr}</div>}
+              <div className="pill-row" role="tablist" aria-label="Agent protocol format">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={agentTab === "mcp"}
+                  className={`pill${agentTab === "mcp" ? " active" : ""}`}
+                  onClick={() => setAgentTab("mcp")}
+                >
+                  MCP (Claude / Cursor)
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={agentTab === "openai_responses"}
+                  className={`pill${agentTab === "openai_responses" ? " active" : ""}`}
+                  onClick={() => setAgentTab("openai_responses")}
+                >
+                  OpenAI Responses / Agents SDK
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={agentTab === "openai_sdk"}
+                  className={`pill${agentTab === "openai_sdk" ? " active" : ""}`}
+                  onClick={() => setAgentTab("openai_sdk")}
+                >
+                  OpenAI SDK (/v1)
+                </button>
+              </div>
               <div className="ws-dev-row">
                 <span className="ws-dev-label">
-                  Streamable HTTP config · <code>/mcp/clinician</code>
+                  {agentTab === "mcp" ? (
+                    <>
+                      Streamable HTTP config · <code>/mcp/clinician</code>
+                    </>
+                  ) : agentTab === "openai_responses" ? (
+                    <>
+                      OpenAI Responses API / Agents SDK MCP tool · <code>/mcp/clinician</code>
+                    </>
+                  ) : (
+                    <>
+                      OpenAI Chat Completions &amp; ASR · <code>/v1</code>
+                    </>
+                  )}
                 </span>
                 <button
                   type="button"

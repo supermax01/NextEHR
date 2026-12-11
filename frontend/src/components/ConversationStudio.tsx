@@ -19,6 +19,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Upload,
 } from "lucide-react";
 import { api, ApiError } from "../api";
 import {
@@ -449,10 +450,14 @@ export function ClinicianConversationStudio({
   const [analyzing, setAnalyzing] = useState<boolean>(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
 
-  // Simulation playback & Live Mic state
+  // Simulation playback, Live Audio Recorder & Browser Dictation state
   const [isPlayingVisit, setIsPlayingVisit] = useState<boolean>(false);
   const [isMicListening, setIsMicListening] = useState<boolean>(false);
   const [micInterimText, setMicInterimText] = useState<string>("");
+  const [isRecordingAudio, setIsRecordingAudio] = useState<boolean>(false);
+  const [recordSeconds, setRecordSeconds] = useState<number>(0);
+  const [audioBusy, setAudioBusy] = useState<boolean>(false);
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
   const [activeSpeaker, setActiveSpeaker] = useState<SpeakerRole>("clinician");
   const [composerText, setComposerText] = useState<string>("");
 
@@ -483,9 +488,14 @@ export function ClinicianConversationStudio({
   const [pvsPublishNotice, setPvsPublishNotice] = useState<string | null>(null);
   const [pvsError, setPvsError] = useState<string | null>(null);
 
-  // Refs for timers, Web Speech API, in-flight request sequencing, and DOM scroll targets
+  // Refs for timers, Web Speech API, MediaRecorder, in-flight request sequencing, and DOM scroll targets
   const playTimerRef = useRef<number | null>(null);
   const speechRecRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const audioUploadInputRef = useRef<HTMLInputElement | null>(null);
   const activeSpeakerRef = useRef<SpeakerRole>(activeSpeaker);
   const utterancesRef = useRef<ConversationUtterance[]>(utterances);
   const explicitUnredactRef = useRef<string[]>(explicitUnredactIds);
@@ -506,6 +516,13 @@ export function ClinicianConversationStudio({
   }, [explicitUnredactIds]);
 
   const speechSupported = useMemo(() => getSpeechRecognitionConstructor() !== null, []);
+  const audioRecorderSupported = useMemo(
+    () =>
+      typeof navigator !== "undefined" &&
+      Boolean(navigator.mediaDevices?.getUserMedia) &&
+      typeof MediaRecorder !== "undefined",
+    []
+  );
 
   const stopPlayback = useCallback(() => {
     if (playTimerRef.current !== null) {
@@ -513,6 +530,21 @@ export function ClinicianConversationStudio({
       playTimerRef.current = null;
     }
     setIsPlayingVisit(false);
+  }, []);
+
+  const stopAudioStreamOnly = useCallback(() => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+    setIsRecordingAudio(false);
+    setRecordSeconds(0);
   }, []);
 
   const stopLiveMic = useCallback(() => {
@@ -527,15 +559,28 @@ export function ClinicianConversationStudio({
       }
       speechRecRef.current = null;
     }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+    mediaRecorderRef.current = null;
+    stopAudioStreamOnly();
     setIsMicListening(false);
     setMicInterimText("");
-  }, []);
+  }, [stopAudioStreamOnly]);
 
   // Unmount cleanup
   useEffect(() => {
     return () => {
       if (playTimerRef.current !== null) {
         window.clearInterval(playTimerRef.current);
+      }
+      if (recordTimerRef.current !== null) {
+        window.clearInterval(recordTimerRef.current);
       }
       if (analyzeAbortRef.current) {
         analyzeAbortRef.current.abort();
@@ -545,6 +590,19 @@ export function ClinicianConversationStudio({
           speechRecRef.current.abort();
         } catch {
           // Ignore teardown errors
+        }
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try {
+          mediaRecorderRef.current.onstop = null;
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+      if (mediaStreamRef.current) {
+        for (const track of mediaStreamRef.current.getTracks()) {
+          track.stop();
         }
       }
     };
@@ -793,6 +851,7 @@ export function ClinicianConversationStudio({
       setSavedConversationId(null);
       setSessionDirtySinceSave(true);
       setSaveNotice(null);
+      setAudioNotice(null);
       setPvsPublished(false);
       setPvsPublishNotice(null);
       setPvsError(null);
@@ -912,6 +971,7 @@ export function ClinicianConversationStudio({
     setSavedConversationId(null);
     setSessionDirtySinceSave(false);
     setSaveNotice(null);
+    setAudioNotice(null);
     setStagedNoteNotice(null);
     setPvsPublished(false);
     setPvsPublishNotice(null);
@@ -1041,6 +1101,151 @@ export function ClinicianConversationStudio({
       stopLiveMic();
     }
   }, [appendSpokenTurn, isLocked, isMicListening, requireValidConsent, stopLiveMic, stopPlayback]);
+
+  const uploadAudioBlobToAsr = useCallback(
+    async (blob: Blob, filename: string) => {
+      if (!clinicianJwt || !patientId) return;
+      if (!requireValidConsent("transcribing encounter audio")) return;
+
+      setAudioBusy(true);
+      setAnalyzeError(null);
+      setAudioNotice(null);
+      try {
+        const fd = new FormData();
+        fd.append("file", blob, filename);
+        fd.append("speaker_role", activeSpeakerRef.current);
+        fd.append("consent_mode", consentMode);
+        fd.append("consent_acknowledged", "true");
+        fd.append("state_notice_ack", "true");
+        fd.append("patient_or_proxy_name", consentProxyName.trim() || patientName);
+        if (utterancesRef.current.length > 0) {
+          fd.append("existing_utterances_json", JSON.stringify(utterancesRef.current));
+        }
+        if (context?.agenda) {
+          fd.append("agenda_json", JSON.stringify(context.agenda));
+        }
+        if (explicitUnredactRef.current.length > 0) {
+          fd.append("explicit_unredact_utterance_ids", JSON.stringify(explicitUnredactRef.current));
+        }
+
+        const res = await api.transcribeConversationAudio(patientId, fd, facilityId, clinicianJwt);
+        setUtterances(res.merged_utterances);
+        setAnalysis(res.analysis);
+        setSessionDirtySinceSave(true);
+        setPvsPublished(false);
+        setPvsPublishNotice(null);
+        setAudioNotice(
+          `Transcribed ${res.transcribed_utterances.length} turn(s) via ${res.transcription.provider} (${res.transcription.model}).`
+        );
+      } catch (err) {
+        setAnalyzeError(`Live ASR transcription error: ${formatErrorMessage(err)}`);
+      } finally {
+        setAudioBusy(false);
+      }
+    },
+    [
+      clinicianJwt,
+      consentMode,
+      consentProxyName,
+      context?.agenda,
+      facilityId,
+      patientId,
+      patientName,
+      requireValidConsent,
+    ]
+  );
+
+  const handleToggleAudioRecording = useCallback(async () => {
+    if (isLocked || audioBusy) return;
+    if (isRecordingAudio && mediaRecorderRef.current) {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        stopAudioStreamOnly();
+      }
+      return;
+    }
+    if (!requireValidConsent("recording live encounter audio")) return;
+    if (!audioRecorderSupported) {
+      setAnalyzeError("Browser MediaRecorder is unavailable; upload an audio or diarized text file.");
+      return;
+    }
+
+    stopPlayback();
+    stopLiveMic();
+    setAnalyzeError(null);
+    setAudioNotice(null);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const preferredTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+      const chosenMime = preferredTypes.find(
+        (mt) => typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(mt)
+      );
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      recordChunksRef.current = [];
+      mediaStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) {
+          recordChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const mime = recorder.mimeType || chosenMime || "audio/webm";
+        const ext = mime.includes("ogg") ? "ogg" : mime.includes("mp4") ? "m4a" : "webm";
+        const chunks = recordChunksRef.current;
+        recordChunksRef.current = [];
+        mediaRecorderRef.current = null;
+        stopAudioStreamOnly();
+        if (chunks.length > 0) {
+          const blob = new Blob(chunks, { type: mime });
+          void uploadAudioBlobToAsr(blob, `encounter-capture.${ext}`);
+        }
+      };
+
+      recorder.start(500);
+      setIsRecordingAudio(true);
+      setRecordSeconds(0);
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordSeconds((s) => s + 1);
+      }, 1000);
+    } catch (err) {
+      stopAudioStreamOnly();
+      setAnalyzeError(`Microphone access denied or unavailable: ${formatErrorMessage(err)}`);
+    }
+  }, [
+    audioBusy,
+    audioRecorderSupported,
+    isLocked,
+    isRecordingAudio,
+    requireValidConsent,
+    stopAudioStreamOnly,
+    stopLiveMic,
+    stopPlayback,
+    uploadAudioBlobToAsr,
+  ]);
+
+  const handleAudioFilePicked = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (!file || isLocked || audioBusy) return;
+      if (!requireValidConsent("transcribing uploaded encounter audio")) return;
+      stopPlayback();
+      const typedFile =
+        file.type || !file.name.endsWith(".txt")
+          ? file
+          : new Blob([file], { type: "text/plain" });
+      void uploadAudioBlobToAsr(typedFile, file.name);
+    },
+    [audioBusy, isLocked, requireValidConsent, stopPlayback, uploadAudioBlobToAsr]
+  );
 
   // Toggle 42 CFR Part 2 / Sensitive Utterance Redaction Shield
   const handleToggleSensitiveRedaction = useCallback(
@@ -1363,6 +1568,20 @@ export function ClinicianConversationStudio({
             </p>
           </div>
           <div className="cs-toolbar">
+            {context?.asr_status && (
+              <span
+                className={`tag${context.asr_status.live_audio_configured ? " tag-mono" : ""}`}
+                title={
+                  context.asr_status.live_audio_configured
+                    ? `Live OpenAI-compatible ASR active (${context.asr_status.model})`
+                    : "Browser SpeechRecognition + transcript upload ready; set NEXTEHR_ASR_BASE_URL or OPENAI_API_KEY for Whisper audio"
+                }
+              >
+                {context.asr_status.live_audio_configured
+                  ? `ASR: ${context.asr_status.provider} (${context.asr_status.model})`
+                  : "ASR: Browser dictation · Whisper-ready"}
+              </span>
+            )}
             {activeReadsetSha && (
               <span
                 className="tag tag-mono"
@@ -1550,6 +1769,48 @@ export function ClinicianConversationStudio({
             </>
           )}
 
+          <input
+            ref={audioUploadInputRef}
+            type="file"
+            accept="audio/*,.wav,.mp3,.m4a,.webm,.ogg,.flac,.txt"
+            style={{ display: "none" }}
+            onChange={handleAudioFilePicked}
+          />
+
+          <button
+            type="button"
+            className={`btn btn-sm${isRecordingAudio ? " btn-danger" : ""}`}
+            disabled={isLocked || audioBusy || !audioRecorderSupported}
+            onClick={() => void handleToggleAudioRecording()}
+            title={
+              !audioRecorderSupported
+                ? "MediaRecorder API unavailable; use Upload Audio or Dictate"
+                : isRecordingAudio
+                ? "Stop recording and transcribe audio with OpenAI/Whisper ASR"
+                : "Record microphone audio and transcribe via Whisper-compatible ASR"
+            }
+          >
+            {isRecordingAudio ? <Square /> : <AudioLines />}
+            <span>
+              {audioBusy
+                ? "Transcribing…"
+                : isRecordingAudio
+                ? `Stop audio (${formatMsTimestamp(recordSeconds * 1000)})`
+                : "Record Audio"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={isLocked || audioBusy || isRecordingAudio}
+            onClick={() => audioUploadInputRef.current?.click()}
+            title="Upload .wav/.mp3/.m4a/.webm audio (requires Whisper ASR) or a diarized .txt transcript"
+          >
+            <Upload />
+            <span>Upload Audio</span>
+          </button>
+
           <button
             type="button"
             className={`btn btn-sm${isMicListening ? " btn-danger" : ""}`}
@@ -1557,19 +1818,19 @@ export function ClinicianConversationStudio({
             onClick={handleToggleLiveMic}
             title={
               !speechSupported
-                ? "Browser SpeechRecognition API is unavailable in this browser; use simulated visit or text turn composer."
+                ? "Browser SpeechRecognition API is unavailable in this browser; use simulated visit, Record Audio, or text turn composer."
                 : isMicListening
                 ? "Stop live microphone dictation"
-                : "Start live microphone capture (requires consent attestation)"
+                : "Start live browser speech dictation (requires consent attestation)"
             }
           >
             {isMicListening ? <MicOff /> : <Mic />}
             <span>
               {!speechSupported
-                ? "Live Mic unsupported"
+                ? "Dictate unsupported"
                 : isMicListening
-                ? `Listening (${formatSpeakerLabel(activeSpeaker)})…`
-                : "Live Mic"}
+                ? `Dictating (${formatSpeakerLabel(activeSpeaker)})…`
+                : "Dictate"}
             </span>
           </button>
 
@@ -1672,6 +1933,13 @@ export function ClinicianConversationStudio({
             </div>
           )}
         </section>
+      )}
+
+      {audioNotice && (
+        <div className="notice notice-ok" role="status">
+          <CheckCircle2 />
+          <span>{audioNotice}</span>
+        </div>
       )}
 
       {analyzeError && (
